@@ -1124,10 +1124,17 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
     if !dest_dir.exists() && local_fs(dest_dir) {
         let _ = std::fs::create_dir_all(dest_dir);
     }
-    // pasting where the items already are ("x - Copy"), and anything not on a plain file
-    // system path: the shell's way
+    // Pasting into the same folder ("x - Copy"): when Explorer is running, keep the shell's
+    // path so Explorer's Ctrl+Z undo stays aligned; when no shell window is running (Shell mode),
+    // generate unique Explorer-style copy names and run directly through fastcopy.
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
-    if same_dir || !local_fs(dest_dir) || !sources.iter().all(|s| local_fs(s)) {
+    let all_local = local_fs(dest_dir) && sources.iter().all(|s| local_fs(s));
+    if same_dir && kind == Transfer::Move {
+        return Ok(true);
+    }
+    if same_dir && kind == Transfer::Copy && all_local && !crate::engine_guard::shell_present() {
+        assign_same_folder_copy_names(sources, dest_dir, &tracker);
+    } else if same_dir || !all_local {
         return crate::fileops::transfer_tracked(kind, sources, dest_dir, tracker);
     }
     let (here, there) = if kind == Transfer::Move { by_volume(sources, dest_dir) } else { (Vec::new(), sources.to_vec()) };
@@ -1153,6 +1160,29 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
     }
     notify_folders(sources.iter().filter_map(|s| s.parent()), dest_dir);
     Ok(ok && !tracker.cancel.load(Ordering::Relaxed))
+}
+
+/// Assigns Explorer-style unique sibling names (`name - Copy.ext`, `name - Copy (2).ext`,
+/// localized via `tr("Kopya")`) for same-folder pastes when running without Explorer.
+fn assign_same_folder_copy_names(sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>) {
+    let word = crate::tr::tr("Kopya");
+    let mut names = tracker.names.lock().unwrap();
+    let mut reserved: HashSet<String> = names.values().map(|v| v.to_string_lossy().to_lowercase()).collect();
+    for src in sources {
+        if names.contains_key(src) {
+            continue;
+        }
+        let Some(fname) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_dir = std::fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+        let chosen = rf_core::copy_name::unique_copy_name(fname, is_dir, word, |cand| {
+            let low = cand.to_lowercase();
+            reserved.contains(&low) || std::fs::symlink_metadata(dest_dir.join(cand)).is_ok()
+        });
+        reserved.insert(chosen.to_lowercase());
+        names.insert(src.clone(), OsString::from(chosen));
+    }
 }
 
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
@@ -2999,6 +3029,43 @@ mod tests {
         assert!(!folder.exists(), "shell move must relocate the source folder");
         assert_eq!(std::fs::read(dst.join("Pack/item.txt")).unwrap(), b"moved");
         assert!(t.results.lock().unwrap().iter().any(|(s, d)| s == &folder && d == &dst.join("Pack")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Without Explorer, copying a file or folder into its own folder runs through `fastcopy` with
+    /// unique Explorer-style copy names instead of failing with `NoShellEngine`.
+    #[test]
+    fn without_a_shell_same_folder_copy_creates_unique_copy_names_for_files_and_folders() {
+        let base = base("same-folder-noshell");
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("report.txt");
+        std::fs::write(&file, b"quarterly data").unwrap();
+        let dir = base.join("Pack");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"nested").unwrap();
+
+        let t1 = Arc::new(tracker());
+        let ok1 = crate::engine_guard::with_no_shell(|| transfer(Transfer::Copy, &[file.clone(), dir.clone()], &base, t1.clone())).unwrap();
+        assert!(ok1);
+        let word = crate::tr::tr("Kopya");
+        let copy1_file = base.join(format!("report - {word}.txt"));
+        let copy1_dir = base.join(format!("Pack - {word}"));
+        assert_eq!(std::fs::read(&copy1_file).unwrap(), b"quarterly data");
+        assert_eq!(std::fs::read(copy1_dir.join("a.txt")).unwrap(), b"nested");
+        assert_eq!(t1.results.lock().unwrap().len(), 2);
+
+        // Second paste into the same folder gets "(2)".
+        let t2 = Arc::new(tracker());
+        let ok2 = crate::engine_guard::with_no_shell(|| transfer(Transfer::Copy, &[file.clone()], &base, t2)).unwrap();
+        assert!(ok2);
+        let copy2_file = base.join(format!("report - {word} (2).txt"));
+        assert_eq!(std::fs::read(&copy2_file).unwrap(), b"quarterly data");
+
+        // Same-folder move is a no-op without Explorer too.
+        let t3 = Arc::new(tracker());
+        assert!(crate::engine_guard::with_no_shell(|| transfer(Transfer::Move, &[file.clone()], &base, t3)).unwrap());
+        assert!(file.exists());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

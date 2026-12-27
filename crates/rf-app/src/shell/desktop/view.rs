@@ -1261,26 +1261,77 @@ impl DesktopView {
             _ => div().into_any_element(),
         };
 
-        // A shortcut looks like what it points at, so a copy of a file and a shortcut to it cannot be told apart: its picture gets
-        // the small arrow badge Windows draws (our own drawing, over the icon's lower left corner).
-        let badge: Option<AnyElement> = names::arrow(&it.name, it.is_virtual(), it.is_dir,
-            cx.global::<crate::settings::Settings>().desktop_hide_arrows || crate::settings::shortcut_arrows_hidden()).then(|| {
-            let side = (icon_l * 0.34).max(10.0);
-            div()
-                .absolute()
-                .left(px(self.map.len(icon_x as f32) + icon_l * 0.03))
-                .top(px(self.map.len(icon_y as f32) + icon_l - side - icon_l * 0.03))
-                .size(px(side))
-                .rounded(px(side * 0.2))
-                .bg(white(0.97))
-                .border_1()
-                .border_color(black(0.35))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(L::ArrowUpRight).size(px(side * 0.78)).text_color(hsla(0.58, 0.85, 0.40, 1.0)))
-                .into_any_element()
-        });
+        // Icon corner overlays:
+        // - Lower-left: shortcut arrow badge (`.lnk` / `.url`, respecting the hide-arrows setting)
+        // - Lower-right: UAC administrator elevation shield badge for `.lnk` shortcuts with `SLDF_RUNAS_USER`
+        // - Cloud online-only placeholder badge for OneDrive / cloud files (lower-left when not a shortcut, else upper-right)
+        let show_arrow = names::arrow(&it.name, it.is_virtual(), it.is_dir,
+            cx.global::<crate::settings::Settings>().desktop_hide_arrows || crate::settings::shortcut_arrows_hidden());
+        let side = (icon_l * 0.34).max(10.0);
+        let icon_left = self.map.len(icon_x as f32);
+        let icon_top = self.map.len(icon_y as f32);
+        let mut badges: Vec<AnyElement> = Vec::new();
+        if show_arrow {
+            badges.push(
+                div()
+                    .absolute()
+                    .left(px(icon_left + icon_l * 0.03))
+                    .top(px(icon_top + icon_l - side - icon_l * 0.03))
+                    .size(px(side))
+                    .rounded(px(side * 0.2))
+                    .bg(white(0.97))
+                    .border_1()
+                    .border_color(black(0.35))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(L::ArrowUpRight).size(px(side * 0.78)).text_color(hsla(0.58, 0.85, 0.40, 1.0)))
+                    .into_any_element(),
+            );
+        }
+        if it.elevated && !it.is_virtual() {
+            let shield_side = (icon_l * 0.36).max(11.0);
+            badges.push(
+                div()
+                    .absolute()
+                    .left(px(icon_left + icon_l - shield_side - icon_l * 0.02))
+                    .top(px(icon_top + icon_l - shield_side - icon_l * 0.02))
+                    .size(px(shield_side))
+                    .rounded(px(shield_side * 0.25))
+                    .bg(hsla(0.59, 0.82, 0.36, 0.96))
+                    .border_1()
+                    .border_color(hsla(0.13, 0.92, 0.62, 0.92))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(L::ShieldCheck).size(px(shield_side * 0.76)).text_color(hsla(0.13, 0.96, 0.70, 1.0)))
+                    .into_any_element(),
+            );
+        }
+        if it.cloud_placeholder && !it.is_virtual() {
+            let cloud_side = (icon_l * 0.34).max(10.0);
+            let (cx_pos, cy_pos) = if show_arrow {
+                (icon_left + icon_l - cloud_side - icon_l * 0.02, icon_top + icon_l * 0.02)
+            } else {
+                (icon_left + icon_l * 0.03, icon_top + icon_l - cloud_side - icon_l * 0.03)
+            };
+            badges.push(
+                div()
+                    .absolute()
+                    .left(px(cx_pos))
+                    .top(px(cy_pos))
+                    .size(px(cloud_side))
+                    .rounded(px(cloud_side * 0.5))
+                    .bg(white(0.95))
+                    .border_1()
+                    .border_color(black(0.28))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(L::Cloud).size(px(cloud_side * 0.72)).text_color(hsla(0.56, 0.86, 0.48, 1.0)))
+                    .into_any_element(),
+            );
+        }
         let id = it.id.clone();
         let radius = px(self.map.len(6.0 * self.scale_percent() as f32 / 100.0).max(3.0));
         let sel_bg = Hsla { a: label_shadow::SELECTION_ALPHA, ..p.accent };
@@ -1302,8 +1353,8 @@ impl DesktopView {
             .when(selected, |d| d.bg(sel_bg).border_color(p.selection_border))
             .when(drop_target, |d| d.bg(Hsla { a: 0.45, ..p.accent }).border_color(p.accent))
             .when(!selected && !ghost && !drop_target, |d| d.hover(|s| s.bg(white(0.10))))
-            .child(div().absolute().left(px(self.map.len(icon_x as f32))).top(px(self.map.len(icon_y as f32))).size(px(icon_l)).flex().items_center().justify_center().child(visual))
-            .children(badge)
+            .child(div().absolute().left(px(icon_left)).top(px(icon_top)).size(px(icon_l)).flex().items_center().justify_center().child(visual))
+            .children(badges)
             .child(label);
         if !ghost {
             let accepts = self.accepts_of_item(it);

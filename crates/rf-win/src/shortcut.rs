@@ -116,6 +116,36 @@ const SLDF_RUNAS_USER: u32 = 0x2000;
 /// SLGP_RAWPATH: give the path with %env% variables unexpanded.
 const SLGP_RAWPATH: u32 = 0x4;
 
+/// MS-SHLLINK standard 16-byte CLSID `{00021401-0000-0000-C000-000000000046}`.
+const LNK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+/// Pure check on the first 24 bytes of a `.lnk` ShellLinkHeader: returns `true` when the header
+/// is a valid MS-SHLLINK header with `SLDF_RUNAS_USER` (`0x2000`) set in `LinkFlags`.
+pub fn lnk_header_runs_as_admin(header: &[u8]) -> bool {
+    if header.len() < 24 {
+        return false;
+    }
+    let size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    if size != 0x0000_004C || header[4..20] != LNK_CLSID {
+        return false;
+    }
+    let flags = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
+    flags & SLDF_RUNAS_USER != 0
+}
+
+/// Fast non-COM check of whether a `.lnk` file on disk has the `Run as administrator`
+/// (`SLDF_RUNAS_USER`) bit set in its 24-byte header. Never resolves targets or initializes COM.
+pub fn runs_as_admin_fast(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 24];
+    f.read_exact(&mut buf).is_ok() && lnk_header_runs_as_admin(&buf)
+}
+
 fn load_link(path: &Path) -> anyhow::Result<(IShellLinkW, IPersistFile)> {
     ensure_com();
     unsafe {
@@ -300,6 +330,19 @@ mod tests {
         save(&lnk, &d2).unwrap();
         assert_eq!(details(&lnk).unwrap(), d0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fast_lnk_header_detects_run_as_admin_without_com() {
+        let mut hdr = [0u8; 24];
+        hdr[0..4].copy_from_slice(&0x0000_004Cu32.to_le_bytes());
+        hdr[4..20].copy_from_slice(&LNK_CLSID);
+        assert!(!lnk_header_runs_as_admin(&hdr));
+        hdr[20..24].copy_from_slice(&SLDF_RUNAS_USER.to_le_bytes());
+        assert!(lnk_header_runs_as_admin(&hdr));
+        assert!(!lnk_header_runs_as_admin(&hdr[..16]));
+        hdr[0] = 0x00;
+        assert!(!lnk_header_runs_as_admin(&hdr));
     }
 
     #[test]

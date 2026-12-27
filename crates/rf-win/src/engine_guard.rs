@@ -86,8 +86,8 @@ pub fn plan(op: Op, shell_present: bool) -> Plan {
         return Plan::Shell;
     }
     match op {
-        Op::Rename | Op::PermanentDelete => Plan::Own,
-        Op::RecycleDelete | Op::Copy | Op::Move | Op::RestoreFromBin | Op::DeleteFromBin => Plan::Refuse,
+        Op::Rename | Op::PermanentDelete | Op::RestoreFromBin | Op::DeleteFromBin => Plan::Own,
+        Op::RecycleDelete | Op::Copy | Op::Move => Plan::Refuse,
     }
 }
 
@@ -314,7 +314,10 @@ mod tests {
     fn without_a_shell_each_kind_has_its_own_answer() {
         assert_eq!(plan(Op::Rename, false), Plan::Own, "a rename is a plain file call");
         assert_eq!(plan(Op::PermanentDelete, false), Plan::Own, "our parallel delete does it");
-        for op in [Op::RecycleDelete, Op::Copy, Op::Move, Op::RestoreFromBin, Op::DeleteFromBin] {
+        assert_eq!(plan(Op::RestoreFromBin, false), Plan::Own, "native $I/$R restore works without Explorer");
+        assert_eq!(plan(Op::DeleteFromBin, false), Plan::Own, "native $R+$I delete works without Explorer");
+        for op in [Op::RecycleDelete, Op::Copy, Op::Move] {
+            assert_eq!(plan(Op::RecycleDelete, false), Plan::Refuse);
             assert_eq!(plan(op, false), Plan::Refuse, "{op:?} must be refused, never started");
         }
     }

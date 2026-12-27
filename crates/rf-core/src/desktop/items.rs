@@ -87,11 +87,13 @@ pub struct DesktopFile {
     pub size: u64,
     pub modified_ms: i64,
     pub attrs: u32,
+    /// True when a local `.lnk` shortcut requests Administrator elevation (`SLDF_RUNAS_USER`).
+    pub elevated: bool,
 }
 
 impl DesktopFile {
     pub fn from_entry(e: &Entry) -> Self {
-        DesktopFile { name: e.name.to_string(), is_dir: e.is_dir(), size: e.size, modified_ms: e.modified_ms, attrs: e.attrs }
+        DesktopFile { name: e.name.to_string(), is_dir: e.is_dir(), size: e.size, modified_ms: e.modified_ms, attrs: e.attrs, elevated: false }
     }
     fn to_entry(&self) -> Entry {
         Entry::new(&self.name, if self.is_dir { EntryKind::Dir } else { EntryKind::File }, self.size, self.modified_ms, 0, self.attrs)
@@ -131,6 +133,8 @@ pub struct DesktopItem {
     pub same_name_elsewhere: bool,
     /// An online-only placeholder: use the icon, never read the content.
     pub cloud_placeholder: bool,
+    /// Local `.lnk` shortcut requesting Administrator elevation (`SLDF_RUNAS_USER`).
+    pub elevated: bool,
     /// The Recycle Bin: has something in it.
     pub recycle_full: Option<bool>,
 }
@@ -240,6 +244,7 @@ impl DesktopModel {
                     dimmed: false,
                     same_name_elsewhere: false,
                     cloud_placeholder: false,
+                    elevated: false,
                     recycle_full: (k == VirtualKind::RecycleBin).then_some(self.virt.recycle_full),
                 });
             }
@@ -262,6 +267,7 @@ impl DesktopModel {
                     dimmed: f.attrs & attrs::HIDDEN != 0,
                     same_name_elsewhere: other.contains_key(&f.name.to_lowercase()),
                     cloud_placeholder: f.attrs & (attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS) != 0,
+                    elevated: f.elevated,
                     recycle_full: None,
                 });
             }
@@ -387,10 +393,10 @@ mod tests {
     use super::*;
 
     fn f(name: &str) -> DesktopFile {
-        DesktopFile { name: name.into(), is_dir: false, size: name.len() as u64 * 10, modified_ms: 1000 + name.len() as i64, attrs: attrs::ARCHIVE }
+        DesktopFile { name: name.into(), is_dir: false, size: name.len() as u64 * 10, modified_ms: 1000 + name.len() as i64, attrs: attrs::ARCHIVE, elevated: false }
     }
     fn dir(name: &str) -> DesktopFile {
-        DesktopFile { name: name.into(), is_dir: true, size: 0, modified_ms: 5, attrs: attrs::DIRECTORY }
+        DesktopFile { name: name.into(), is_dir: true, size: 0, modified_ms: 5, attrs: attrs::DIRECTORY, elevated: false }
     }
     fn hidden(name: &str, extra: u32) -> DesktopFile {
         DesktopFile { attrs: attrs::HIDDEN | extra, ..f(name) }

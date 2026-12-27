@@ -102,14 +102,31 @@ pub struct PathFolders {
     pub public: Option<PathBuf>,
 }
 
+fn is_local_lnk(f: &DesktopFile) -> bool {
+    use rf_core::entry::attrs;
+    !f.is_dir
+        && f.attrs & (attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS) == 0
+        && f.name.len() > 4
+        && f.name.as_bytes()[f.name.len() - 4..].eq_ignore_ascii_case(b".lnk")
+}
+
+fn desktop_file_from(dir: &Path, e: &rf_core::Entry) -> DesktopFile {
+    let mut f = DesktopFile::from_entry(e);
+    // Only inspect the 24-byte MS-SHLLINK header of local (non-cloud-placeholder) `.lnk` files.
+    if is_local_lnk(&f) {
+        f.elevated = crate::shortcut::runs_as_admin_fast(&dir.join(&f.name));
+    }
+    f
+}
+
 fn list_path(dir: &Path) -> Result<Vec<DesktopFile>, String> {
     let mut out = Vec::new();
-    crate::list_dir(dir, 512, &|| false, &mut |batch| out.extend(batch.iter().map(DesktopFile::from_entry))).map_err(|e| e.to_string())?;
+    crate::list_dir(dir, 512, &|| false, &mut |batch| out.extend(batch.iter().map(|e| desktop_file_from(dir, e)))).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
 fn stat_path(dir: &Path, name: &str) -> Option<DesktopFile> {
-    crate::stat_entry(dir, name).ok().flatten().map(|e| DesktopFile::from_entry(&e))
+    crate::stat_entry(dir, name).ok().flatten().map(|e| desktop_file_from(dir, &e))
 }
 
 impl Folders for PathFolders {

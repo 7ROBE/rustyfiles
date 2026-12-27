@@ -166,17 +166,6 @@ pub fn list_keys_only() -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-/// The bin's own verbs (restore, delete) are carried out by the shell's file engine; with no shell window they are refused with a true
-/// message (`engine_guard::NoShellEngine`) instead of being started. There is no time limit on the verb itself once it runs: it has no
-/// sign of life to wait for, and its conflict prompts wait for the user.
-fn refuse_without_shell(op: crate::engine_guard::Op) -> anyhow::Result<()> {
-    use crate::engine_guard::{NoShellEngine, Plan, plan, shell_present};
-    match plan(op, shell_present()) {
-        Plan::Shell => Ok(()),
-        _ => Err(NoShellEngine { op }.into()),
-    }
-}
-
 /// Lists everything in the Recycle Bin (all drives), in shell order.
 pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
     let folder = bin_folder()?;
@@ -185,15 +174,59 @@ pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
     Ok(out)
 }
 
-/// Restores `items` to their original locations by invoking the shell's "undelete" verb
-/// (name-collision prompts come from the shell). Do not silently restore only part of a selection.
+/// Restores `items` to their original locations. When Explorer is present, invokes the shell's
+/// "undelete" verb; without Explorer, restores `$R` directly to its `$I` original path (creating
+/// missing parent folders and avoiding overwrites) and deletes the `$I` record.
 pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    // the bin's verb runs the shell's file engine: with no shell window it would sit in its own progress window for ever
-    refuse_without_shell(crate::engine_guard::Op::RestoreFromBin)?;
+    if !crate::engine_guard::shell_present() {
+        return restore_without_shell(items);
+    }
     invoke_on(items, s!("undelete"))
+}
+
+/// Native `$I`/`$R` restore used when no Explorer shell window exists.
+fn restore_without_shell(items: &[RecycleItem]) -> anyhow::Result<()> {
+    let mut restored_any = false;
+    for item in items {
+        let bin = Path::new(&item.parsing_path);
+        let meta = std::fs::symlink_metadata(bin)
+            .map_err(|_| anyhow::anyhow!(crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı")))?;
+        let is_dir = directory_attribute(std::os::windows::fs::MetadataExt::file_attributes(&meta));
+        let info_path = info_record_of(bin);
+        let original = info_path
+            .as_ref()
+            .and_then(|p| std::fs::File::open(p).ok())
+            .and_then(|f| read_record(f).ok().flatten())
+            .map(|r| PathBuf::from(r.original))
+            .or_else(|| {
+                (!item.original_location.is_empty() && !item.name.is_empty())
+                    .then(|| Path::new(&item.original_location).join(&item.name))
+            })
+            .ok_or_else(|| anyhow::anyhow!("missing original path for Recycle Bin item"))?;
+        let Some(parent) = original.parent() else {
+            anyhow::bail!("invalid original path for Recycle Bin item");
+        };
+        let Some(orig_name) = original.file_name().and_then(|n| n.to_str()) else {
+            anyhow::bail!("invalid original file name for Recycle Bin item");
+        };
+        std::fs::create_dir_all(parent)?;
+        let target_name = rf_core::copy_name::unique_restore_name(orig_name, is_dir, |cand| {
+            std::fs::symlink_metadata(parent.join(cand)).is_ok()
+        });
+        let target = parent.join(target_name);
+        std::fs::rename(bin, &target)?;
+        if let Some(info) = info_path {
+            let _ = std::fs::remove_file(info);
+        }
+        restored_any = true;
+    }
+    if restored_any {
+        crate::fastrecycle::notify_bin();
+    }
+    Ok(())
 }
 
 /// What [`restore_moved`] did.
@@ -289,11 +322,38 @@ pub fn drag_out(owner: HWND, ui_thread: u32, keys: &[String]) -> anyhow::Result<
 }
 
 /// Items of the bin dropped on one of our windows, given as the `$R` paths of the drop's file list: the bin's own data object for
-/// them is dropped on `dir` with the shell, which restores them there under their own names. Moving the `$R` paths with our own
-/// engine would leave them named `$R…` and leave their `$I` records in the bin. Call on the shell STA thread (`sta::run`).
+/// them is dropped on `dir` with the shell, which restores them there under their own names. Without Explorer, restores each `$R`
+/// directly into `dir` under its original `$I` filename and removes the `$I` record. Call on the shell STA thread (`sta::run`).
 pub fn drop_into(owner: HWND, dir: &std::path::Path, bin_paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
-    // (the shell's file engine does the move: with no shell window it would sit in its own progress window for ever)
-    refuse_without_shell(crate::engine_guard::Op::RestoreFromBin)?;
+    if !crate::engine_guard::shell_present() {
+        let mut moved = false;
+        std::fs::create_dir_all(dir)?;
+        for bin in bin_paths {
+            let meta = std::fs::symlink_metadata(bin)
+                .map_err(|_| anyhow::anyhow!(crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı")))?;
+            let is_dir = directory_attribute(std::os::windows::fs::MetadataExt::file_attributes(&meta));
+            let info_path = info_record_of(bin);
+            let orig_name = info_path
+                .as_ref()
+                .and_then(|p| std::fs::File::open(p).ok())
+                .and_then(|f| read_record(f).ok().flatten())
+                .and_then(|r| Path::new(&r.original).file_name().map(|n| n.to_string_lossy().into_owned()))
+                .or_else(|| bin.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "restored".to_string());
+            let target_name = rf_core::copy_name::unique_restore_name(&orig_name, is_dir, |cand| {
+                std::fs::symlink_metadata(dir.join(cand)).is_ok()
+            });
+            std::fs::rename(bin, dir.join(target_name))?;
+            if let Some(info) = info_path {
+                let _ = std::fs::remove_file(info);
+            }
+            moved = true;
+        }
+        if moved {
+            crate::fastrecycle::notify_bin();
+        }
+        return Ok(());
+    }
     let keys: Vec<String> = bin_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     let data = data_object(&keys)?;
     crate::sendto::drop_data(owner, dir, &data, windows::Win32::System::Ole::DROPEFFECT_MOVE)
@@ -378,12 +438,14 @@ const BIN_DELETE_QUIET_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF
 /// so Windows can present its administrator / UAC elevation prompt.
 const BIN_DELETE_ELEVATE_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOFX_SHOWELEVATIONPROMPT.0;
 
-/// Deletes exactly the items whose keys are given, for good: the shell's file engine deletes the bin's own items (built from the
-/// bin's ID list and theirs), so the item's `$R` data and `$I` record go together, and its scope is only the items found by key.
-/// No keys, or none found: an error, nothing is deleted.
+/// Deletes exactly the items whose keys are given, for good. With Explorer present, uses the
+/// shell's file engine (with elevation retry on protected items); without Explorer, permanently
+/// deletes each `$R` entry and its paired `$I` record directly through `fastdelete`.
 pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!keys.is_empty(), "no items to delete");
-    refuse_without_shell(crate::engine_guard::Op::DeleteFromBin)?;
+    if !crate::engine_guard::shell_present() {
+        return delete_without_shell(keys);
+    }
     let folder = bin_folder()?;
     let found = find_by_keys(&folder, keys)?;
     anyhow::ensure!(!found.is_empty(), crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı"));
@@ -450,6 +512,42 @@ fn finish_delete_items(aborted: bool, notify: impl FnOnce()) -> anyhow::Result<(
     // Deleting bin items through IFileOperation does not update the shell's Recycle Bin icon state on its own (issue 1844).
     notify();
     anyhow::ensure!(!aborted, "the deletion was cancelled");
+    Ok(())
+}
+
+/// Native `$R` + `$I` permanent deletion used when no Explorer shell window exists.
+fn delete_without_shell(keys: &[String]) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    let mut r_paths = Vec::new();
+    let mut targets = Vec::new();
+    for key in keys {
+        let norm = rf_core::recycle_bin::key_of(key);
+        if key.is_empty() || !seen.insert(norm) {
+            continue;
+        }
+        let p = PathBuf::from(key);
+        if std::fs::symlink_metadata(&p).is_err() {
+            continue;
+        }
+        r_paths.push(p.clone());
+        targets.push(p.clone());
+        if let Some(info) = info_record_of(&p)
+            && std::fs::symlink_metadata(&info).is_ok()
+        {
+            targets.push(info);
+        }
+    }
+    anyhow::ensure!(!r_paths.is_empty(), crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı"));
+    let tracker = std::sync::Arc::new(crate::fileops::Tracker::new(
+        Box::new(|_, _, _| {}),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    let ok = crate::fastdelete::delete_without_shell(&targets, tracker, 4)?;
+    crate::fastrecycle::notify_bin();
+    let remaining = r_paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).count();
+    if !ok || remaining > 0 {
+        return Err(crate::engine_guard::PartlyDone { op: crate::engine_guard::Op::PermanentDelete, left: Some(remaining.max(1)) }.into());
+    }
     Ok(())
 }
 
@@ -1075,15 +1173,64 @@ mod tests {
         restore(&[]).unwrap();
     }
 
-    /// With no shell window the bin's verbs are refused before anything is looked up or invoked (the real bin is not touched).
+    /// Without Explorer, Recycle Bin restore moves `$R` back to its `$I` original path (avoiding
+    /// overwrites) and deletes `$I`, and permanent delete removes both `$R` and `$I`.
     #[test]
-    fn without_a_shell_restoring_and_deleting_in_the_bin_are_refused() {
-        use crate::engine_guard::{NoShellEngine, Op, with_no_shell};
-        let item = RecycleItem { name: "x".into(), original_location: String::new(), deleted_ms: 0, size: 0, parsing_path: "no-such-item".into(), is_dir: false };
-        let e = with_no_shell(|| restore(&[item])).expect_err("refused");
-        assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::RestoreFromBin));
-        let e = with_no_shell(|| delete_by_keys(&["no-such-key".to_string()])).expect_err("refused");
-        assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::DeleteFromBin));
+    fn without_a_shell_restore_and_delete_work_natively_on_dollar_r_and_dollar_i() {
+        use crate::engine_guard::with_no_shell;
+        let root = std::env::temp_dir().join(format!("rf-bin-noshell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let dest = root.join("restored");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // 1. Native restore of file + nested folder + collision-safe restore
+        let orig_file = dest.join("notes.txt");
+        let r_file = bin.join("$R111111.txt");
+        let i_file = bin.join("$I111111.txt");
+        std::fs::write(&r_file, b"hello recycle").unwrap();
+        std::fs::write(&i_file, crate::fastrecycle::info_bytes(13, 133_000_000_000_000_000, &orig_file.to_string_lossy())).unwrap();
+
+        let orig_dir = dest.join("proj");
+        let r_dir = bin.join("$R222222");
+        let i_dir = bin.join("$I222222");
+        std::fs::create_dir_all(&r_dir).unwrap();
+        std::fs::write(r_dir.join("a.rs"), b"fn main(){}").unwrap();
+        std::fs::write(&i_dir, crate::fastrecycle::info_bytes(11, 133_000_000_000_000_000, &orig_dir.to_string_lossy())).unwrap();
+
+        let items = vec![
+            RecycleItem { name: "notes.txt".into(), original_location: dest.to_string_lossy().into(), deleted_ms: 0, size: 13, parsing_path: r_file.to_string_lossy().into(), is_dir: false },
+            RecycleItem { name: "proj".into(), original_location: dest.to_string_lossy().into(), deleted_ms: 0, size: 11, parsing_path: r_dir.to_string_lossy().into(), is_dir: true },
+        ];
+        with_no_shell(|| restore(&items)).unwrap();
+        assert_eq!(std::fs::read(&orig_file).unwrap(), b"hello recycle");
+        assert_eq!(std::fs::read(orig_dir.join("a.rs")).unwrap(), b"fn main(){}");
+        assert!(!r_file.exists() && !i_file.exists() && !r_dir.exists() && !i_dir.exists());
+
+        // Collision: restoring another notes.txt does not overwrite the existing one.
+        let r_dup = bin.join("$R333333.txt");
+        let i_dup = bin.join("$I333333.txt");
+        std::fs::write(&r_dup, b"older copy").unwrap();
+        std::fs::write(&i_dup, crate::fastrecycle::info_bytes(10, 133_000_000_000_000_000, &orig_file.to_string_lossy())).unwrap();
+        let dup_item = RecycleItem { name: "notes.txt".into(), original_location: dest.to_string_lossy().into(), deleted_ms: 0, size: 10, parsing_path: r_dup.to_string_lossy().into(), is_dir: false };
+        with_no_shell(|| restore(&[dup_item])).unwrap();
+        assert_eq!(std::fs::read(&orig_file).unwrap(), b"hello recycle");
+        assert_eq!(std::fs::read(dest.join("notes (2).txt")).unwrap(), b"older copy");
+        assert!(!r_dup.exists() && !i_dup.exists());
+
+        // 2. Native delete inside the bin removes both $R and $I (files and directories).
+        let r_del = bin.join("$R444444");
+        let i_del = bin.join("$I444444");
+        std::fs::create_dir_all(&r_del).unwrap();
+        std::fs::write(r_del.join("inner.bin"), b"bye").unwrap();
+        std::fs::write(&i_del, crate::fastrecycle::info_bytes(3, 133_000_000_000_000_000, &dest.join("old").to_string_lossy())).unwrap();
+        with_no_shell(|| delete_by_keys(&[r_del.to_string_lossy().into_owned()])).unwrap();
+        assert!(!r_del.exists() && !i_del.exists());
+
+        // Missing key returns an error.
+        assert!(with_no_shell(|| delete_by_keys(&[bin.join("$RNOPE").to_string_lossy().into_owned()])).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
