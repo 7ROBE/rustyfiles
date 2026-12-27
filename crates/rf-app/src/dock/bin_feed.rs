@@ -26,6 +26,11 @@ pub(super) struct BinState {
 
 impl Global for BinState {}
 
+/// Last known state of the Recycle Bin (`Some(true)` = has items, `Some(false)` = empty, `None` = not read yet).
+pub(super) fn full(cx: &App) -> Option<bool> {
+    cx.try_global::<BinState>().and_then(|s| s.full)
+}
+
 /// The key the bin's icon is cached under.
 pub(super) fn icon_key() -> String {
     plan::icon_key(&Place::RecycleBin.icon_source())

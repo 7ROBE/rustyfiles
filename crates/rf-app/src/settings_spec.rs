@@ -765,6 +765,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("tc_arrows_unmark", Some(Shortcuts), Child),
     // 1.9 input/global
     p("shell_clip_panel", Some(ShortcutsGlobal), Top),
+    p("clip_windows_backend", Some(ShortcutsGlobal), Child),
     p("clip_keep_pins", Some(ShortcutsGlobal), Child),
     p("shell_run_dialog", Some(ShortcutsGlobal), Top),
     p("shell_run_dialog_size", Some(ShortcutsGlobal), Child),
@@ -1488,6 +1489,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("menu_windows_icons", "Windows'un simgeleri: menülerde", Shown::Switch),
     ("show_flatten", "Düzleştirme seçeneğini göster", Shown::Switch),
     ("shell_clip_panel", "Win+V ile rustyfiles pano geçmişini aç", Shown::Switch),
+    ("clip_windows_backend", "Windows pano geçmişi altyapısını kullan", Shown::Switch),
     ("clip_keep_pins", "Sabitlenenler yeniden başlatınca da kalsın", Shown::Switch),
     ("shell_run_dialog", "Win+R ile rustyfiles Çalıştır penceresini aç", Shown::Switch),
     ("shell_run_dialog_size", "Çalıştır penceresinin boyutu", Shown::Name),

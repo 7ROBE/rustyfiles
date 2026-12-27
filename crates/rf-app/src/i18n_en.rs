@@ -4648,6 +4648,9 @@ pub const EN: &[(&str, &str)] = &[
     ("Win+K kısayolu ve denetim merkezindeki Yayınla düğmesi Windows'un gri Yayınla kutusu yerine rustyfiles'ın HyperGlass Yayınla panelini açar. Kapalıyken Windows'un Yayınla paneli açılır.", "Win+K and the Control Centre Cast button open rustyfiles' HyperGlass Cast flyout instead of Windows' grey Cast box. When off, Windows' Cast panel opens."),
     ("rustyfiles Yansıt panelini kullan", "Use the rustyfiles Project flyout"),
     ("Win+P kısayolu ve denetim merkezindeki Yansıt düğmesi Windows'un ekran değiştiricisi yerine rustyfiles'ın HyperGlass Yansıt panelini açar. Kapalıyken Windows'un Yansıt paneli açılır.", "Win+P and the Control Centre Project button open rustyfiles' HyperGlass Project flyout instead of Windows' display switcher. When off, Windows' Project panel opens."),
+    // Windows Clipboard History backend toggle
+    ("Windows pano geçmişi altyapısını kullan", "Use Windows clipboard history backend"),
+    ("Pano geçmişini Windows'un kendi pano geçmişi hizmetinden okur ve eşitler; rustyfiles güncellendiğinde veya yeniden başladığında kopyalarınız silinmez. Kapalıyken geçmiş yalnızca rustyfiles belleğinde tutulur.", "Reads and syncs clipboard history with Windows' own Clipboard History service so items are not lost when rustyfiles updates or restarts. When off, history stays in rustyfiles memory only."),
 ];
 
 

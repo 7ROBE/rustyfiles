@@ -8,6 +8,7 @@ pub mod listener;
 pub mod paste;
 pub mod pins;
 pub mod read;
+pub mod win_backend;
 
 /// GPUI explicitly answers WM_MOUSEACTIVATE with MA_ACTIVATE, overriding the extended style.
 /// Deliver the click but leave the caret and foreground in the program receiving the paste.
@@ -61,6 +62,7 @@ mod scans {
             ("paste.rs", include_str!("paste.rs")),
             ("pins.rs", include_str!("pins.rs")),
             ("caret.rs", include_str!("caret.rs")),
+            ("win_backend.rs", include_str!("win_backend.rs")),
         ] {
             let code = code_of(src);
             let mut rest = code.as_str();

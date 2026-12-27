@@ -7923,12 +7923,20 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         s.shell_clip_panel,
         |s, v| s.shell_clip_panel = v,
         || {
-            vec![Kid::of(sub(
-                p,
-                t!("Sabitlenenler yeniden başlatınca da kalsın"),
-                Some(t!("Yalnızca sabitledikleriniz, Windows hesabınız için şifrelenerek diske kaydedilir; diğer kopyalar bellekte kalır. Bu ayarı ya da pano geçmişini kapatınca dosya silinir.")),
-                sw("clipboard-keep-pins", p, s.clip_keep_pins, |s, v| s.clip_keep_pins = v),
-            ))]
+            vec![
+                Kid::of(sub(
+                    p,
+                    t!("Windows pano geçmişi altyapısını kullan"),
+                    Some(t!("Pano geçmişini Windows'un kendi pano geçmişi hizmetinden okur ve eşitler; rustyfiles güncellendiğinde veya yeniden başladığında kopyalarınız silinmez. Kapalıyken geçmiş yalnızca rustyfiles belleğinde tutulur.")),
+                    sw("clipboard-windows-backend", p, s.clip_windows_backend, |s, v| s.clip_windows_backend = v),
+                )),
+                Kid::of(sub(
+                    p,
+                    t!("Sabitlenenler yeniden başlatınca da kalsın"),
+                    Some(t!("Yalnızca sabitledikleriniz, Windows hesabınız için şifrelenerek diske kaydedilir; diğer kopyalar bellekte kalır. Bu ayarı ya da pano geçmişini kapatınca dosya silinir.")),
+                    sw("clipboard-keep-pins", p, s.clip_keep_pins, |s, v| s.clip_keep_pins = v),
+                )),
+            ]
         },
         cx,
     );

@@ -630,6 +630,14 @@ mod tests {
     }
 
     #[test]
+    fn clip_windows_backend_is_on_by_default_and_survives_a_save() {
+        assert!(Settings::default().clip_windows_backend);
+        assert!(Settings::parse_lenient("").unwrap().clip_windows_backend, "legacy settings default to Windows backend");
+        let custom = Settings { clip_windows_backend: false, ..Default::default() };
+        assert!(!Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().clip_windows_backend);
+    }
+
+    #[test]
     fn shell_clip_panel_is_off_by_default() {
         assert!(!Settings::default().shell_clip_panel);
         assert!(!Settings::parse_lenient("").unwrap().shell_clip_panel, "a file from before the switch reads it as off");

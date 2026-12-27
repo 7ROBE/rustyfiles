@@ -267,9 +267,16 @@ pub fn width(items: &[Item]) -> f32 {
     if items.iter().any(|i| matches!(i, Item::Row(Row::ImeSwitch(_)))) { METHODS_W } else { WIDTH }
 }
 
-/// The highlighted row after a step of `by` rows (wrapping), from `now` (`None`: from before the first or after the last). Pure.
-pub fn step(items: &[Item], now: Option<Row>, by: i32) -> Option<Row> {
-    let rows: Vec<Row> = items.iter().filter_map(|i| if let Item::Row(r) = i { Some(*r) } else { None }).collect();
+/// The highlighted row after a step of `by` rows (wrapping), from `now` (`None`: from before the first or after the last),
+/// skipping any row for which `disabled(row)` is true. Pure.
+pub fn step_enabled(items: &[Item], now: Option<Row>, by: i32, disabled: impl Fn(Row) -> bool) -> Option<Row> {
+    let rows: Vec<Row> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Row(r) if !disabled(*r) => Some(*r),
+            _ => None,
+        })
+        .collect();
     if rows.is_empty() {
         return None;
     }
@@ -281,6 +288,16 @@ pub fn step(items: &[Item], now: Option<Row>, by: i32) -> Option<Row> {
         None => n - 1,
     };
     Some(rows[next as usize])
+}
+
+/// The highlighted row after a step of `by` rows (wrapping), from `now` (`None`: from before the first or after the last). Pure.
+pub fn step(items: &[Item], now: Option<Row>, by: i32) -> Option<Row> {
+    step_enabled(items, now, by, |_| false)
+}
+
+/// Whether `row` should be disabled and greyed out when the Recycle Bin is empty.
+pub fn is_bin_row_disabled(row: Row, bin_empty: bool) -> bool {
+    bin_empty && matches!(row, Row::EmptyBin | Row::RestoreLastDeleted)
 }
 
 /// The IME's rows of the IME mode button's menu, and the input language's list of input methods (`switch`).
@@ -485,7 +502,8 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     }
     let (w, h) = (width(&items), height(&items));
     let ime = req.ime.clone();
-    let _ = handle.update(cx, |v, _, cx| v.on_open(items, ime, req.glass.clone(), cx));
+    let bin_state = (req.spot == Spot::RecycleBin).then(|| super::bin_feed::full(cx));
+    let _ = handle.update(cx, |v, _, cx| v.on_open(items, ime, req.glass.clone(), bin_state, cx));
     let k = if req.kind == host::Kind::Middle { host::size_on(req.mon, cx) } else { host::side_size_on(req.mon, cx) };
     // (a right click on the empty glass of a bottom dock opens the menu at the pointer, as a context menu: placed above the glass as from
     // an icon, it stood the room an icon grows into and the pointer's height in the glass above the click, issue 2069)
@@ -620,6 +638,8 @@ pub struct MenuView {
     confirm_yes: bool,
     confirm_count: Option<u64>,
     confirm_gen: u64,
+    /// True while the Recycle Bin is empty so "Empty the Recycle Bin" and "Restore the last deleted item" are greyed out.
+    bin_empty: bool,
 }
 
 impl MenuView {
@@ -640,10 +660,11 @@ impl MenuView {
             confirm_yes: false,
             confirm_count: None,
             confirm_gen: 0,
+            bin_empty: false,
         }
     }
 
-    fn on_open(&mut self, items: Vec<Item>, ime: Option<ImeMenu>, island: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
+    fn on_open(&mut self, items: Vec<Item>, ime: Option<ImeMenu>, island: Rc<RefCell<IslandGlass>>, bin_state: Option<Option<bool>>, cx: &mut Context<Self>) {
         self.retire_ime(cx);
         self.items = items;
         self.ime = ime;
@@ -653,9 +674,33 @@ impl MenuView {
         self.confirm_yes = false;
         self.confirm_count = None;
         self.confirm_gen = self.confirm_gen.wrapping_add(1);
+        self.bin_empty = bin_state.is_some_and(|s| s == Some(false));
         self.shown = true;
         self.closing = false;
         self.anim = Some((Instant::now(), true));
+        // Always refresh live bin state off the UI thread when opening the Recycle Bin menu so the
+        // empty/full state is exact even right after a delete or empty operation.
+        if bin_state.is_some() {
+            let g = self.confirm_gen;
+            cx.spawn(async move |this, cx| {
+                let full = cx.background_executor().spawn(async { rf_win::recycle::is_full() }).await;
+                let _ = this.update(cx, |me, cx| {
+                    if me.shown && me.confirm_gen == g
+                        && let Some(full) = full
+                    {
+                        let empty = !full;
+                        if me.bin_empty != empty {
+                            me.bin_empty = empty;
+                            if me.hot.is_some_and(|r| is_bin_row_disabled(r, empty)) {
+                                me.hot = None;
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -703,6 +748,9 @@ impl MenuView {
     }
 
     fn hover(&mut self, row: Row, on: bool, cx: &mut Context<Self>) {
+        if is_bin_row_disabled(row, self.bin_empty) {
+            return;
+        }
         if on {
             self.hot = Some(row);
         } else if self.hot == Some(row) {
@@ -715,7 +763,7 @@ impl MenuView {
 
     /// A row was chosen: do it, and put the menu away.
     fn choose(&mut self, row: Row, cx: &mut Context<Self>) {
-        if !self.live() {
+        if !self.live() || is_bin_row_disabled(row, self.bin_empty) {
             return;
         }
         let before = super::control::MenuSettings::of(cx.global::<crate::settings::Settings>());
@@ -887,11 +935,11 @@ impl MenuView {
                 }
                 return;
             }
-            "down" => self.hot = step(&self.items, self.hot, 1),
-            "up" => self.hot = step(&self.items, self.hot, -1),
-            "tab" => self.hot = step(&self.items, self.hot, if shift { -1 } else { 1 }),
-            "home" => self.hot = step(&self.items, None, 1),
-            "end" => self.hot = step(&self.items, None, -1),
+            "down" => self.hot = step_enabled(&self.items, self.hot, 1, |r| is_bin_row_disabled(r, self.bin_empty)),
+            "up" => self.hot = step_enabled(&self.items, self.hot, -1, |r| is_bin_row_disabled(r, self.bin_empty)),
+            "tab" => self.hot = step_enabled(&self.items, self.hot, if shift { -1 } else { 1 }, |r| is_bin_row_disabled(r, self.bin_empty)),
+            "home" => self.hot = step_enabled(&self.items, None, 1, |r| is_bin_row_disabled(r, self.bin_empty)),
+            "end" => self.hot = step_enabled(&self.items, None, -1, |r| is_bin_row_disabled(r, self.bin_empty)),
             _ => return,
         }
         cx.notify();
@@ -1132,6 +1180,7 @@ impl Render for MenuView {
                     .child(div().px(px(6.)).py(px(1.)).rounded(px(4.)).border_1().border_color(line).text_size(px(11.)).text_color(secondary).child(t!("Windows + Boşluk")))
                     .into_any_element(),
                 Item::Row(row) => {
+                    let disabled = is_bin_row_disabled(row, self.bin_empty);
                     let (glyph, mut text_of, hint) = label(row);
                     let tick = match row {
                         Row::ImeMode(m) => Some(self.ime.as_ref().and_then(|i| i.target).is_some_and(|(_, now)| now == m)),
@@ -1154,13 +1203,16 @@ impl Render for MenuView {
                         .gap(px(10.))
                         .items_center()
                         .rounded(px(8.))
-                        .cursor_pointer()
-                        .when(self.hot == Some(row), move |d| d.bg(hover))
+                        .when(disabled, |d| d.opacity(0.42))
+                        .when(!disabled, |d| {
+                            d.cursor_pointer()
+                                .when(self.hot == Some(row), move |d| d.bg(hover))
+                                .on_hover(cx.listener(move |this, on: &bool, _, cx| this.hover(row, *on, cx)))
+                                .on_click(cx.listener(move |this, _, _, cx| this.choose(row, cx)))
+                        })
                         .child(div().size(px(18.)).flex_shrink_0().flex().items_center().justify_center().child(lead))
                         .child(div().flex_1().min_w_0().truncate().child(text_of))
                         .when_some(hint, move |d, h| d.child(div().flex_shrink_0().text_xs().text_color(secondary).child(h)))
-                        .on_hover(cx.listener(move |this, on: &bool, _, cx| this.hover(row, *on, cx)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.choose(row, cx)))
                         .into_any_element()
                 }
                 Item::Header(head) => div()
@@ -1249,6 +1301,16 @@ mod tests {
         // discussion 1439: the Recycle Bin's icon can empty it, and either place can be hidden on its own
         assert_eq!(rows(&items(Spot::RecycleBin, false, true, &[], false)), [Row::OpenBin, Row::RestoreLastDeleted, Row::EmptyBin, Row::HidePlace(rf_win::dock::Place::RecycleBin), Row::DockSettings]);
         assert_eq!(rows(&items(Spot::Downloads, false, true, &[], false)), [Row::OpenDownloads, Row::HidePlace(rf_win::dock::Place::Downloads), Row::DockSettings]);
+        // When the Recycle Bin is empty, EmptyBin and RestoreLastDeleted are disabled and skipped by keyboard navigation.
+        let bin = items(Spot::RecycleBin, false, true, &[], false);
+        assert!(super::is_bin_row_disabled(Row::EmptyBin, true));
+        assert!(super::is_bin_row_disabled(Row::RestoreLastDeleted, true));
+        assert!(!super::is_bin_row_disabled(Row::OpenBin, true));
+        assert!(!super::is_bin_row_disabled(Row::EmptyBin, false));
+        assert_eq!(
+            super::step_enabled(&bin, Some(Row::OpenBin), 1, |r| super::is_bin_row_disabled(r, true)),
+            Some(Row::HidePlace(rf_win::dock::Place::RecycleBin))
+        );
         assert_eq!(rows(&items(Spot::TaskManager, false, true, &[], false)), [Row::TaskManager, Row::HidePlace(rf_win::dock::Place::TaskManager), Row::DockSettings]);
     }
 
