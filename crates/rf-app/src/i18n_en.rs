@@ -4611,6 +4611,21 @@ pub const EN: &[(&str, &str)] = &[
     ("Kopya", "Copy"),
     // Native Fluent / HyperGlass toast notification banners
     ("+{n} bildirim daha", "+{n} more in Notifications"),
+    // Control Centre: Night Light warmth slider, DND toggle & inline Bluetooth discovery/pairing
+    ("Gece ışığı (sağ tık: renk sıcaklığı)", "Night light (right-click: color temperature)"),
+    ("Rahatsız etmeyin: açık", "Do not disturb: on"),
+    ("Renk sıcaklığı", "Color temperature"),
+    ("Sıcak", "Warm"),
+    ("Orta sıcaklık", "Balanced"),
+    ("Gece ışığı ayarları", "Night light settings"),
+    ("Yakındaki cihazları tara", "Scan nearby devices"),
+    ("Taranıyor… (durdur)", "Scanning… (stop)"),
+    ("Yakında eşleştirilebilir cihaz aranıyor…", "Looking for nearby devices…"),
+    ("Eşleştiriliyor…", "Pairing…"),
+    ("PIN gerekiyor · Ayarlar", "PIN required · Settings"),
+    ("Eşleştirme başarısız", "Pairing failed"),
+    ("Eşleştirmeyi kaldır", "Unpair"),
+    ("Kaldırılıyor…", "Removing…"),
 ];
 
 

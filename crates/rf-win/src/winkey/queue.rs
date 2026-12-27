@@ -238,6 +238,9 @@ const CODE_COMBO_MINIMIZE_ALL: u32 = 0x76;
 const CODE_COMBO_RESTORE_MINIMIZED: u32 = 0x77;
 const CODE_COMBO_PROJECT: u32 = 0x78;
 const CODE_COMBO_SCREENSHOT: u32 = 0x79;
+const CODE_COMBO_VOLUME_MIXER: u32 = 0x7A;
+const CODE_COMBO_CALENDAR: u32 = 0x7B;
+const CODE_COMBO_CAST: u32 = 0x7C;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -299,6 +302,9 @@ impl Posted {
             Posted::WinCombo(Combo::RestoreMinimized) => CODE_COMBO_RESTORE_MINIMIZED,
             Posted::WinCombo(Combo::Project) => CODE_COMBO_PROJECT,
             Posted::WinCombo(Combo::Screenshot) => CODE_COMBO_SCREENSHOT,
+            Posted::WinCombo(Combo::VolumeMixer) => CODE_COMBO_VOLUME_MIXER,
+            Posted::WinCombo(Combo::Calendar) => CODE_COMBO_CALENDAR,
+            Posted::WinCombo(Combo::Cast) => CODE_COMBO_CAST,
             Posted::ClipKey(k) => CODE_CLIP + k.index() as u32,
             Posted::EmojiKey { key, session } => {
                 let tag = u64::from(session) << 16;
@@ -353,6 +359,9 @@ impl Posted {
             CODE_COMBO_RESTORE_MINIMIZED => Some(Posted::WinCombo(Combo::RestoreMinimized)),
             CODE_COMBO_PROJECT => Some(Posted::WinCombo(Combo::Project)),
             CODE_COMBO_SCREENSHOT => Some(Posted::WinCombo(Combo::Screenshot)),
+            CODE_COMBO_VOLUME_MIXER => Some(Posted::WinCombo(Combo::VolumeMixer)),
+            CODE_COMBO_CALENDAR => Some(Posted::WinCombo(Combo::Calendar)),
+            CODE_COMBO_CAST => Some(Posted::WinCombo(Combo::Cast)),
             CODE_TASK_MANAGER => Some(Posted::TaskManager),
             CODE_VOLUME_MUTE => Some(Posted::Volume(VolumeAction::ToggleMute)),
             CODE_VOLUME_DOWN => Some(Posted::Volume(VolumeAction::Down)),

@@ -164,14 +164,22 @@ pub fn toggle_start(cx: &mut App) -> bool {
     panel::toggle_start_reported(cx)
 }
 
-/// Win+A and Win+N: the right island's control centre or notification panel, as a click on its symbol does, on the monitor that has
-/// the pointer (closed wherever it is when it is the open one). False: no right island to sit above.
+/// Win+A, Win+Ctrl+V, Win+N, and Win+Alt+D: the right island's control centre (or its volume mixer),
+/// notification panel, or calendar flyout on the monitor that has the pointer (closed wherever it is when already open).
 pub fn toggle_control_centre(cx: &mut App) -> bool {
     panel::toggle_right_by_key(panel::CONTROL_CENTRE_ID, panel::toggle_control_centre_on, cx)
 }
 
+pub fn toggle_volume_mixer(cx: &mut App) -> bool {
+    panel::toggle_right_by_key(panel::CONTROL_CENTRE_ID, panel::toggle_mixer_on, cx)
+}
+
 pub fn toggle_notifications(cx: &mut App) -> bool {
     panel::toggle_right_by_key(panel::NOTIFICATIONS, panel::toggle_notifications_on, cx)
+}
+
+pub fn toggle_calendar(cx: &mut App) -> bool {
+    panel::toggle_right_by_key(panel::CALENDAR, panel::toggle_calendar_on, cx)
 }
 
 /// Win+X: the Start button's menu of system tools on the dock in use, as a right click on the logo opens it. False when no Dock runs.

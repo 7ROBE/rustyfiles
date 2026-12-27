@@ -92,7 +92,7 @@ pub struct KeyLayer {
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
     remote_keys: [Option<bool>; 5],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 30],
+    combo_down: [bool; 31],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
@@ -125,7 +125,7 @@ impl KeyLayer {
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
             remote_win: [false; 2],
             remote_keys: [None; 5],
-            combo_down: [false; 30],
+            combo_down: [false; 31],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
             clip_once: [false; ClipKey::ALL.len()],
@@ -307,13 +307,20 @@ impl KeyLayer {
             }
         } else if (win_key || self.shared.win_e_on() || self.shared.win_r_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
             let shell_combos = win_key && self.shared.combos_on();
-            // A permission for one key must never enable the other, Win+Tab or Win+Space.
+            let alt = k.flags & LLKHF_ALTDOWN != 0;
+            let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
+            // (Win+Shift+*, Win+Ctrl+*, and Win+Alt+* each require their modifier alone)
+            let shift_only = k.mods.shift() && !k.mods.ctrl() && !alt;
+            let ctrl_only = k.mods.ctrl() && !k.mods.shift() && !alt;
+            let alt_only = alt && !k.mods.shift() && !k.mods.ctrl();
+            // A permission for one key must never enable the other, Win+Tab, Win+Space, or Win+Ctrl+V.
             use crate::shellhost::input_panel::View;
-            let own_panel = match k.vk {
-                VK_OEM_PERIOD => self.shared.emoji_on() && (shell_combos || self.shared.panel_available(View::Emoji)),
-                VK_V => self.shared.history_on() && (shell_combos || self.shared.panel_available(View::Clipboard)),
-                _ => false,
-            };
+            let own_panel = !modifier_held
+                && match k.vk {
+                    VK_OEM_PERIOD => self.shared.emoji_on() && (shell_combos || self.shared.panel_available(View::Emoji)),
+                    VK_V => self.shared.history_on() && (shell_combos || self.shared.panel_available(View::Clipboard)),
+                    _ => false,
+                };
             let panel_key = if own_panel { !stand_down } else { shell_combos };
             // A chord the user keeps for another program (issue 4296): it is still followed, so that the hold is no tap and its repeats
             // are no second chord, but nothing is swallowed, masked or posted.
@@ -324,18 +331,14 @@ impl KeyLayer {
             };
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
-            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB | super::machine::VK_LEFT | super::machine::VK_RIGHT | super::machine::VK_UP | super::machine::VK_DOWN | super::machine::VK_M | super::machine::VK_P | super::machine::VK_SNAPSHOT)) &&
+            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB | super::machine::VK_LEFT | super::machine::VK_RIGHT | super::machine::VK_UP | super::machine::VK_DOWN | super::machine::VK_M | super::machine::VK_P | super::machine::VK_K | super::machine::VK_SNAPSHOT)) &&
                 self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
                 self.win.forget_held();
                 self.held.lwin = false;
                 self.held.rwin = false;
                 self.shared.set_believed(self.held.tracked());
             }
-            let alt = k.flags & LLKHF_ALTDOWN != 0;
-            let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
-            // (Win+Shift+S needs to know that Shift is the ONLY modifier held)
-            let shift_only = k.mods.shift() && !k.mods.ctrl() && !alt;
-            match self.win.feed_ex(k.vk, k.down, k.injected(), modifier_held, shift_only, panel_key) {
+            match self.win.feed_mods(k.vk, k.down, k.injected(), modifier_held, shift_only, ctrl_only, alt_only, panel_key) {
                 WinOutcome::Tap if win_key => {
                     // the mask goes in BEFORE the release is let through; in log-only mode nothing is sent
                     self.send_mask(log_only);
@@ -345,7 +348,14 @@ impl KeyLayer {
                 WinOutcome::Combo(c)
                     if own_panel
                         || (shell_combos
-                            && !matches!(c, super::machine::Combo::Search | super::machine::Combo::ControlCentre | super::machine::Combo::Notifications)
+                            && !matches!(
+                                c,
+                                super::machine::Combo::Search
+                                    | super::machine::Combo::ControlCentre
+                                    | super::machine::Combo::Notifications
+                                    | super::machine::Combo::VolumeMixer
+                                    | super::machine::Combo::Calendar
+                            )
 )
                         || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
                         || (c == super::machine::Combo::Run && self.shared.win_r_on())
@@ -722,6 +732,7 @@ fn combo_slot(vk: u32) -> Option<usize> {
         super::machine::VK_M => Some(27),
         super::machine::VK_P => Some(28),
         super::machine::VK_SNAPSHOT => Some(29),
+        super::machine::VK_K => Some(30),
         _ => None,
     }
 }
@@ -2036,8 +2047,8 @@ mod tests {
         r.feed.push_raw(KEY_E, SCAN_E, 0, false);
         r.feed.push_raw(VK_LSHIFT, 0x2A, 0, false);
         r.win_up(VK_LWIN);
-        // Win+L, Win+K (Win+Tab is ours with no Explorer since issue 2731: see `win_and_tab_opens_the_switcher_only_with_no_explorer`)
-        for key in [0x4C, 0x4B] {
+        // Win+L, Win+J (Win+Tab and Win+K are ours with no Explorer)
+        for key in [0x4C, 0x4A] {
             r.win_down(VK_LWIN);
             assert!(!r.feed.push_raw(key, 0x1E, 0, true));
             r.feed.push_raw(key, 0x1E, 0, false);
@@ -2960,5 +2971,71 @@ mod tests {
         r.win_up(VK_LWIN);
         assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::Run)]);
         assert_eq!(r.mask.sent(), 1);
+    }
+
+    #[test]
+    fn win_ctrl_v_win_alt_d_and_win_k_follow_panel_and_shell_gates() {
+        use crate::winkey::Combo;
+        use crate::winkey::machine::VK_K;
+
+        // Win+Ctrl+V: gated on control_centre panel (not clipboard history).
+        let mut r = rig();
+        r.shared.set_history(true);
+        r.shared.set_panels(false, false);
+        r.win_down(VK_LWIN);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(!r.feed.push_raw(VK_V, 0x2F, 0, true), "off when control centre is off, even if clipboard history is on");
+        r.feed.push_raw(VK_V, 0x2F, 0, false);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+        r.win_up(VK_LWIN);
+        assert!(r.posted().is_empty());
+
+        r.shared.set_panels(true, false);
+        r.win_down(VK_LWIN);
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, true);
+        assert!(r.feed.push_raw(VK_V, 0x2F, 0, true), "Win+Ctrl+V swallowed");
+        assert!(r.feed.push_raw(VK_V, 0x2F, 0, false), "release swallowed");
+        r.feed.push_raw(VK_LCONTROL, 0x1D, 0, false);
+        r.win_up(VK_LWIN);
+        assert_eq!(r.posted(), vec![Posted::WinCombo(Combo::VolumeMixer)]);
+        assert_eq!(r.mask.sent(), 1);
+
+        // Win+Alt+D: gated on calendar_on.
+        let mut cal = rig();
+        cal.shared.set_calendar_panel(false);
+        cal.win_down(VK_LWIN);
+        cal.alt_down();
+        assert!(!cal.feed.push_raw(VK_D, 0x20, ALT_DOWN, true), "off when calendar panel is off");
+        cal.feed.push_raw(VK_D, 0x20, ALT_DOWN, false);
+        cal.alt_up();
+        cal.win_up(VK_LWIN);
+        assert!(cal.posted().is_empty());
+
+        cal.shared.set_calendar_panel(true);
+        cal.win_down(VK_LWIN);
+        cal.alt_down();
+        assert!(cal.feed.push_raw(VK_D, 0x20, ALT_DOWN, true), "Win+Alt+D swallowed");
+        assert!(cal.feed.push_raw(VK_D, 0x20, ALT_DOWN, false), "release swallowed");
+        cal.alt_up();
+        cal.win_up(VK_LWIN);
+        assert_eq!(cal.posted(), vec![Posted::WinCombo(Combo::Calendar)]);
+        assert_eq!(cal.mask.sent(), 1);
+
+        // Win+K: Shell mode only (combos_on).
+        let mut cast = rig();
+        cast.shared.set_combos(false);
+        cast.win_down(VK_LWIN);
+        assert!(!cast.feed.push_raw(VK_K, 0x25, 0, true), "beside Explorer Win+K passes");
+        cast.feed.push_raw(VK_K, 0x25, 0, false);
+        cast.win_up(VK_LWIN);
+        assert!(cast.posted().is_empty());
+
+        cast.shared.set_combos(true);
+        cast.win_down(VK_LWIN);
+        assert!(cast.feed.push_raw(VK_K, 0x25, 0, true), "Win+K swallowed in Shell mode");
+        assert!(cast.feed.push_raw(VK_K, 0x25, 0, false), "release swallowed");
+        cast.win_up(VK_LWIN);
+        assert_eq!(cast.posted(), vec![Posted::WinCombo(Combo::Cast)]);
+        assert_eq!(cast.mask.sent(), 1);
     }
 }

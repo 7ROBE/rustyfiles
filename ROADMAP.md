@@ -10,9 +10,9 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 
 ---
 
-## Progress Tracker (~89% Overall)
-- **File Explorer:** ~90% (fast listing, tabs/panes, `fastcopy`/`fastdelete`/`fastrecycle`, shellless Recycle Bin restore/delete/drop-out, shellless same-folder copy, built-in 9-tab Properties, archives, DirectLook, HyperSearch + Command Palette, 64-bit Open/Save dialog)
-- **Desktop Shell:** ~86% (Desktop cover + shortcut/UAC/cloud overlays, Dock/Taskbar, Start menu, Control Centre w/ mixer & DDC/CI, Notification Center panel, **Native Fluent/HyperGlass Toast Banners & Tray Balloons**, Tray host + AppBar server, Alt+Tab / Win+Tab switcher, Modern `Win+R`, `Win+P` Display Switcher flyout, `Win+Arrows` Aero Snap, `Win+M`/`Win+Shift+M`, `Win+Shift+S` Snip & `Win+PrtScn`, Emoji/Clipboard panel)
+## Progress Tracker (~91% Overall)
+- **File Explorer:** ~91% (fast listing, tabs/panes, `fastcopy`/`fastdelete`/`fastrecycle`, shellless Recycle Bin restore/delete/drop-out/empty, shellless same-folder copy, built-in 9-tab Properties, archives, DirectLook, HyperSearch + Command Palette, 64-bit Open/Save dialog)
+- **Desktop Shell:** ~88% (Desktop cover + shortcut/UAC/cloud overlays, Dock/Taskbar, Start menu, **Control Centre w/ Wi-Fi password prompt, Night Light warmth slider, inline Bluetooth pairing, Volume Mixer, DND & HyperGlass Project quick tiles**, Notification Center panel, Native Fluent/HyperGlass Toast Banners & Tray Balloons, Tray host + AppBar server, Alt+Tab / Win+Tab switcher, Modern `Win+R`, `Win+P` Display Switcher flyout, `Win+Arrows` Aero Snap, `Win+M`/`Win+Shift+M`, `Win+Ctrl+V`/`Win+Alt+D`/`Win+K`, `Win+Shift+S` Snip & `Win+PrtScn`, Emoji/Clipboard panel)
 
 ### Completed in This Fork
 - [x] **Independent Fork Setup & Auto-Update Isolation** (`installer.rs`, `settings_view.rs`, `whats_new.rs`, local `update-custom-nightly.ps1`)
@@ -36,19 +36,19 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 - [x] Route legacy System Tray balloon tips (`NIF_INFO` from `rf-win/src/trayhost`) through the same native banner stack without waking strip redraws.
 - [x] Respect Windows **Do Not Disturb** (`rf-win/src/toasts/mute`), open Notification panel, and exclusive full-screen game suppression, plus `--toast-preview` for live QA.
 
-### Milestone 2 — Control Centre & Shell Flyout Parity *(Very Close · Shell +2%)*
-> **Already built:** Control Centre already has Wi-Fi list/connect-saved, Bluetooth radio & audio, per-app Volume Mixer (`dock_volume_mixer`), Mic card, Media controls, and DDC/CI monitor brightness.
-- [ ] **In-Flyout Wi-Fi Password Prompt:** Enter WPA2/WPA3 credentials and connect to new networks directly via `WlanSetProfile` + `WlanConnect` without leaving the Control Centre.
-- [ ] **Native Night Light / Color Temperature:** Warm-tint toggle and color-temperature slider directly in Control Centre.
-- [ ] **Inline Bluetooth Discovery & Pairing:** Discover nearby devices and pair/unpair inside the Bluetooth detail view (WinRT `DeviceInformation` / `DevicePairing`).
-- [ ] **Control Centre Quick Tiles:** Wire a **Project (`Win+P`)** tile directly to `display_flyout` and a **Do Not Disturb** tile to Milestone 1's Toast Banner engine.
-- [ ] **Missing Shell Flyout Shortcuts:** `Win+Ctrl+V` (open Control Centre directly on Volume Mixer / Outputs), `Win+Alt+D` (toggle Calendar/Clock flyout), and `Win+K` (Cast / Wireless Display).
+### Milestone 2 — Control Centre & Shell Flyout Parity *(Completed · Shell +2%)*
+> **Done:** Built native Windows CloudStore Night Light toggle + live `1200 K – 6500 K` warmth slider (`rf-win/src/sysstatus/nightlight.rs`), on-demand WinRT Bluetooth nearby discovery/pairing/unpairing (`rf-win/src/sysstatus/btpair.rs`), wired Control Centre's Project tile to `display_flyout` and Focus tile to native DND, and added `Win+Ctrl+V` (Volume Mixer), `Win+Alt+D` (Calendar), and `Win+K` (Cast) to `winkey` + `keylayer`.
+- [x] **In-Flyout Wi-Fi Password Prompt:** Enter WPA2/WPA3 credentials and connect to new networks directly via `WlanSetProfile` + `WlanConnect` without leaving the Control Centre.
+- [x] **Native Night Light / Color Temperature:** 1-click warm-tint toggle, inline & detail `1200 K – 6500 K` color-temperature slider, and warmth presets directly in Control Centre.
+- [x] **Inline Bluetooth Discovery & Pairing:** On-demand nearby device scanning and inline pair/unpair inside the Bluetooth detail view (WinRT `DeviceInformation` / `DeviceInformationCustomPairing`).
+- [x] **Control Centre Quick Tiles:** Wired **Project (`Win+P`)** tile directly to `display_flyout` and **Do Not Disturb** tile to Milestone 1's Toast Banner engine.
+- [x] **Missing Shell Flyout Shortcuts:** `Win+Ctrl+V` (open Control Centre directly on Volume Mixer), `Win+Alt+D` (toggle Calendar/Clock flyout), and `Win+K` (Cast / Wireless Display).
 
-### Milestone 3 — Zero-Explorer File Operations Engine *(Closest Explorer Gap · Explorer +4%)*
-> **Already built:** `crates/rf-elevate` (`rustyfiles-elevated.exe`, `HELPER_VERSION = 10`) already provides a secure, scoped Program Files elevated helper over a user-SID named pipe.
+### Milestone 3 — Zero-Explorer File Operations Engine *(Next · Closest Explorer Gap · Explorer +3%)*
+> **Already built:** `crates/rf-elevate` (`rustyfiles-elevated.exe`, `HELPER_VERSION = 10`) already provides a secure, scoped Program Files elevated helper over a user-SID named pipe, and shellless Empty Recycle Bin is live in `rf-win/src/recycle.rs`.
 - [ ] **Elevated Protected-Folder File Ops (`rf-elevate` v11):** Add scoped, user-confirmed elevated `copy` / `move` / `delete` / `mkdir` / `rename` requests so operations in `Program Files`, `C:\Windows`, and `ProgramData` succeed in Shell mode with zero `IFileOperation` / `NoShellEngine` errors.
 - [ ] **Explorer-Free Recycle Bin Cut/Paste (`Ctrl+X`) & Drag-Out:** Replace the last `IContextMenu("cut")` / `IDataObject` shell dependency in `rf-win/src/recycle.rs` with native `$R`/`$I` handling when Explorer is absent.
-- [ ] **Explorer-Free Empty Recycle Bin:** Add direct `$Recycle.Bin` purge (`fastdelete` + `notify_bin`) fallback for `SHEmptyRecycleBinW` when `!shell_present()`.
+- [x] **Explorer-Free Empty Recycle Bin:** Direct `$Recycle.Bin` purge (`empty_bin_dirs` / `empty_without_shell`) fallback for `SHEmptyRecycleBinW` when `!shell_present()`.
 - [ ] **Zero-Refusal Delete-to-Bin (`Op::RecycleDelete`):** Ensure `fastrecycle` covers all local filesystems (NTFS, ReFS, FAT32, exFAT) cleanly without falling back to `IFileOperation` in Shell mode.
 
 ### Milestone 4 — 32-Bit Open/Save Dialogs (`WOW6432Node`) & Editable In-App Properties *(Explorer +4%)*

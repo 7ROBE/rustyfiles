@@ -73,12 +73,19 @@ pub enum Combo {
     Project,
     /// Win+PrintScreen: instant full-screen screenshot saved to Pictures\Screenshots and clipboard in Shell mode.
     Screenshot,
+    /// Win+Ctrl+V: open Control Centre directly on the Volume Mixer (taken when our control centre is active).
+    VolumeMixer,
+    /// Win+Alt+D: toggle the Dock Calendar / Clock flyout (taken when our calendar panel is active).
+    Calendar,
+    /// Win+K: Cast / Wireless Display discovery in Shell mode.
+    Cast,
 }
 
 pub const VK_E: u32 = 0x45;
 pub const VK_D: u32 = 0x44;
 pub const VK_R: u32 = 0x52;
 pub const VK_I: u32 = 0x49;
+pub const VK_K: u32 = 0x4B;
 pub const VK_X: u32 = 0x58;
 pub const VK_S: u32 = 0x53;
 pub const VK_V: u32 = 0x56;
@@ -98,10 +105,26 @@ pub const VK_TAB: u32 = 0x09;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_LSHIFT: u32 = 0xA0;
 pub const VK_RSHIFT: u32 = 0xA1;
+pub const VK_CONTROL: u32 = 0x11;
+pub const VK_LCONTROL: u32 = 0xA2;
+pub const VK_RCONTROL: u32 = 0xA3;
+pub const VK_MENU: u32 = 0x12;
+pub const VK_LMENU: u32 = 0xA4;
+pub const VK_RMENU: u32 = 0xA5;
 
 /// Whether `vk` is one of the Shift keys.
 pub const fn is_shift(vk: u32) -> bool {
     vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT
+}
+
+/// Whether `vk` is one of the Control keys.
+pub const fn is_ctrl(vk: u32) -> bool {
+    vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL
+}
+
+/// Whether `vk` is one of the Alt keys.
+pub const fn is_alt(vk: u32) -> bool {
+    vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU
 }
 
 /// The chord a key makes with a Windows key alone, if it is one of ours (Win+Shift+S needs the Shift and is decided in
@@ -123,6 +146,7 @@ const fn combo_of(vk: u32, input_panels: bool) -> Option<Combo> {
         VK_DOWN if input_panels => Some(Combo::SnapDown),
         VK_M if input_panels => Some(Combo::MinimizeAll),
         VK_P if input_panels => Some(Combo::Project),
+        VK_K if input_panels => Some(Combo::Cast),
         VK_SNAPSHOT if input_panels => Some(Combo::Screenshot),
         // (Win+Shift+S is the snip: a held Shift keeps it out of here)
         VK_S | VK_Q => Some(Combo::Search),
@@ -164,16 +188,20 @@ pub struct WinMachine {
     last_combo: Option<u32>,
     /// Win+Shift+S is still possible: no Ctrl or Alt was held at the press, nothing but Shift keys has been pressed since.
     snip_ok: bool,
+    /// Win+Ctrl+* (e.g. Win+Ctrl+V) is still possible: no Shift or Alt was held at the press, nothing but Ctrl keys pressed since.
+    ctrl_ok: bool,
+    /// Win+Alt+* (e.g. Win+Alt+D) is still possible: no Shift or Ctrl was held at the press, nothing but Alt keys pressed since.
+    alt_ok: bool,
 }
 
 impl WinMachine {
     pub const fn new() -> WinMachine {
-        WinMachine { left: false, right: false, armed: false, clean: false, combo_ok: false, last_combo: None, snip_ok: false }
+        WinMachine { left: false, right: false, armed: false, clean: false, combo_ok: false, last_combo: None, snip_ok: false, ctrl_ok: false, alt_ok: false }
     }
 
     /// The hook came up (or came up again) with these Windows keys already down: their releases are not taps.
     pub const fn seeded(left_down: bool, right_down: bool) -> WinMachine {
-        WinMachine { left: left_down, right: right_down, armed: false, clean: false, combo_ok: false, last_combo: None, snip_ok: false }
+        WinMachine { left: left_down, right: right_down, armed: false, clean: false, combo_ok: false, last_combo: None, snip_ok: false, ctrl_ok: false, alt_ok: false }
     }
 
     /// A key event while the layer is NOT looking (it stands down, or the setting is off). The machine only learns which Windows keys
@@ -194,6 +222,8 @@ impl WinMachine {
         self.combo_ok = false;
         self.last_combo = None;
         self.snip_ok = false;
+        self.ctrl_ok = false;
+        self.alt_ok = false;
     }
 
     /// The keyboard says no Windows key is down although this machine believed one was (a release it never saw): forget the hold, so
@@ -216,6 +246,22 @@ impl WinMachine {
     /// not), which is what Win+Shift+S needs at the press of the Windows key and again at the press of S.
     /// Beside Explorer, its panel keys count as other keys during the hold (issue 1097).
     pub fn feed_ex(&mut self, vk: u32, down: bool, injected: bool, modifier_held: bool, shift_only: bool, input_panels: bool) -> WinOutcome {
+        self.feed_mods(vk, down, injected, modifier_held, shift_only, false, false, input_panels)
+    }
+
+    /// Full modifier-aware feed supporting Win+Shift+* (`shift_only`), Win+Ctrl+* (`ctrl_only`), and Win+Alt+* (`alt_only`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_mods(
+        &mut self,
+        vk: u32,
+        down: bool,
+        injected: bool,
+        modifier_held: bool,
+        shift_only: bool,
+        ctrl_only: bool,
+        alt_only: bool,
+        input_panels: bool,
+    ) -> WinOutcome {
         if injected {
             // A key another program sends (press or release) while a Windows key is held still makes the hold a chord: a hotkey
             // daemon such as whkd or PowerToys Run swallows the chord's own key and sends a dummy key (0xE8, 0xFF, VK_CONTROL) in
@@ -255,6 +301,8 @@ impl WinMachine {
                     if is_shift(vk) {
                         // (Shift after the Windows key: not a chord of E or D any more, but still possibly Win+Shift+S)
                         self.combo_ok = false;
+                        self.ctrl_ok = false;
+                        self.alt_ok = false;
                         return WinOutcome::Nothing;
                     }
                     if shift_only {
@@ -271,8 +319,46 @@ impl WinMachine {
                         }
                     }
                 }
+                if self.ctrl_ok && self.left != self.right {
+                    if is_ctrl(vk) {
+                        self.combo_ok = false;
+                        self.snip_ok = false;
+                        self.alt_ok = false;
+                        return WinOutcome::Nothing;
+                    }
+                    if ctrl_only {
+                        let ctrled = match vk {
+                            VK_V => Some(Combo::VolumeMixer),
+                            _ => None,
+                        };
+                        if let Some(c) = ctrled {
+                            self.last_combo = Some(vk);
+                            return WinOutcome::Combo(c);
+                        }
+                    }
+                }
+                if self.alt_ok && self.left != self.right {
+                    if is_alt(vk) {
+                        self.combo_ok = false;
+                        self.snip_ok = false;
+                        self.ctrl_ok = false;
+                        return WinOutcome::Nothing;
+                    }
+                    if alt_only {
+                        let alted = match vk {
+                            VK_D => Some(Combo::Calendar),
+                            _ => None,
+                        };
+                        if let Some(c) = alted {
+                            self.last_combo = Some(vk);
+                            return WinOutcome::Combo(c);
+                        }
+                    }
+                }
                 self.combo_ok = false;
                 self.snip_ok = false;
+                self.ctrl_ok = false;
+                self.alt_ok = false;
             }
             return WinOutcome::Nothing;
         }
@@ -293,12 +379,16 @@ impl WinMachine {
                 self.clean = !modifier_held;
                 self.combo_ok = !modifier_held;
                 self.snip_ok = !modifier_held || shift_only;
+                self.ctrl_ok = !modifier_held || ctrl_only;
+                self.alt_ok = !modifier_held || alt_only;
                 self.last_combo = None;
             } else {
                 // the second Windows key while the first is held
                 self.clean = false;
                 self.combo_ok = false;
                 self.snip_ok = false;
+                self.ctrl_ok = false;
+                self.alt_ok = false;
             }
             return WinOutcome::Nothing;
         }
@@ -316,6 +406,8 @@ impl WinMachine {
         self.clean = false;
         self.combo_ok = false;
         self.snip_ok = false;
+        self.ctrl_ok = false;
+        self.alt_ok = false;
         self.last_combo = None;
         if tap { WinOutcome::Tap } else { WinOutcome::Nothing }
     }
@@ -749,6 +841,7 @@ mod tests {
             (VK_DOWN, Combo::SnapDown),
             (VK_M, Combo::MinimizeAll),
             (VK_P, Combo::Project),
+            (VK_K, Combo::Cast),
             (VK_SNAPSHOT, Combo::Screenshot),
         ] {
             let mut shell = WinMachine::new();
@@ -780,5 +873,43 @@ mod tests {
             beside.feed_ex(VK_LSHIFT, true, false, true, true, false);
             assert_eq!(beside.feed_ex(vk, true, false, true, true, false), WinOutcome::Nothing);
         }
+    }
+
+    #[test]
+    fn win_ctrl_v_and_win_alt_d_match_with_either_modifier_order_and_never_tap() {
+        // Win then Ctrl then V -> VolumeMixer
+        let mut m = WinMachine::new();
+        assert_eq!(m.feed_mods(VK_LWIN, true, false, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_mods(VK_LCONTROL, true, false, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_mods(VK_V, true, false, true, false, true, false, false), WinOutcome::Combo(Combo::VolumeMixer));
+        assert_eq!(m.feed_mods(VK_V, true, false, true, false, true, false, false), WinOutcome::Nothing, "auto-repeat ignored");
+        assert_eq!(m.feed_mods(VK_V, false, false, true, false, true, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_mods(VK_LCONTROL, false, false, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(m.feed_mods(VK_LWIN, false, false, false, false, false, false, false), WinOutcome::Nothing);
+
+        // Ctrl first then Win then V -> VolumeMixer
+        let mut m2 = WinMachine::new();
+        assert_eq!(m2.feed_mods(VK_LWIN, true, false, true, false, true, false, false), WinOutcome::Nothing);
+        assert_eq!(m2.feed_mods(VK_V, true, false, true, false, true, false, false), WinOutcome::Combo(Combo::VolumeMixer));
+
+        // Win then Alt then D -> Calendar
+        let mut a = WinMachine::new();
+        assert_eq!(a.feed_mods(VK_LWIN, true, false, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(a.feed_mods(VK_LMENU, true, false, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(a.feed_mods(VK_D, true, false, true, false, false, true, false), WinOutcome::Combo(Combo::Calendar));
+        assert_eq!(a.feed_mods(VK_D, false, false, true, false, false, true, false), WinOutcome::Nothing);
+        assert_eq!(a.feed_mods(VK_LMENU, false, false, false, false, false, false, false), WinOutcome::Nothing);
+        assert_eq!(a.feed_mods(VK_LWIN, false, false, false, false, false, false, false), WinOutcome::Nothing);
+
+        // Alt first then Win then D -> Calendar
+        let mut a2 = WinMachine::new();
+        assert_eq!(a2.feed_mods(VK_LWIN, true, false, true, false, false, true, false), WinOutcome::Nothing);
+        assert_eq!(a2.feed_mods(VK_D, true, false, true, false, false, true, false), WinOutcome::Combo(Combo::Calendar));
+
+        // Mixed Ctrl+Shift+Win+V does NOT match VolumeMixer
+        let mut mixed = WinMachine::new();
+        mixed.feed_mods(VK_LWIN, true, false, false, false, false, false, false);
+        mixed.feed_mods(VK_LCONTROL, true, false, false, false, false, false, false);
+        assert_eq!(mixed.feed_mods(VK_V, true, false, true, false, false, false, false), WinOutcome::Nothing);
     }
 }

@@ -100,6 +100,7 @@ fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications:
         (m::VK_TAB, Combo::TaskView),
         (m::VK_M, Combo::MinimizeAll),
         (m::VK_P, Combo::Project),
+        (m::VK_K, Combo::Cast),
         (m::VK_LEFT, Combo::SnapLeft),
         (m::VK_RIGHT, Combo::SnapRight),
         (m::VK_UP, Combo::SnapUp),
@@ -245,8 +246,14 @@ pub trait Actions {
     fn open_search(&mut self) -> bool;
     /// Win+A: the dock's control centre, as a click on its network or volume symbol. False when it could not be opened.
     fn toggle_control_centre(&mut self) -> bool;
+    /// Win+Ctrl+V: the dock's control centre opened directly on the per-app Volume Mixer.
+    fn toggle_volume_mixer(&mut self) -> bool;
     /// Win+N: the dock's notification panel, as a click on the bell. False when it could not be opened.
     fn toggle_notifications(&mut self) -> bool;
+    /// Win+Alt+D: the dock's calendar / clock flyout.
+    fn toggle_calendar(&mut self) -> bool;
+    /// Win+K: Cast / Wireless Display discovery.
+    fn open_cast(&mut self);
     /// Ctrl+Shift+Esc: the HyperTask add-on, or Windows' Task Manager when it cannot be had.
     fn open_task_manager(&mut self);
     /// A volume key: the volume goes a step up or down, or is muted.
@@ -380,6 +387,15 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
                 a.log("win+a: the dock's control centre could not be opened");
             }
         }
+        Posted::WinCombo(Combo::VolumeMixer) => {
+            if log_only {
+                a.log("win+ctrl+v: would open the dock's volume mixer (log only)");
+            } else if a.toggle_volume_mixer() {
+                a.log("win+ctrl+v: the dock's volume mixer");
+            } else {
+                a.log("win+ctrl+v: the dock's volume mixer could not be opened");
+            }
+        }
         Posted::WinCombo(Combo::Notifications) => {
             if log_only {
                 a.log("win+n: would open the dock's notifications (log only)");
@@ -387,6 +403,23 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
                 a.log("win+n: the dock's notifications");
             } else {
                 a.log("win+n: the dock's notifications could not be opened");
+            }
+        }
+        Posted::WinCombo(Combo::Calendar) => {
+            if log_only {
+                a.log("win+alt+d: would toggle the dock's calendar (log only)");
+            } else if a.toggle_calendar() {
+                a.log("win+alt+d: the dock's calendar");
+            } else {
+                a.log("win+alt+d: the dock's calendar could not be opened");
+            }
+        }
+        Posted::WinCombo(Combo::Cast) => {
+            if log_only {
+                a.log("win+k: would open Cast / wireless display (log only)");
+            } else {
+                a.open_cast();
+                a.log("win+k: opened Cast / wireless display");
             }
         }
         Posted::WinCombo(Combo::Snip) => {
@@ -717,8 +750,20 @@ impl Actions for GpuiActions<'_> {
         crate::dock::toggle_control_centre(self.cx)
     }
 
+    fn toggle_volume_mixer(&mut self) -> bool {
+        crate::dock::toggle_volume_mixer(self.cx)
+    }
+
     fn toggle_notifications(&mut self) -> bool {
         crate::dock::toggle_notifications(self.cx)
+    }
+
+    fn toggle_calendar(&mut self) -> bool {
+        crate::dock::toggle_calendar(self.cx)
+    }
+
+    fn open_cast(&mut self) {
+        crate::dock::panel_parts::open_uri("ms-settings-connectabledevices:devicediscovery");
     }
 
     fn open_task_manager(&mut self) {
@@ -1092,7 +1137,7 @@ fn apply(cx: &mut App, role: Role) {
     crate::snip::set_backup_hotkey(snip_backup, cx);
     // (Alt+` left to the program in front: issue 4712)
     let grave_left = cx.try_global::<Settings>().is_some_and(|s| s.dock_switcher_leave_grave);
-    let (own_cc, own_notes) = cx.try_global::<Settings>().map_or((false, false), |s| (s.dock_own_control_centre, s.dock_own_notifications));
+    let (own_cc, own_notes, own_cal) = cx.try_global::<Settings>().map_or((false, false, false), |s| (s.dock_own_control_centre, s.dock_own_notifications, s.dock_own_calendar));
     // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
     let answers = cx.global::<KeysHost>().shared.is_some() && !cx.global::<KeysHost>().log_only;
@@ -1114,6 +1159,7 @@ fn apply(cx: &mut App, role: Role) {
     shared.set_digits(digits_wanted(role, win, dock_enabled, leave_digits));
     shared.set_search(dock_keys && win_search);
     shared.set_panels(dock_keys && own_cc, dock_keys && own_notes);
+    shared.set_calendar_panel(dock_keys && own_cal);
     // (the chords above each have a switch of their own: only the tap comes with `search_tap`)
     shared.set_wanted((win || search_tap) && host.installed, alt && host.installed);
     if host.installed {
@@ -1402,6 +1448,9 @@ mod tests {
         restore_mins: u32,
         projects: u32,
         screenshots: u32,
+        mixers: u32,
+        calendars: u32,
+        casts: u32,
         input_panels: Vec<View>,
         clip_keys: Vec<ClipKey>,
         task_managers: u32,
@@ -1488,8 +1537,19 @@ mod tests {
         fn toggle_control_centre(&mut self) -> bool {
             true
         }
+        fn toggle_volume_mixer(&mut self) -> bool {
+            self.mixers += 1;
+            true
+        }
         fn toggle_notifications(&mut self) -> bool {
             true
+        }
+        fn toggle_calendar(&mut self) -> bool {
+            self.calendars += 1;
+            true
+        }
+        fn open_cast(&mut self) {
+            self.casts += 1;
         }
         fn open_task_manager(&mut self) {
             self.task_managers += 1;
@@ -1868,15 +1928,18 @@ mod tests {
         handle(Posted::WinCombo(Combo::RestoreMinimized), false, &s, &mut f);
         handle(Posted::WinCombo(Combo::Project), false, &s, &mut f);
         handle(Posted::WinCombo(Combo::Screenshot), false, &s, &mut f);
-        assert_eq!((f.minimize_alls, f.restore_mins, f.projects, f.screenshots), (1, 1, 1, 1));
+        handle(Posted::WinCombo(Combo::VolumeMixer), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::Calendar), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::Cast), false, &s, &mut f);
+        assert_eq!((f.minimize_alls, f.restore_mins, f.projects, f.screenshots, f.mixers, f.calendars, f.casts), (1, 1, 1, 1, 1, 1, 1));
 
         // Log-only must dispatch nothing.
         let mut lo = Fake::default();
-        for combo in [Combo::SnapLeft, Combo::MoveMonitorRight, Combo::MinimizeAll, Combo::RestoreMinimized, Combo::Project, Combo::Screenshot] {
+        for combo in [Combo::SnapLeft, Combo::MoveMonitorRight, Combo::MinimizeAll, Combo::RestoreMinimized, Combo::Project, Combo::Screenshot, Combo::VolumeMixer, Combo::Calendar, Combo::Cast] {
             handle(Posted::WinCombo(combo), true, &s, &mut lo);
         }
         assert!(lo.snaps.is_empty());
-        assert_eq!((lo.minimize_alls, lo.restore_mins, lo.projects, lo.screenshots), (0, 0, 0, 0));
+        assert_eq!((lo.minimize_alls, lo.restore_mins, lo.projects, lo.screenshots, lo.mixers, lo.calendars, lo.casts), (0, 0, 0, 0, 0, 0, 0));
         assert!(lo.lines.iter().all(|l| l.contains("would")));
     }
 

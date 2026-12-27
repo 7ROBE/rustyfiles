@@ -109,6 +109,9 @@ pub enum Detail {
     /// level: opens out UPWARDS from the sound card, by a button of its own (issue 22: under the output devices it was two clicks and
     /// a scroll away).
     Mixer,
+    /// Night Light switch, warmth / color temperature slider (1200 K – 6500 K), presets, and settings link:
+    /// opens out UPWARDS from the bottom row.
+    NightLight,
     /// A tile's own list: opens out DOWNWARDS from the tiles.
     Wifi,
     Bluetooth,
@@ -118,7 +121,7 @@ pub enum Detail {
 impl Detail {
     /// It opens out upwards, from a card under it (the others open downwards, from the tiles).
     pub fn upwards(self) -> bool {
-        matches!(self, Detail::Outputs | Detail::Inputs | Detail::Mixer)
+        matches!(self, Detail::Outputs | Detail::Inputs | Detail::Mixer | Detail::NightLight)
     }
 }
 
@@ -246,6 +249,10 @@ fn base(s: &Shown) -> Vec<Section> {
 pub fn layout(s: &Shown) -> Layout {
     let mut all = base(s);
     let owner = s.detail.and_then(|(d, rows)| {
+        // Night Light opens upwards from the bottom row (always present), covering everything above it.
+        if d == Detail::NightLight {
+            return Some((d, rows, all.len()));
+        }
         // (the outputs and the inputs both open out of the sound card, which has the speaker and the microphone)
         let at = all.iter().position(|sec| if d.upwards() { *sec == Section::Sound } else { matches!(sec, Section::Tiles(_)) })?;
         Some((d, rows, at))
@@ -387,6 +394,8 @@ pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioS
         Detail::Inputs => mic.map_or(0, |a| a.devices.len()) + 1,
         // (the programs' rows are the panel's own to count: `mixer_rows`)
         Detail::Mixer => 0,
+        // Warmth readout, slider, presets row, and Windows Night Light settings link.
+        Detail::NightLight => 4,
         Detail::Wifi => match wifi {
             Some(w) if w.power == Power::On && w.listing == Listing::Denied => 3,
             Some(w) if w.power == Power::On && !w.networks.is_empty() => w.networks.len() + 1,
@@ -558,7 +567,7 @@ pub enum Quick {
     Cast,
 }
 
-/// What the three switching buttons are at now.
+/// What the switching quick buttons are at now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct QuickState {
     pub dark: bool,
@@ -568,6 +577,10 @@ pub struct QuickState {
     /// Windows' energy saver (battery saver before it) is on. It holds the power mode at best power efficiency: a mode asked for
     /// then is taken and at once undone, and Windows' own Settings do not let the mode be changed while it is on.
     pub saver: bool,
+    /// Windows Night Light is currently active.
+    pub night_light: bool,
+    /// Do Not Disturb (muting notification banners) is currently active.
+    pub focus: bool,
 }
 
 impl Quick {
@@ -600,15 +613,12 @@ impl Quick {
         })
     }
 
-    /// The page of Windows it opens; `None` for the three that switch something themselves and for "project", which is a panel of
-    /// Windows started as a program.
+    /// The page of Windows it opens; `None` for the buttons that switch something or open a native flyout themselves.
     pub fn page(self) -> Option<&'static str> {
         match self {
-            Quick::NightLight => Some("ms-settings:nightlight"),
-            Quick::Focus => Some("ms-settings:notifications"),
             Quick::Airplane => Some("ms-settings:network-airplanemode"),
             Quick::Cast => Some("ms-settings-connectabledevices:devicediscovery"),
-            Quick::Dark | Quick::Awake | Quick::Power | Quick::Project => None,
+            Quick::Dark | Quick::Awake | Quick::Power | Quick::NightLight | Quick::Focus | Quick::Project => None,
         }
     }
 
@@ -646,6 +656,8 @@ impl Quick {
             Quick::Dark => s.dark,
             Quick::Awake => s.awake,
             Quick::Power => s.saver || s.power.is_some_and(|m| m != PowerMode::Balanced),
+            Quick::NightLight => s.night_light,
+            Quick::Focus => s.focus,
             _ => false,
         }
     }
@@ -657,6 +669,8 @@ impl Quick {
             (Quick::Power, Some(PowerMode::Efficiency)) => (w.tr)("Güç modu: en iyi verimlilik"),
             (Quick::Power, Some(PowerMode::Performance)) => (w.tr)("Güç modu: en iyi performans"),
             (Quick::Power, _) => (w.tr)("Güç modu: dengeli"),
+            (Quick::NightLight, _) => (w.tr)("Gece ışığı (sağ tık: renk sıcaklığı)"),
+            (Quick::Focus, _) if s.focus => (w.tr)("Rahatsız etmeyin: açık"),
             _ => self.name(w),
         }
     }
@@ -1368,11 +1382,11 @@ mod tests {
         for bits in 0u32..(1 << 8) {
             let on = |bit: u32| bits & (1 << bit) != 0;
             let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), detail: None };
-            for d in [Detail::Outputs, Detail::Inputs, Detail::Wifi, Detail::Bluetooth, Detail::Network] {
+            for d in [Detail::Outputs, Detail::Inputs, Detail::NightLight, Detail::Wifi, Detail::Bluetooth, Detail::Network] {
                 for rows in [1usize, 2, 6, 30] {
                     let open = Shown { detail: Some((d, rows)), ..base };
                     let l = layout(&open);
-                    let owner = if d.upwards() { base.sound } else { base.tiles > 0 };
+                    let owner = if d == Detail::NightLight { true } else if d.upwards() { base.sound } else { base.tiles > 0 };
                     assert_eq!(l.area.is_some(), owner, "{open:?}");
                     assert_eq!(height_at(&open, 0.0), height(&base), "folded is the panel without it: {open:?}");
                     assert!(height(&open) >= height(&base), "{open:?}");
@@ -1643,7 +1657,7 @@ mod tests {
     #[test]
     fn the_quick_buttons_are_the_ones_not_hidden_and_say_what_they_are_at() {
         let none = |_: &str| false;
-        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false };
+        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false, night_light: false, focus: false };
         assert_eq!(quick_buttons(&none, &state), Quick::ALL);
         // no power mode told by Windows: no such button
         let no_power = QuickState { power: None, ..state };
@@ -1654,13 +1668,15 @@ mod tests {
         assert_eq!(quick_buttons(&some, &state), [Quick::Awake, Quick::Power, Quick::NightLight, Quick::Focus, Quick::Airplane, Quick::Project]);
         assert!(quick_buttons(&|k| k == "quick", &state).is_empty());
         // lit, symbol and words
-        assert!(Quick::Dark.lit(&state) && !Quick::Awake.lit(&state) && !Quick::Power.lit(&state) && !Quick::Cast.lit(&state));
-        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false };
-        assert!(Quick::Power.lit(&fast) && Quick::Awake.lit(&fast) && !Quick::Dark.lit(&fast));
+        assert!(Quick::Dark.lit(&state) && !Quick::Awake.lit(&state) && !Quick::Power.lit(&state) && !Quick::NightLight.lit(&state) && !Quick::Focus.lit(&state) && !Quick::Cast.lit(&state));
+        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false, night_light: true, focus: true };
+        assert!(Quick::Power.lit(&fast) && Quick::Awake.lit(&fast) && Quick::NightLight.lit(&fast) && Quick::Focus.lit(&fast) && !Quick::Dark.lit(&fast));
         assert_eq!([Quick::Power.icon(&state), Quick::Power.icon(&fast), Quick::Power.icon(&QuickState { power: Some(PowerMode::Efficiency), ..state })], [L::Gauge, L::Zap, L::Leaf]);
         assert_eq!(Quick::Power.tip(&state, TR), "Güç modu: dengeli");
         assert_eq!(Quick::Power.tip(&fast, EN), "Power mode: best performance");
         assert_eq!(Quick::Power.tip(&QuickState { power: Some(PowerMode::Efficiency), ..state }, EN), "Power mode: best power efficiency");
+        assert_eq!(Quick::Focus.tip(&fast, EN), "Do not disturb: on");
+        assert_eq!(Quick::NightLight.tip(&state, EN), "Night light (right-click: color temperature)");
         // every button has a name in both languages, a key of its own, and either switches something itself or opens a page
         let mut keys = std::collections::HashSet::new();
         for q in Quick::ALL {
@@ -1668,8 +1684,9 @@ mod tests {
             assert!(q.key().starts_with("quick.") && keys.insert(q.key()), "{q:?}");
             assert_eq!(q.tip(&no_power, TR).is_empty(), false);
         }
-        assert_eq!(Quick::ALL.iter().filter(|q| q.page().is_some()).count(), 4);
-        assert_eq!(Quick::NightLight.page(), Some("ms-settings:nightlight"));
+        assert_eq!(Quick::ALL.iter().filter(|q| q.page().is_some()).count(), 2);
+        assert_eq!(Quick::NightLight.page(), None);
+        assert_eq!(Quick::Focus.page(), None);
         // energy saver holds the power mode: the button says so and opens energy saver's page instead of asking for a mode Windows
         // would undo; the other buttons are not touched by it
         let held = QuickState { saver: true, ..state };

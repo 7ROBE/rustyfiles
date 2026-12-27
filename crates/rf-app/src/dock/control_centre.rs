@@ -71,10 +71,12 @@ use rf_win::sysstatus::Subscription;
 use rf_win::sysstatus::audio;
 use rf_win::sysstatus::bluetooth::{self, BluetoothSnapshot};
 use rf_win::sysstatus::btaudio;
+use rf_win::sysstatus::btpair::{self, Discovery as BtDiscovery, NearbyDevice, PairOutcome};
 use rf_win::sysstatus::brightness::{self, BrightnessSnapshot};
 use rf_win::sysstatus::media::{self, Artwork, Media, MediaSnapshot, Transport};
 use rf_win::sysstatus::inuse::{self, InUse};
 use rf_win::sysstatus::network::{self, Link};
+use rf_win::sysstatus::nightlight::{self, NightLightState};
 use rf_win::sysstatus::power::{self, BatterySnapshot};
 use rf_win::sysstatus::radio::{self, Kind as RadioKind, Power as RadioPower};
 
@@ -95,9 +97,10 @@ use crate::glass_watch::{self, PopupGlass};
 use crate::t;
 use crate::theme::Palette as ThemePalette;
 
-/// The two sliders' ids (for the drag).
+/// The sliders' ids (for the drag).
 const SL_VOLUME: usize = 0;
 const SL_MIC: usize = 2;
+const SL_NIGHT_LIGHT: usize = 3;
 /// The brightness sliders: this plus the display's place in the list (the primary one is 0).
 const SL_SCREEN: usize = 50;
 /// The mixer's sliders: this plus the slider's place in the detail (`cc_model::mixer_slot`).
@@ -179,10 +182,12 @@ enum Ev {
     Mic(audio::AudioSnapshot),
     /// The output devices and the programs that play on them, with their levels (read while the mixer is out).
     Mixer(Vec<MixerDevice>),
-    /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
-    Seen(InUse, bool, Option<PowerMode>),
+    /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode,
+    /// Night Light state, and Do Not Disturb.
+    Seen(InUse, bool, Option<PowerMode>, NightLightState, bool),
     Wifi(WifiSnapshot),
     Bluetooth(BluetoothSnapshot),
+    BtNearby(Vec<NearbyDevice>),
     Battery(BatterySnapshot),
     Brightness(Vec<BrightnessSnapshot>),
 }
@@ -234,11 +239,24 @@ pub struct CcView {
     /// The default input device (the microphone), as the sound card's snapshot is the default output's.
     mic: Option<audio::AudioSnapshot>,
     in_use: InUse,
-    /// Windows' dark mode and power mode as last read (a press on their buttons changes them here at once).
+    /// Windows' dark mode, power mode, Night Light and Do Not Disturb as last read (a press on their buttons changes them here at once).
     dark: bool,
     power: Option<PowerMode>,
+    night_light: NightLightState,
+    night_gen: u64,
+    night_drag: Option<u32>,
+    dnd: bool,
+    dnd_gen: u64,
+    dnd_busy: bool,
     wifi: Option<WifiSnapshot>,
     bluetooth: Option<BluetoothSnapshot>,
+    /// On-demand nearby Bluetooth discovery (only active while the user clicks "Scan nearby devices" in the Bluetooth detail).
+    bt_scan: Option<BtDiscovery>,
+    bt_scan_task: Option<Task<()>>,
+    bt_nearby: Vec<NearbyDevice>,
+    bt_pairing: Option<String>,
+    bt_pair_err: Option<(String, PairOutcome)>,
+    bt_unpairing: Option<String>,
     battery: Option<BatterySnapshot>,
     /// Every display's brightness, the primary one first (one that does not answer DDC/CI is there too, without a row).
     brightness: Vec<BrightnessSnapshot>,
@@ -359,8 +377,20 @@ impl CcView {
             in_use: InUse::default(),
             dark: false,
             power: None,
+            night_light: NightLightState::default(),
+            night_gen: 0,
+            night_drag: None,
+            dnd: false,
+            dnd_gen: 0,
+            dnd_busy: false,
             wifi: None,
             bluetooth: None,
+            bt_scan: None,
+            bt_scan_task: None,
+            bt_nearby: Vec::new(),
+            bt_pairing: None,
+            bt_pair_err: None,
+            bt_unpairing: None,
             battery: None,
             brightness: Vec::new(),
             art: None,
@@ -495,7 +525,20 @@ impl CcView {
     }
 
     fn quick_state(&self) -> QuickState {
-        QuickState { dark: self.dark, awake: toggles::is_awake(), power: self.power, saver: self.battery.is_some_and(|b| b.saver) }
+        QuickState {
+            dark: self.dark,
+            awake: toggles::is_awake(),
+            power: self.power,
+            saver: self.battery.is_some_and(|b| b.saver),
+            night_light: self.night_light.enabled,
+            focus: self.dnd,
+        }
+    }
+
+    /// Whether Night Light exposes its inline warmth slider inside the brightness/display card (only while Night Light is ON,
+    /// keeping the panel height unchanged while Night Light is off).
+    fn night_light_inline(&self, cx: &App) -> bool {
+        self.night_light.available && self.night_light.enabled && !hidden("quick", cx) && !hidden("quick.nightlight", cx)
     }
 
     /// The quick buttons the row shows now (`cc_model::quick_buttons`).
@@ -508,19 +551,25 @@ impl CcView {
         let audio = sysstate::audio(cx);
         let tiles = self.tiles_now(cx).len();
         let (wifi, bt) = (self.wifi_now(), self.bt_now());
+        let monitors = if hidden("brightness", cx) { 0 } else { self.brightness.iter().filter(|b| b.available).count() };
         Shown {
             in_use: self.in_use.any() && !hidden("inuse", cx),
             tiles,
             media: self.media.as_ref().is_some_and(|m| m.session.is_some()) && !hidden("media", cx),
             sound: !self.sound_sides(cx).is_empty(),
-            brightness: if hidden("brightness", cx) { 0 } else { self.brightness.iter().filter(|b| b.available).count() },
+            brightness: monitors + usize::from(self.night_light_inline(cx)),
             // (the mixer's rows are the devices' sections, heads included)
-            // (and the password's two rows in Wi-Fi's, while one is asked for)
+            // (and the password's two rows in Wi-Fi's, while one is asked for; and Bluetooth scan rows while scanning)
             detail: self.detail_now().map(|d| {
                 let mixer = if d == Detail::Mixer { cc_model::mixer_rows(&self.mixer_apps()) } else { 0 };
                 // (two: the field, and "Connect automatically" under it)
                 let asking = 2 * usize::from(d == Detail::Wifi && self.wifi_asking.is_some());
-                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking)
+                let bt_extra = if d == Detail::Bluetooth && bt.as_ref().is_some_and(|b| b.power == RadioPower::On) {
+                    1 + if self.bt_scan.is_some() { self.bt_nearby.len().max(1) } else { 0 }
+                } else {
+                    0
+                };
+                (d, cc_model::detail_rows(d, audio.as_ref(), self.mic.as_ref(), wifi.as_ref(), bt.as_ref(), net.as_ref()) + mixer + asking + bt_extra)
             }),
         }
     }
@@ -541,13 +590,24 @@ impl CcView {
         let owned = match d {
             Detail::Outputs | Detail::Mixer => self.sound_sides(cx).contains(&0),
             Detail::Inputs => self.sound_sides(cx).contains(&1),
+            Detail::NightLight => true,
             _ => self.tiles_now(cx).into_iter().any(|t| cc_model::detail_of(t) == Some(d)),
         };
         if !owned {
             self.detail = None;
             self.unfold = Unfold::folded();
             self._unfold = None;
+            self.stop_bt_scan();
         }
+    }
+
+    /// Stops any active Bluetooth nearby-device discovery immediately (zero idle overhead).
+    fn stop_bt_scan(&mut self) {
+        self.bt_scan = None;
+        self.bt_scan_task = None;
+        self.bt_nearby.clear();
+        self.bt_pairing = None;
+        self.bt_pair_err = None;
     }
 
     /// That detail is open, or opening (what its button shows).
@@ -604,6 +664,10 @@ impl CcView {
         self.wifi_asking = None;
         self.wifi_bad = false;
         self.bt_busy = None;
+        self.bt_unpairing = None;
+        self.stop_bt_scan();
+        self.night_drag = None;
+        self.dnd_busy = false;
         self.take_detail_ask(cx);
         self.drag = None;
         self.vol_drag = None;
@@ -662,7 +726,9 @@ impl CcView {
         self.detail = None;
         self.unfold = Unfold::folded();
         self._unfold = None;
+        self.stop_bt_scan();
         self.drag = None;
+        self.night_drag = None;
         self._volume_chime = None;
         cx.notify();
     }
@@ -674,6 +740,7 @@ impl CcView {
         self.popup = None;
         self._watch = None;
         self.live = None;
+        self.stop_bt_scan();
         self.media_gone = None;
         self._volume_chime = None;
         self._tasks.clear();
@@ -708,7 +775,7 @@ impl CcView {
             // the one that is out folds back; one that is folding back and is pressed again turns round
             Some(d) if d == kind => self.unfold.go(!self.unfold.opening(), now, animate),
             // another tile's list is out in the same place: the list changes, the place stays
-            Some(d) if d != Detail::Outputs && kind != Detail::Outputs && d != Detail::Mixer && kind != Detail::Mixer => {
+            Some(d) if !d.upwards() && !kind.upwards() => {
                 self.detail = Some(kind);
                 self.unfold.go(true, now, animate);
             }
@@ -717,6 +784,9 @@ impl CcView {
                 self.unfold = Unfold::folded();
                 self.unfold.go(true, now, animate);
             }
+        }
+        if !self.is_open(Detail::Bluetooth) {
+            self.stop_bt_scan();
         }
         // the list of networks is asked for afresh when it is opened
         if self.is_open(Detail::Wifi)
@@ -928,6 +998,172 @@ impl CcView {
         cx.notify();
     }
 
+    /// Starts or stops on-demand nearby Bluetooth discovery inside the Bluetooth detail card.
+    fn toggle_bt_scan(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
+        }
+        if self.bt_scan.is_some() {
+            self.stop_bt_scan();
+            self.refit(cx);
+            cx.notify();
+            return;
+        }
+        self.bt_nearby.clear();
+        self.bt_pair_err = None;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<NearbyDevice>>();
+        self.bt_scan = Some(BtDiscovery::start(move |list| {
+            let _ = tx.unbounded_send(list.to_vec());
+        }));
+        self.bt_scan_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(list) = rx.next().await {
+                if this.update(cx, |me, cx| me.apply(Ev::BtNearby(list), cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.refit(cx);
+        cx.notify();
+    }
+
+    /// Pairs a nearby discovered Bluetooth device off the UI thread (`btpair::pair_device`).
+    fn pair_nearby_bt(&mut self, device_id: String, cx: &mut Context<Self>) {
+        if !self.shown || self.closing || self.bt_pairing.is_some() {
+            return;
+        }
+        if self.bt_pair_err.as_ref().is_some_and(|(id, out)| *id == device_id && *out == PairOutcome::NeedsPin) {
+            self.open_settings("ms-settings:bluetooth", cx);
+            return;
+        }
+        self.bt_pairing = Some(device_id.clone());
+        self.bt_pair_err = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let id_bg = device_id.clone();
+            let outcome = cx.background_executor().spawn(async move { btpair::pair_device(&id_bg) }).await;
+            let _ = this.update(cx, |me, cx| {
+                if me.bt_pairing.as_deref() == Some(device_id.as_str()) {
+                    me.bt_pairing = None;
+                }
+                match outcome {
+                    PairOutcome::Paired | PairOutcome::AlreadyPaired => {
+                        me.bt_nearby.retain(|d| d.id != device_id);
+                        me.bt_pair_err = None;
+                    }
+                    PairOutcome::NeedsPin | PairOutcome::Failed => {
+                        me.bt_pair_err = Some((device_id, outcome));
+                    }
+                }
+                me.refit(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Unpairs a paired Bluetooth device off the UI thread (`btpair::unpair_device`).
+    fn unpair_bt(&mut self, name: String, address: Option<String>, cx: &mut Context<Self>) {
+        if !self.shown || self.closing || self.bt_unpairing.is_some() {
+            return;
+        }
+        let key = address.clone().unwrap_or_else(|| name.clone());
+        self.bt_unpairing = Some(key.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move { btpair::unpair_device(&name, address.as_deref()) })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.bt_unpairing.as_deref() == Some(key.as_str()) {
+                    me.bt_unpairing = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Toggles Windows Night Light on or off immediately, writing CloudStore off the UI thread.
+    fn toggle_night_light(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing || !self.night_light.available {
+            return;
+        }
+        let want = !self.night_light.enabled;
+        self.night_light.enabled = want;
+        self.night_gen = self.night_gen.wrapping_add(1);
+        let night_gen = self.night_gen;
+        self.refit(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let actual = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = nightlight::set_enabled(want);
+                    nightlight::read()
+                })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.night_gen == night_gen {
+                    if me.night_drag.is_some() {
+                        me.night_light.available = actual.available;
+                        me.night_light.enabled = actual.enabled;
+                    } else {
+                        me.night_light = actual;
+                    }
+                    me.refit(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Sets the Night Light color temperature (Kelvin), optionally turning Night Light on too.
+    fn set_night_light_kelvin(&mut self, kelvin: u32, ensure_on: bool, cx: &mut Context<Self>) {
+        if !self.shown || self.closing || !self.night_light.available {
+            return;
+        }
+        let k = kelvin.clamp(nightlight::MIN_KELVIN, nightlight::MAX_KELVIN);
+        self.night_light.kelvin = k;
+        nightlight::set_kelvin_async(k);
+        if ensure_on && !self.night_light.enabled {
+            self.toggle_night_light(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Toggles Do Not Disturb (muting toast notification banners) off the UI thread.
+    fn toggle_dnd(&mut self, cx: &mut Context<Self>) {
+        if !self.shown || self.closing || self.dnd_busy {
+            return;
+        }
+        let want = !self.dnd;
+        self.dnd = want;
+        self.dnd_busy = true;
+        self.dnd_gen = self.dnd_gen.wrapping_add(1);
+        let dnd_gen = self.dnd_gen;
+        if want {
+            crate::toast_banners::dismiss_all(cx);
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let actual = cx
+                .background_executor()
+                .spawn(async move { rf_win::toasts::mute::set_effective_muted(want) })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.dnd_gen == dnd_gen {
+                    me.dnd = actual;
+                    me.dnd_busy = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Starts what runs while the panel is open: the media session, Wi-Fi, Bluetooth, the battery (if there is one), the brightness,
     /// and the 5 s look at the Wi-Fi bars.
     fn start_live(&mut self, cx: &mut Context<Self>) {
@@ -978,12 +1214,23 @@ impl CcView {
                 }
             }
         });
-        // who uses the microphone and the camera, Windows' dark mode and the power mode: read off this thread now, and the first
-        // of them again every few seconds while the panel is open
+        // who uses the microphone and the camera, Windows' dark mode, the power mode, Night Light, and Do Not Disturb:
+        // read off this thread now, and again every few seconds while the panel is open
         let seen = cx.spawn(async move |this, cx| {
             loop {
-                let read = cx.background_executor().spawn(async { (inuse::read(), toggles::is_dark(), toggles::power_mode()) }).await;
-                if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2), cx)).is_err() {
+                let read = cx
+                    .background_executor()
+                    .spawn(async {
+                        (
+                            inuse::read(),
+                            toggles::is_dark(),
+                            toggles::power_mode(),
+                            nightlight::read(),
+                            !rf_win::toasts::mute::effective_banners_enabled(),
+                        )
+                    })
+                    .await;
+                if this.update(cx, |me, cx| me.apply(Ev::Seen(read.0, read.1, read.2, read.3, read.4), cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(IN_USE_POLL).await;
@@ -1072,10 +1319,18 @@ impl CcView {
                     }
                 }
             }
-            Ev::Seen(using, dark, power) => {
+            Ev::Seen(using, dark, power, nl, dnd) => {
                 self.in_use = using;
                 self.dark = dark;
                 self.power = power;
+                if self.drag != Some(SL_NIGHT_LIGHT) && self.night_drag.is_none() {
+                    self.night_light = nl;
+                } else {
+                    self.night_light.available = nl.available;
+                }
+                if !self.dnd_busy {
+                    self.dnd = dnd;
+                }
             }
             // (Windows has said what was pressed for: the pressed state has done its work)
             Ev::Wifi(w) => {
@@ -1091,7 +1346,13 @@ impl CcView {
                 if self.bt_ask.is_some_and(|(on, _)| (b.power == RadioPower::On) == on) {
                     self.bt_ask = None;
                 }
+                if b.power != RadioPower::On {
+                    self.stop_bt_scan();
+                }
                 self.bluetooth = Some(b);
+            }
+            Ev::BtNearby(list) => {
+                self.bt_nearby = list;
             }
             Ev::Battery(b) => self.battery = Some(b),
             // a value the user has just dragged to is not taken back by the monitor's old answer
@@ -1153,18 +1414,28 @@ impl CcView {
                     self.power = Some(next);
                 }
             }
-            // (Windows' own "project" panel is a program of Windows: started, and ours gets out of its way)
+            // Open our native HyperGlass Win+P Display Switcher directly (works with or without Explorer).
             Quick::Project => {
                 self.closing = true;
-                std::thread::spawn(|| {
-                    if let Err(e) = std::process::Command::new("DisplaySwitch.exe").spawn() {
-                        log::warn!("control centre: Windows' project panel did not start: {e}");
-                    }
+                cx.defer(|cx| {
+                    super::panel::close(CloseCause::Chosen, cx);
+                    crate::display_flyout::open(cx);
                 });
-                cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
                 return;
             }
-            Quick::NightLight | Quick::Focus | Quick::Airplane | Quick::Cast => {
+            Quick::NightLight => {
+                if !self.night_light.available {
+                    self.open_settings("ms-settings:nightlight", cx);
+                    return;
+                }
+                self.toggle_night_light(cx);
+                return;
+            }
+            Quick::Focus => {
+                self.toggle_dnd(cx);
+                return;
+            }
+            Quick::Airplane | Quick::Cast => {
                 if let Some(page) = q.page() {
                     self.open_settings(page, cx);
                 }
@@ -1349,6 +1620,14 @@ impl CcView {
                     audio::set_input_volume(fraction);
                 }
             }
+            SL_NIGHT_LIGHT => {
+                let k = nightlight::strength_to_kelvin(fraction);
+                if self.night_drag != Some(k) {
+                    self.night_drag = Some(k);
+                    self.night_light.kelvin = k;
+                    nightlight::set_kelvin_async(k);
+                }
+            }
             screen if (SL_SCREEN..SL_APP).contains(&screen) => {
                 let index = screen - SL_SCREEN;
                 if let (Some(b), Some(live)) = (self.brightness.get_mut(index), self.live.as_ref()) {
@@ -1395,6 +1674,7 @@ impl CcView {
                 Some((audio::volume_to_slider(self.vol_drag.unwrap_or(a.volume)), cc_model::slider_parts(a.steps)))
             }
             SL_MIC => self.mic.as_ref().map(|a| (audio::volume_to_slider(self.mic_drag.unwrap_or(a.volume)), cc_model::slider_parts(a.steps))),
+            SL_NIGHT_LIGHT => self.night_light.available.then(|| (nightlight::kelvin_to_strength(self.night_drag.unwrap_or(self.night_light.kelvin)), 50)),
             app if app >= SL_APP => {
                 let (d, a) = self.mixer_slider(app - SL_APP)?;
                 if a.is_none() && self.is_speaker(d, cx) {
@@ -1722,7 +2002,13 @@ impl CcView {
                     let mut level = None;
                     rf_ui::tooltip::live(move |cx| {
                         let now = me.upgrade().and_then(|e| e.read(cx).slider_state(which, cx)).map_or(frac, |(f, _)| f);
-                        slider_label(now, &mut level)
+                        if which == SL_NIGHT_LIGHT {
+                            let k = nightlight::strength_to_kelvin(now);
+                            let pct = (now * 100.0).round() as i32;
+                            format!("{k} K · {pct} %").into()
+                        } else {
+                            slider_label(now, &mut level)
+                        }
                     }, cx)
                 }
             })
@@ -1768,6 +2054,8 @@ impl CcView {
         if let Some(which) = self.drag.take() {
             if which == SL_VOLUME && volume_preview_wanted(cx) {
                 self.play_volume_chime();
+            } else if which == SL_NIGHT_LIGHT {
+                self.night_drag = None;
             }
             cx.notify();
         }
@@ -2195,11 +2483,105 @@ impl CcView {
         )
     }
 
+    /// Night Light detail card: on/off switch, live color temperature / warmth slider (`1200 K – 6500 K`),
+    /// quick warmth presets, and Windows Night Light settings link.
+    fn detail_night_light(&self, panel_width: f32, look: &Look, words: Words, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
+        let me = cx.entity().downgrade();
+        let switch = crate::liquid::switch_track(
+            "cc-nightlight-switch".into(),
+            &look.theme,
+            self.night_light.enabled,
+            !self.night_light.available,
+            move |_, cx| {
+                let _ = me.update(cx, |this, cx| this.toggle_night_light(cx));
+            },
+        );
+        let head = h_flex()
+            .h(px(cc_model::DETAIL_HEAD_H))
+            .flex_shrink_0()
+            .px(px(8.))
+            .items_center()
+            .justify_between()
+            .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Gece ışığı")))
+            .child(switch)
+            .into_any_element();
+
+        let kelvin = self.night_drag.unwrap_or(self.night_light.kelvin);
+        let strength = nightlight::kelvin_to_strength(kelvin);
+        let pct = (strength * 100.0).round().clamp(0.0, 100.0) as u8;
+        let secondary = look.pal.text_secondary().hsla();
+        let hover = look.pal.hover_fill().hsla();
+
+        let mut rows = Vec::new();
+        rows.push(self.detail_row(
+            ("cc-nl-readout", 0),
+            Some(L::Sunset),
+            t!("Renk sıcaklığı").to_string(),
+            Some(format!("{kelvin} K · {}", (words.pct)(pct))),
+            None,
+            look,
+            None,
+            cx,
+        ));
+
+        let slider_w = (panel_width - 2.0 * cc_model::PAD - 2.0 * cc_model::DETAIL_PAD - 2.0 * 8.0 - 2.0 * 16.0 - 2.0 * 8.0)
+            .max(MIXER_MIN_SLIDER_W);
+        rows.push(
+            h_flex()
+                .h(px(cc_model::DETAIL_ROW_H))
+                .flex_shrink_0()
+                .px(px(8.))
+                .gap(px(8.))
+                .items_center()
+                .child(Icon::new(L::Sun).size(px(14.)).text_color(secondary))
+                .child(self.slider_of(SL_NIGHT_LIGHT, strength, slider_w, look, cx))
+                .child(Icon::new(L::Sunset).size(px(14.)).text_color(look.accent))
+                .into_any_element(),
+        );
+
+        let presets: [(usize, &'static str, u32); 3] = [
+            (0, t!("Sıcak"), 2400),
+            (1, t!("Orta sıcaklık"), 3600),
+            (2, t!("Hafif"), 4800),
+        ];
+        let mut preset_row = h_flex().h(px(cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).gap(px(6.)).items_center();
+        for (idx, label, target_k) in presets {
+            let active = (kelvin as i32 - target_k as i32).abs() <= 250;
+            let bg = if active { look.accent } else { look.pal.field_fill().hsla() };
+            let fg = if active { look.on_accent } else { look.pal.text().hsla() };
+            preset_row = preset_row.child(
+                div()
+                    .id(("cc-nl-preset", idx))
+                    .flex_1()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .bg(bg)
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .when(!active, |d| d.hover(move |s| s.bg(hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_night_light_kelvin(target_k, true, cx)))
+                    .child(label),
+            );
+        }
+        rows.push(preset_row.into_any_element());
+        rows.push(self.detail_link("cc-nightlight-settings", t!("Gece ışığı ayarları"), "ms-settings:nightlight", look, cx));
+        (head, rows)
+    }
+
     /// Bluetooth: its switch, the paired devices (which are connected, the battery of the ones that report one; a headset or a
-    /// speaker is a choice: a click connects its sound or lets it go), Windows' Bluetooth page.
+    /// speaker is a choice: a click connects its sound or lets it go; an unpair action removes any paired device), inline nearby
+    /// discovery & pairing, and Windows' Bluetooth page.
     fn detail_bluetooth(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let b = self.bt_now().unwrap_or_default();
         let mut rows = Vec::new();
+        let hover = look.pal.hover_fill().hsla();
+        let secondary = look.pal.text_secondary().hsla();
         match b.power {
             RadioPower::Disabled => rows.push(self.detail_line(t!("Kullanılamıyor"), look)),
             RadioPower::Off => rows.push(self.detail_line(t!("Bluetooth kapalı"), look)),
@@ -2213,33 +2595,95 @@ impl CcView {
                     } else {
                         L::Bluetooth
                     };
+                    let unpair_key = d.address.as_deref().unwrap_or(d.name.as_str());
+                    let unpairing = self.bt_unpairing.as_deref() == Some(unpair_key);
                     // what was asked of its sound a moment ago, while Bluetooth has not yet said so
                     let busy = self.bt_busy.as_ref().filter(|(a, connect, at)| d.address.as_deref() == Some(a.as_str()) && at.elapsed() < BT_WAIT && *connect != d.connected).map(|(_, connect, _)| *connect);
-                    let state = match busy {
-                        Some(true) => Some(t!("Bağlanıyor…")),
-                        Some(false) => Some(t!("Bağlantı kesiliyor…")),
-                        None => d.connected.then(|| crate::i18n::t(cc_model::bt_connected_key(d.voice, d.music))),
+                    let state = if unpairing {
+                        Some(t!("Kaldırılıyor…"))
+                    } else {
+                        match busy {
+                            Some(true) => Some(t!("Bağlanıyor…")),
+                            Some(false) => Some(t!("Bağlantı kesiliyor…")),
+                            None => d.connected.then(|| crate::i18n::t(cc_model::bt_connected_key(d.voice, d.music))),
+                        }
                     };
                     // what it says goes under its name; the battery stands alone at the right, for a connected device only (Windows keeps
                     // the last level of one that is gone, on a node that stays)
                     let battery = d.battery.filter(|_| d.connected).map(|level| (words.pct)(level));
-                    let click: Option<RowClick> = d.address.clone().filter(|_| d.audio).map(|address| {
+                    let click: Option<RowClick> = d.address.clone().filter(|_| d.audio && !unpairing).map(|address| {
                         let connected = d.connected;
                         Rc::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.choose_bt(&address, connected, cx)) as RowClick
                     });
-                    let row = match state {
-                        Some(state) => {
-                            // (two lines in the height of one row, so that the card's height stays what `cc_model` counts)
-                            let body = v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().line_height(px(15.)).truncate().child(d.name.clone()))
-                                .child(div().text_size(px(11.)).line_height(px(13.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
-                            self.detail_row_body(("cc-bt-device", i), Some(icon), body, battery, None, look, click, cx)
-                        }
-                        None => self.detail_row(("cc-bt-device", i), Some(icon), d.name.clone(), battery, None, look, click, cx),
+                    let u_name = d.name.clone();
+                    let u_addr = d.address.clone();
+                    let unpair_btn = div()
+                        .id(("cc-bt-unpair", i))
+                        .size(px(22.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Eşleştirmeyi kaldır"), cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.unpair_bt(u_name.clone(), u_addr.clone(), cx);
+                        }))
+                        .child(Icon::new(L::X).size(px(12.)).text_color(secondary));
+                    let text_col: AnyElement = match state {
+                        Some(state) => v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().line_height(px(15.)).truncate().child(d.name.clone()))
+                            .child(div().text_size(px(11.)).line_height(px(13.)).text_color(secondary).truncate().child(state))
+                            .into_any_element(),
+                        None => div().flex_1().min_w_0().truncate().child(d.name.clone()).into_any_element(),
                     };
-                    rows.push(row);
+                    let body = h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(text_col)
+                        .children(battery.map(|bat| div().flex_shrink_0().text_xs().text_color(secondary).child(bat)))
+                        .child(unpair_btn);
+                    rows.push(self.detail_row_body(("cc-bt-device", i), Some(icon), body, None, None, look, click, cx));
+                }
+            }
+        }
+        if b.power == RadioPower::On {
+            let scanning = self.bt_scan.is_some();
+            let scan_label = if scanning { t!("Taranıyor… (durdur)") } else { t!("Yakındaki cihazları tara") };
+            let scan_icon = if scanning { L::RotateCw } else { L::Search };
+            let click: RowClick = Rc::new(|this, _, cx| this.toggle_bt_scan(cx));
+            rows.push(self.detail_row(("cc-bt-scan", 0), Some(scan_icon), scan_label.to_string(), None, None, look, Some(click), cx));
+            if scanning {
+                if self.bt_nearby.is_empty() {
+                    rows.push(self.detail_line(t!("Yakında eşleştirilebilir cihaz aranıyor…"), look));
+                } else {
+                    for (j, dev) in self.bt_nearby.iter().enumerate() {
+                        let pairing = self.bt_pairing.as_deref() == Some(dev.id.as_str());
+                        let err = self.bt_pair_err.as_ref().filter(|(id, _)| *id == dev.id).map(|(_, o)| *o);
+                        let note = if pairing {
+                            Some(t!("Eşleştiriliyor…").to_string())
+                        } else if err == Some(PairOutcome::NeedsPin) {
+                            Some(t!("PIN gerekiyor · Ayarlar").to_string())
+                        } else if err == Some(PairOutcome::Failed) {
+                            Some(t!("Eşleştirme başarısız").to_string())
+                        } else if dev.can_pair {
+                            Some(t!("Eşleştir").to_string())
+                        } else {
+                            None
+                        };
+                        let id = dev.id.clone();
+                        let click: Option<RowClick> = (dev.can_pair && !pairing).then(|| {
+                            Rc::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.pair_nearby_bt(id.clone(), cx)) as RowClick
+                        });
+                        rows.push(self.detail_row(("cc-bt-nearby", j), Some(L::Bluetooth), dev.name.clone(), note, None, look, click, cx));
+                    }
                 }
             }
         }
@@ -2324,6 +2768,7 @@ impl CcView {
             Detail::Outputs => self.detail_outputs(look, cx),
             Detail::Inputs => self.detail_inputs(look, cx),
             Detail::Mixer => self.detail_mixer(panel_width, look, cx),
+            Detail::NightLight => self.detail_night_light(panel_width, look, words, cx),
             Detail::Wifi => self.detail_wifi(look, cx),
             Detail::Bluetooth => self.detail_bluetooth(look, words, cx),
             Detail::Network => self.detail_network(look, words, cx),
@@ -2346,58 +2791,100 @@ impl CcView {
         look: &Look,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let screens: Vec<(usize, BrightnessSnapshot)> = self.brightness.iter().copied().enumerate().filter(|(_, b)| b.available).collect();
-        if screens.is_empty() {
+        #[derive(Clone, Copy)]
+        enum DisplaySlot {
+            Monitor(usize, BrightnessSnapshot),
+            NightLight,
+        }
+        let mut slots: Vec<DisplaySlot> = if hidden("brightness", cx) {
+            Vec::new()
+        } else {
+            self.brightness
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, b)| b.available)
+                .map(|(i, b)| DisplaySlot::Monitor(i, b))
+                .collect()
+        };
+        if self.night_light_inline(cx) {
+            slots.push(DisplaySlot::NightLight);
+        }
+        if slots.is_empty() {
             return None;
         }
         let now = self.now_ms();
         let secondary = look.pal.text_secondary().hsla();
-        let several = screens.len() > 1;
-        // the display that has the slider: the one last pressed while it answers, else the first
-        let open = if screens.iter().any(|(i, _)| *i == self.bright_swap.open()) { self.bright_swap.open() } else { screens[0].0 };
+        let several = slots.len() > 1;
+        let open = if self.bright_swap.open() < slots.len() { self.bright_swap.open() } else { 0 };
         let moving = self.bright_swap.open() == open;
         let inner_width = cc_model::card_inner_width(panel_width);
-        let open_w = cc_model::open_width(screens.len(), inner_width);
+        let open_w = cc_model::open_width(slots.len(), inner_width);
         let slider_w = cc_model::open_slider(open_w, inner_width);
+        let monitor_count = slots.iter().filter(|s| matches!(s, DisplaySlot::Monitor(..))).count();
         let mut row = h_flex().h(px(cc_model::HEAD)).gap(px(cc_model::ROW_GAP)).items_center();
-        for (i, b) in screens {
-            let is_open = i == open;
-            let share = if several && moving { self.bright_swap.share(i, now) } else { f32::from(u8::from(is_open)) };
-            // its head: the sun for a lone display; with several, each display's number (the primary one is 1), lit on the one that
-            // has the slider, and a press on another's gives it the slider
-            let head = if several {
-                let (stop, ring) = (self.stop("cc-screen", i, cx), look.accent);
-                let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
-                div()
-                    .id(("cc-screen", i))
-                    .size(px(cc_model::HEAD))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .border_2()
-                    .border_color(transparent_black())
-                    .cursor_pointer()
-                    .track_focus(&stop)
-                    .focus_visible(move |s| s.border_color(ring))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(is_open, |d| d.bg(look.accent).text_color(look.on_accent))
-                    .when(!is_open, |d| d.bg(look.pal.field_fill().hsla()).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
-                    .child((i + 1).to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| this.press_screen(i, cx)))
-                    .into_any_element()
-            } else {
-                div().size(px(cc_model::HEAD)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(L::Sun).size(icon::MD).text_color(look.pal.text().hsla())).into_any_element()
+        for (slot_idx, slot) in slots.iter().copied().enumerate() {
+            let is_open = slot_idx == open;
+            let share = if several && moving { self.bright_swap.share(slot_idx, now) } else { f32::from(u8::from(is_open)) };
+            let (head, slider_id, frac) = match slot {
+                DisplaySlot::Monitor(i, b) => {
+                    let head = if several {
+                        let (stop, ring) = (self.stop("cc-screen", slot_idx, cx), look.accent);
+                        let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
+                        let glyph_col = if is_open { look.on_accent } else { look.pal.text().hsla() };
+                        div()
+                            .id(("cc-screen", slot_idx))
+                            .size(px(cc_model::HEAD))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .border_2()
+                            .border_color(transparent_black())
+                            .cursor_pointer()
+                            .track_focus(&stop)
+                            .focus_visible(move |s| s.border_color(ring))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(is_open, |d| d.bg(look.accent).text_color(look.on_accent))
+                            .when(!is_open, |d| d.bg(look.pal.field_fill().hsla()).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
+                            .when(monitor_count > 1, |d| d.child((i + 1).to_string()))
+                            .when(monitor_count <= 1, |d| d.child(Icon::new(L::Sun).size(icon::SM).text_color(glyph_col)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.press_screen(slot_idx, cx)))
+                            .into_any_element()
+                    } else {
+                        div().size(px(cc_model::HEAD)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(L::Sun).size(icon::MD).text_color(look.pal.text().hsla())).into_any_element()
+                    };
+                    (head, SL_SCREEN + i, b.fraction())
+                }
+                DisplaySlot::NightLight => {
+                    let stop = self.stop("cc-screen", slot_idx, cx);
+                    let head = self
+                        .round_button(("cc-screen", slot_idx), L::Sunset, cc_model::HEAD, several && is_open, look, (Some(&stop), Some(t!("Gece ışığı"))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if several && !is_open {
+                                this.press_screen(slot_idx, cx);
+                            } else {
+                                this.toggle_detail(Detail::NightLight, cx);
+                            }
+                        }))
+                        .into_any_element();
+                    let k = self.night_drag.unwrap_or(self.night_light.kelvin);
+                    (head, SL_NIGHT_LIGHT, nightlight::kelvin_to_strength(k))
+                }
             };
             let mut item = h_flex().w(px(cc_model::swap_width(share, open_w))).h_full().flex_shrink_0().gap(px(cc_model::ROW_GAP)).items_center().overflow_hidden().child(head);
             if share > 0.02 {
-                item = item.child(self.slider_of(SL_SCREEN + i, b.fraction(), slider_w, look, cx));
+                item = item.child(self.slider_of(slider_id, frac, slider_w, look, cx));
             }
             row = row.child(item);
         }
-        Some(self.card(look).flex_shrink_0().px(px(12.)).py(px(12.)).child(row).child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).text_xs().text_color(secondary).child(t!("Parlaklık"))).into_any_element())
+        let subtitle = match slots[open] {
+            DisplaySlot::Monitor(..) => t!("Parlaklık").to_string(),
+            DisplaySlot::NightLight => format!("{} · {} K", t!("Gece ışığı"), self.night_drag.unwrap_or(self.night_light.kelvin)),
+        };
+        Some(self.card(look).flex_shrink_0().px(px(12.)).py(px(12.)).child(row).child(div().mt(px(4.)).h(px(16.)).pl(px(4.)).text_xs().text_color(secondary).child(subtitle)).into_any_element())
     }
 
     /// The bottom row: the quick buttons at the left (lit while the thing is on, each with its name under the pointer), the panel's
@@ -2416,9 +2903,28 @@ impl CcView {
         let mut left = h_flex().gap(px(gap)).items_center();
         for q in quick {
             let stop = self.stop("cc-quick", q as usize, cx);
+            let lit = q.lit(&state) || (q == Quick::NightLight && self.is_open(Detail::NightLight));
             left = left.child(
-                self.round_button(("cc-quick", q as usize), q.icon(&state), size, q.lit(&state), look, (Some(&stop), Some(q.tip(&state, words))))
-                    .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx))),
+                self.round_button(("cc-quick", q as usize), q.icon(&state), size, lit, look, (Some(&stop), Some(q.tip(&state, words))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.press_quick(q, cx)))
+                    .when(q == Quick::NightLight, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_detail(Detail::NightLight, cx);
+                            }),
+                        )
+                    })
+                    .when(q == Quick::Focus, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_settings("ms-settings:notifications", cx);
+                            }),
+                        )
+                    }),
             );
         }
         let (focus, snip_focus, edit_focus) = (self.stop("cc-gear", 0, cx), self.stop("cc-snip", 0, cx), self.stop("cc-edit", 0, cx));

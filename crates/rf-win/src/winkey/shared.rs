@@ -118,6 +118,8 @@ pub struct Shared {
     /// Win+A (bit 0) and Win+N (bit 1) are ours: they open the dock's control centre and notifications instead of Windows' Quick
     /// Settings and notification panel, which Explorer answers beside the dock.
     panels_on: AtomicU8,
+    /// Win+Alt+D is ours: toggles the dock's calendar flyout when `dock_own_calendar` is enabled.
+    calendar_on: AtomicBool,
     /// The low 48 bits hold the panel deadline in ms (zero when closed). The high 16 bits
     /// distinguish an emoji session from the clipboard list, whose lease the heartbeat renews.
     clip_until: AtomicU64,
@@ -174,6 +176,7 @@ impl Shared {
             digits_on: AtomicBool::new(false),
             search_on: AtomicBool::new(false),
             panels_on: AtomicU8::new(0),
+            calendar_on: AtomicBool::new(false),
             task_manager_on: AtomicBool::new(false),
             volume_on: AtomicBool::new(false),
             grave_left: AtomicBool::new(false),
@@ -335,14 +338,14 @@ impl Shared {
         self.search_on.store(on, Ordering::Relaxed);
     }
 
-    /// Whether the chord `c` of the dock's panels (Win+A, Win+N) is to be taken.
+    /// Whether the chord `c` of the dock's panels (Win+A, Win+Ctrl+V, Win+N, Win+Alt+D) is to be taken.
     pub fn panel_on(&self, c: super::machine::Combo) -> bool {
-        let bit = match c {
-            super::machine::Combo::ControlCentre => 1,
-            super::machine::Combo::Notifications => 2,
-            _ => return false,
-        };
-        self.panels_on.load(Ordering::Relaxed) & bit != 0
+        match c {
+            super::machine::Combo::ControlCentre | super::machine::Combo::VolumeMixer => self.panels_on.load(Ordering::Relaxed) & 1 != 0,
+            super::machine::Combo::Notifications => self.panels_on.load(Ordering::Relaxed) & 2 != 0,
+            super::machine::Combo::Calendar => self.calendar_on.load(Ordering::Relaxed),
+            _ => false,
+        }
     }
 
     pub fn task_manager_on(&self) -> bool {
@@ -392,6 +395,11 @@ impl Shared {
     /// Win+A and Win+N are to be taken ([`Shared::panel_on`]).
     pub fn set_panels(&self, control_centre: bool, notifications: bool) {
         self.panels_on.store(u8::from(control_centre) | (u8::from(notifications) << 1), Ordering::Relaxed);
+    }
+
+    /// Win+Alt+D is to be taken for the dock's calendar flyout ([`Shared::panel_on`]).
+    pub fn set_calendar_panel(&self, on: bool) {
+        self.calendar_on.store(on, Ordering::Relaxed);
     }
 
     /// The clipboard panel is open ([`Shared::clip_open`]); its keys are ours until `until_ms` on the layer's clock. `false` closes it.
