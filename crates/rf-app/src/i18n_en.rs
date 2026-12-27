@@ -4609,6 +4609,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Ekran ayarları", "Display settings"),
     ("Ekran modu değiştirilemedi. İkinci bir ekran bağlı olmayabilir.", "Could not switch display mode. A second display may not be connected."),
     ("Kopya", "Copy"),
+    // Native Fluent / HyperGlass toast notification banners
+    ("+{n} bildirim daha", "+{n} more in Notifications"),
 ];
 
 

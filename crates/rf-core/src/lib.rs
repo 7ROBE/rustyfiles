@@ -36,6 +36,7 @@ pub mod syncstate;
 pub mod dcjpeg;
 pub mod thumbcache;
 pub mod tags;
+pub mod toast_banner;
 pub mod touched;
 pub mod transfer;
 pub mod treemap;

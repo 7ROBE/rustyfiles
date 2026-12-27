@@ -12,7 +12,8 @@
 
 use futures::StreamExt;
 use gpui::*;
-use rf_win::toasts::hint::{Dot, DotCount};
+use rf_win::shellhost::ShellMode;
+use rf_win::toasts::hint::{Dot, DotCount, DotEvent};
 use rf_win::toasts::{self, Access};
 
 use super::right::RightIsland;
@@ -25,22 +26,29 @@ pub struct NotifState {
     panel_open: bool,
     right: Entity<RightIsland>,
     /// The channel the worker's thread tells through (kept so that a worker started later uses the same task).
-    tx: futures::channel::mpsc::UnboundedSender<DotCount>,
+    tx: futures::channel::mpsc::UnboundedSender<DotEvent>,
 }
 
 impl Global for NotifState {}
 
 /// Sets the state up (nothing runs yet): called once, when the right island exists.
 pub fn init(right: Entity<RightIsland>, cx: &mut App) {
-    let (tx, mut rx) = futures::channel::mpsc::unbounded::<DotCount>();
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<DotEvent>();
     cx.set_global(NotifState { access: Access::NotAsked, count: 0, dot: None, panel_open: false, right, tx });
     cx.spawn(async move |cx| {
-        while let Some(c) = rx.next().await {
-            cx.update(|cx| apply(c, cx));
+        while let Some(ev) = rx.next().await {
+            cx.update(|cx| apply_event(ev, cx));
         }
     })
     .detach();
     sync(cx);
+}
+
+fn apply_event(ev: DotEvent, cx: &mut App) {
+    apply(ev.count, cx);
+    if !ev.arrived.is_empty() {
+        crate::toast_banners::push_winrt(ev.arrived, cx);
+    }
 }
 
 fn apply(c: DotCount, cx: &mut App) {
@@ -83,9 +91,12 @@ pub fn sync(cx: &mut App) {
     }
     if on {
         let tx = cx.global::<NotifState>().tx.clone();
-        let dot = toasts::hint::start(move |c| {
-            let _ = tx.unbounded_send(c);
-        });
+        let dot = toasts::hint::start_with_arrivals(
+            || crate::shell::live::current() == Some(ShellMode::Shell),
+            move |ev| {
+                let _ = tx.unbounded_send(ev);
+            },
+        );
         log::debug!("notifications: the badge's count is followed (the folder is watched: {})", dot.hinted());
         let s = cx.global_mut::<NotifState>();
         // (switched on while the panel is open: the worker starts paused)
@@ -98,8 +109,14 @@ pub fn sync(cx: &mut App) {
             s.count = 0;
             s.right.clone()
         };
+        crate::toast_banners::dismiss_all(cx);
         redraw_bells(right, cx);
     }
+}
+
+/// Whether the Notification panel is currently open (banners stay quiet while open).
+pub fn is_panel_open(cx: &App) -> bool {
+    cx.try_global::<NotifState>().is_some_and(|s| s.panel_open)
 }
 
 /// The bell's panel opened or went away. While it is open the worker reads nothing for the folder's changes (the panel polls the list
@@ -120,14 +137,15 @@ pub fn badge(cx: &App) -> Option<usize> {
     cx.try_global::<NotifState>().filter(|s| s.dot.is_some() && toasts::dot_visible(s.access, s.count)).map(|s| s.count)
 }
 
-/// The open panel found this: the badge follows at once, and the worker takes it as the count.
-pub fn told_by_panel(access: Access, count: usize, cx: &mut App) {
+/// The open panel found this: the badge follows at once, and the worker remembers the seen IDs
+/// so closing the panel never re-pops already-viewed notifications as fresh banners.
+pub fn told_by_panel_with_ids(access: Access, count: usize, seen_ids: Vec<u32>, cx: &mut App) {
     if !cx.has_global::<NotifState>() {
         return;
     }
     let c = DotCount { access, count };
     if let Some(dot) = cx.global::<NotifState>().dot.as_ref() {
-        dot.set(c);
+        dot.set_with_seen(c, seen_ids);
     }
     apply(c, cx);
 }

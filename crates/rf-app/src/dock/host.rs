@@ -4010,6 +4010,17 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     if let Some(right) = sys_right {
         // (the bell's badge: a count of the notifications, followed only with the setting on)
         super::notif_state::init(right.clone(), cx);
+        // Forward legacy System Tray `NIF_INFO` balloons into our native Fluent banner stack in Shell mode.
+        let (b_tx, mut b_rx) = futures::channel::mpsc::unbounded::<super::tray_feed::TrayBalloon>();
+        super::tray_feed::set_balloon_handler(move |b| {
+            let _ = b_tx.unbounded_send(b);
+        });
+        cx.spawn(async move |cx| {
+            while let Some(b) = b_rx.next().await {
+                cx.update(|cx| crate::toast_banners::push_tray_balloon(b, cx));
+            }
+        })
+        .detach();
         super::sysstate::start(right, cx);
     }
     let dark = env.dark;

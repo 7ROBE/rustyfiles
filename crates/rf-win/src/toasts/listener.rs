@@ -419,6 +419,17 @@ fn has_visible_text(n: &UserNotification) -> bool {
     false
 }
 
+/// One-off full snapshot read on the calling worker thread (COM MTA). Used by `hint` in Shell mode
+/// to detect newly arrived notifications for native toast banners without keeping texts when idle.
+pub(super) fn read_now() -> Option<Snapshot> {
+    if let Some(f) = fake_from_env() {
+        return Some(fake_snapshot(f, &fake_toasts(now_unix())));
+    }
+    init_mta();
+    let l = UserNotificationListener::Current().ok();
+    read(l.as_ref())
+}
+
 /// The number of notifications in the list, for the bell's dot, read once on the calling thread (a worker; it starts COM as MTA).
 /// `None` when the list cannot be read; `Some((access, n))` otherwise. The notifications themselves are dropped at once.
 pub fn count_now() -> Option<(Access, usize)> {

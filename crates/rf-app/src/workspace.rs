@@ -2829,6 +2829,10 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         crate::display_flyout::toggle(cx);
         return RouteStep::Done(true);
     }
+    if msg.trim() == crate::toast_banners::LAUNCH_ARG {
+        crate::toast_banners::open_preview(cx);
+        return RouteStep::Done(true);
+    }
     // a download the browser handed to HyperDownload: a card of the Status Center
     if let Some(gid) = msg.trim().strip_prefix(crate::hyperdownload::FOLLOW_PREFIX) {
         crate::hyperdownload::follow(gid.to_string(), cx);

@@ -1,64 +1,91 @@
-# 7ROBE/rustyfiles — Independent Windows Shell & Explorer Replacement Roadmap
+# 7ROBE/rustyfiles — Master Plan to 100% Pure-Rust Windows Shell & Explorer Replacement
 
-This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is maintained independently on `7ROBE/rustyfiles` (`main`). Auto-updates (`crates/rf-app/src/installer.rs`) point to `7ROBE/rustyfiles` so upstream releases never overwrite custom features, while add-on/theme catalogs remain compatible.
+This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is maintained independently on `7ROBE/rustyfiles` (`main`). Auto-updates (`crates/rf-app/src/installer.rs`) point to `7ROBE/rustyfiles` so upstream releases never overwrite fork features, while add-on/theme catalogs remain compatible.
 
----
-
-## Completed in This Fork
-
-### Shell & Launcher Upgrades
-- **Modern `Win+R` Run Dialog** (`crates/rf-app/src/run_dialog.rs`, `crates/rf-core/src/rundlg.rs`, `crates/rf-win/src/rundlg.rs`): Windows 11-style translucent Run bar with resizable dialog scale (`70%–150%`), live RunMRU history & executable/URI suggestions, Browse, Run as administrator (`Ctrl+Shift+Enter`), and global `Win+R` hook in both Shell and Beside modes.
-- **HyperSearch Command Palette Extensions & Customizable Aliases** (`crates/rf-core/src/cmdpal.rs`, `crates/rf-win/src/cmdpal.rs`, `crates/rf-app/src/quick_search/cmdpal.rs`): PowerToys Command Palette-style built-in providers (`ev` Everything search, `>` Shell/Run, `=` Calculator, `reg` Registry, `guid`, `time`, `color`, `url`, `kill` Process Killer, `svc` Windows Services, `win` Window Switcher, `set` Windows Settings) with customizable prefixes and enable/disable toggles.
-- **Native Window Snapping & Multi-Monitor Movement (`Win+Arrows`, `Win+Shift+Left/Right`)** (`crates/rf-core/src/winsnap.rs`, `crates/rf-win/src/winsnap.rs`): Aero Snap left/right halves, quarter tiling, maximize/restore/minimize, DWM invisible border offset compensation, and cross-monitor window movement in Shell mode.
-- **Shell Keyboard Shortcuts (`Win+M`, `Win+Shift+M`, `Win+PrtScn`)**: Minimize All / Undo Minimize All wired to `rf_win::desktop::showdesktop::Driver`, plus instant `Win+PrtScn` full-screen capture saved directly to `Pictures\Screenshots` and copied to the clipboard with a HyperGlass notice.
-- **Native Fluent / HyperGlass `Win+P` Display Switcher Flyout** (`crates/rf-win/src/display_proj.rs`, `crates/rf-app/src/display_flyout.rs`): Right-side display projection flyout (`PC screen only`, `Duplicate`, `Extend`, `Second screen only`) backed by Win32 `QueryDisplayConfig` / `SetDisplayConfig`, keyboard-driven (`Win+P` cycles, `Enter` applies, `Esc` closes), and `--project` CLI/IPC support.
-- **Explorer-Free Recycle Bin Restore & Permanent Delete** (`crates/rf-win/src/recycle.rs`): Native `$I`/`$R` restoration (restores original path, creates missing parent directories, safely handles name collisions) and direct `$R`+`$I` permanent deletion without requiring `explorer.exe`.
-- **Explorer-Free Same-Folder Copy & Paste** (`crates/rf-core/src/copy_name.rs`, `crates/rf-win/src/fastcopy.rs`): Automatic unique copy naming (`name - Copy.ext`, `name - Copy (2).ext`, localized `Kopya` in Turkish) routed through `fastcopy` when pasting into the same folder without Explorer.
-- **Desktop Icon Overlays** (`crates/rf-win/src/desktop/items.rs`, `crates/rf-app/src/shell/desktop/view.rs`): Shortcut arrow (`↗`), UAC administrator elevation shield badge for `.lnk` shortcuts with `SLDF_RUNAS_USER`, and OneDrive / cloud online-only placeholder status badge.
+## Core Design Principles
+- **Targets:** Full **Windows 10 + Windows 11** parity across **64-bit and 32-bit (WOW64)** applications.
+- **Performance & Memory:** Pure Rust, zero WebView/Electron, **zero-idle-overhead** (every flyout spawns lazily on demand and drops transient textures/buffers when hidden; disk/Win32/COM never run on the UI thread), backed by dedicated RAM/CPU profiling passes.
+- **Visual Polish:** Full native Fluent / Mica / Acrylic / **HyperGlass** visuals with smooth hardware-accelerated animations.
+- **Scope Discipline:** Reach **100% Windows Shell & File Explorer parity first**, ordered strictly **closest-to-done first**, before evaluating standalone Windows system applets.
 
 ---
 
-## Remaining Roadmap Toward 100% Windows Shell & File Explorer Independence
+## Progress Tracker (~89% Overall)
+- **File Explorer:** ~90% (fast listing, tabs/panes, `fastcopy`/`fastdelete`/`fastrecycle`, shellless Recycle Bin restore/delete/drop-out, shellless same-folder copy, built-in 9-tab Properties, archives, DirectLook, HyperSearch + Command Palette, 64-bit Open/Save dialog)
+- **Desktop Shell:** ~86% (Desktop cover + shortcut/UAC/cloud overlays, Dock/Taskbar, Start menu, Control Centre w/ mixer & DDC/CI, Notification Center panel, **Native Fluent/HyperGlass Toast Banners & Tray Balloons**, Tray host + AppBar server, Alt+Tab / Win+Tab switcher, Modern `Win+R`, `Win+P` Display Switcher flyout, `Win+Arrows` Aero Snap, `Win+M`/`Win+Shift+M`, `Win+Shift+S` Snip & `Win+PrtScn`, Emoji/Clipboard panel)
 
-### Phase 1 — Core Window Management & Desktop Productivity (Medium Effort)
-1. **Virtual Desktops & True Task View (`Win+Ctrl+D`, `Win+Ctrl+Left/Right`, `Win+Ctrl+F4`, `Win+Tab`)**
-   - Integrate Windows' COM `IVirtualDesktopManagerInternal` / `IVirtualDesktopManager` (or manage desktop workspaces directly in Shell mode).
-   - Add a desktop strip inside `Win+Tab` Task View with create/rename/close/switch desktop controls and drag-window-to-desktop support.
-   - Add a Virtual Desktop indicator pill to the Dock.
-2. **Snap Assist & Snap Layouts / Custom Tiling Zones**
-   - After snapping a window with `Win+Left/Right`, show an optional Snap Assist overlay picking a second window for the opposite half.
-   - Hover-on-maximize-button or hotkey Snap Layout picker (halves, thirds, 2×2 quarters, ultrawide 3-column) and customizable PowerToys FancyZones-style layouts.
-3. **Desktop Live Wallpaper & Folder Thumbnail Previews**
-   - Render mini 2×2 preview thumbnails inside desktop folder icons (matching file list folder previews) without blocking the UI thread.
-   - Expand live wallpaper / animated video wallpaper support natively inside the desktop cover host.
-4. **Control Centre & Quick Settings Expansion**
-   - Add native Bluetooth device pairing/quick toggle, Wi-Fi network picker flyout (beyond opening `ms-settings:`), Night Light / color temperature slider, Display Brightness (DDC/CI for desktop monitors + WMI for laptops), Audio Output/Input per-app mixer flyout (`Win+Ctrl+V` / volume click), and Calendar/Clock flyout (`Win+Alt+D`) with agenda/timers.
+### Completed in This Fork
+- [x] **Independent Fork Setup & Auto-Update Isolation** (`installer.rs`, `settings_view.rs`, `whats_new.rs`, local `update-custom-nightly.ps1`)
+- [x] **Modern `Win+R` Run Dialog + Resizable Scale (70–150%)** (`rf-core/src/rundlg.rs`, `rf-win/src/rundlg.rs`, `rf-app/src/run_dialog.rs`)
+- [x] **HyperSearch Command Palette Extensions & Customizable Aliases** (`rf-core/src/cmdpal.rs`, `rf-win/src/cmdpal.rs`, `rf-app/src/quick_search/cmdpal.rs`)
+- [x] **Window Snapping & Multi-Monitor Movement (`Win+Arrows`, `Win+Shift+Left/Right`)** (`rf-core/src/winsnap.rs`, `rf-win/src/winsnap.rs`)
+- [x] **Shell Keyboard Shortcuts (`Win+M`, `Win+Shift+M`, `Win+PrtScn`)** (`rf-win/src/winkey/*`, `rf-app/src/shell/keylayer.rs`, `rf-app/src/snip/mod.rs`)
+- [x] **Native Fluent / HyperGlass `Win+P` Display Switcher Flyout (`--project`)** (`rf-win/src/display_proj.rs`, `rf-app/src/display_flyout.rs`)
+- [x] **Explorer-Free Recycle Bin Restore, Drop-Out & Permanent Delete** (`rf-win/src/recycle.rs`, `rf-win/src/engine_guard.rs`)
+- [x] **Explorer-Free Same-Folder Copy & Paste** (`rf-core/src/copy_name.rs`, `rf-win/src/fastcopy.rs`)
+- [x] **Desktop Shortcut Arrow, UAC Admin Shield (`SLDF_RUNAS_USER`) & Cloud Placeholder Overlays** (`rf-win/src/shortcut.rs`, `rf-win/src/desktop/items.rs`, `rf-app/src/shell/desktop/view.rs`)
 
-### Phase 2 — Complete Explorer-Free File Operations & Shell Compatibility (Medium–Hard Effort)
-5. **32-bit Open/Save File Dialog Hook (`WOW6432Node`) & Legacy `GetOpenFileNameW` Support**
-   - Build and register a 32-bit (`i686-pc-windows-msvc`) build of `rf-dialog` under `HKCU\Software\Classes\WOW6432Node\CLSID` so 32-bit Win32 apps use rustyfiles Open/Save dialogs too.
-   - Investigate optional hooking / shimming for legacy `comdlg32` `GetOpenFileNameW` / `GetSaveFileNameW` dialogs.
-6. **Explorer-Free Recycle Bin Cut/Paste & Drag-Out**
-   - Replace remaining `IContextMenu` `"cut"` and `SHBindToObject` drag-out paths in `crates/rf-win/src/recycle.rs` with native `$R`/`$I` move-and-rename handlers when `explorer.exe` is absent.
-7. **Explorer-Free UAC Elevation Helper for Protected Folders (`Program Files`, `C:\Windows`)**
-   - Today `fastcopy` hands access-denied leftovers to `IFileOperation` (which requires Explorer). Add an on-demand elevated worker (`rustyfiles.exe --elevated-op` via `ShellExecuteExW("runas")`) over a scoped named pipe so copying/moving/deleting in protected directories works seamlessly in Shell mode with a single UAC prompt.
-8. **Shell-Independent Network / MTP / Shell Namespace Browsing**
-   - Add direct WPD (`IPortableDeviceManager`) browsing for Android/iPhone MTP devices and direct SMB/WebDAV/SFTP providers so phone storage and network shares never depend on Explorer's `IShellFolder` engine.
+---
 
-### Phase 3 — Deep Windows Shell Subsystem Independence (Hard / Research Effort)
-9. **Native Toast Notification Banner Renderer & Action Center**
-   - `rf-win/src/toasts` already collects notifications via `UserNotificationListener` into the Dock notification panel, but Windows suppresses popup toast banners when Explorer isn't the shell.
-   - Render native Fluent/HyperGlass popup toast banners (with title, body, app icon, quick-dismiss, click-to-focus, Do Not Disturb / Focus Assist rules, and optional sound) directly from the Dock host.
-10. **Full Explorer-Free System Tray (`Shell_TrayWnd`) & AppBar Server**
-    - Expand `rf-win/src/trayhost` to capture legacy `NIM_ADD`/`NIM_MODIFY`/`NIM_DELETE` balloon tips, handle DPI-aware `NOTIFYICONIDENTIFIER` bounds queries, and serve `ABM_NEW`/`ABM_SETPOS` AppBar reservations so third-party docks, sidebars, and tray apps work identically with Explorer completely absent.
-11. **In-App File Properties & Shell Extension Compatibility**
-    - Expand the built-in Properties dialog (NTFS Security / Permissions editor, Digital Signatures verification, Details / EXIF / media tag editor, Shortcut `.lnk` full editor including target, working dir, icon picker, run-as-admin toggle, and hotkeys) so users rarely need `SHObjectProperties`.
-    - Support Windows 11 `IExplorerCommand` sparse-package context menu verbs cleanly alongside classic COM context menus without hanging the shell STA thread.
-12. **Native Control Panel / Shell Applets Replacement & Windows 10 Parity**
-    - Handle common `shell:::{CLSID}` URIs and Control Panel items (`Fonts`, `Printers`, `Network Connections`, `Programs and Features`) natively or via clean redirects to `ms-settings:` when Explorer is absent.
-    - Improve Windows 10 Shell mode compatibility (`ShellAppRuntime` / `ShellExperienceHost` gaps, `Win+X`, `Win+.`, UWP app launch reliability).
+## Master Roadmap to 100% (Ordered Closest-First)
 
-### Phase 4 — Fork Infrastructure & Own Release Pipeline
-13. **Self-Hosted GitHub Actions Build & Velopack Release Workflow on `7ROBE/rustyfiles`**
-    - Add a clean GitHub Actions release workflow building signed/packaged Velopack installers (`Setup.exe` + `releases.win.json` + `.nupkg`) on tagged releases in `7ROBE/rustyfiles` so the built-in auto-updater delivers fork updates seamlessly.
-    - Maintain optional selective cherry-pick workflow (`scripts` / local updater `-PullUpstream`) for pulling individual bug fixes from upstream without losing fork features.
+### Milestone 1 — Native Fluent / HyperGlass Toast Notification Banners *(Completed · Shell +3%)*
+> **Done:** Built zero-idle lazy toast banner stack (`rf-core/src/toast_banner.rs`, `rf-win/src/toasts/hint.rs`, `rf-app/src/dock/tray_feed.rs`, `rf-app/src/toast_banners.rs`) wired to both zero-polling WinRT notification arrivals and legacy `NIF_INFO` tray balloons.
+- [x] Lazy, zero-idle GPUI Fluent/HyperGlass toast banner stack anchored above the Dock corner (RTL-aware), created only while active banners exist and torn down completely once dismissed.
+- [x] Show app icon, app name, title, up to 3 lines of body text, click-to-focus/activate (`toasts::activate`), quick dismiss `×`, right-click dismiss, and hover-to-pause auto-dismiss progress bar.
+- [x] Route legacy System Tray balloon tips (`NIF_INFO` from `rf-win/src/trayhost`) through the same native banner stack without waking strip redraws.
+- [x] Respect Windows **Do Not Disturb** (`rf-win/src/toasts/mute`), open Notification panel, and exclusive full-screen game suppression, plus `--toast-preview` for live QA.
+
+### Milestone 2 — Control Centre & Shell Flyout Parity *(Very Close · Shell +2%)*
+> **Already built:** Control Centre already has Wi-Fi list/connect-saved, Bluetooth radio & audio, per-app Volume Mixer (`dock_volume_mixer`), Mic card, Media controls, and DDC/CI monitor brightness.
+- [ ] **In-Flyout Wi-Fi Password Prompt:** Enter WPA2/WPA3 credentials and connect to new networks directly via `WlanSetProfile` + `WlanConnect` without leaving the Control Centre.
+- [ ] **Native Night Light / Color Temperature:** Warm-tint toggle and color-temperature slider directly in Control Centre.
+- [ ] **Inline Bluetooth Discovery & Pairing:** Discover nearby devices and pair/unpair inside the Bluetooth detail view (WinRT `DeviceInformation` / `DevicePairing`).
+- [ ] **Control Centre Quick Tiles:** Wire a **Project (`Win+P`)** tile directly to `display_flyout` and a **Do Not Disturb** tile to Milestone 1's Toast Banner engine.
+- [ ] **Missing Shell Flyout Shortcuts:** `Win+Ctrl+V` (open Control Centre directly on Volume Mixer / Outputs), `Win+Alt+D` (toggle Calendar/Clock flyout), and `Win+K` (Cast / Wireless Display).
+
+### Milestone 3 — Zero-Explorer File Operations Engine *(Closest Explorer Gap · Explorer +4%)*
+> **Already built:** `crates/rf-elevate` (`rustyfiles-elevated.exe`, `HELPER_VERSION = 10`) already provides a secure, scoped Program Files elevated helper over a user-SID named pipe.
+- [ ] **Elevated Protected-Folder File Ops (`rf-elevate` v11):** Add scoped, user-confirmed elevated `copy` / `move` / `delete` / `mkdir` / `rename` requests so operations in `Program Files`, `C:\Windows`, and `ProgramData` succeed in Shell mode with zero `IFileOperation` / `NoShellEngine` errors.
+- [ ] **Explorer-Free Recycle Bin Cut/Paste (`Ctrl+X`) & Drag-Out:** Replace the last `IContextMenu("cut")` / `IDataObject` shell dependency in `rf-win/src/recycle.rs` with native `$R`/`$I` handling when Explorer is absent.
+- [ ] **Explorer-Free Empty Recycle Bin:** Add direct `$Recycle.Bin` purge (`fastdelete` + `notify_bin`) fallback for `SHEmptyRecycleBinW` when `!shell_present()`.
+- [ ] **Zero-Refusal Delete-to-Bin (`Op::RecycleDelete`):** Ensure `fastrecycle` covers all local filesystems (NTFS, ReFS, FAT32, exFAT) cleanly without falling back to `IFileOperation` in Shell mode.
+
+### Milestone 4 — 32-Bit Open/Save Dialogs (`WOW6432Node`) & Editable In-App Properties *(Explorer +4%)*
+> **Already built:** 64-bit `rf-dialog` (`rustyfiles_dialog.dll`) + 9-tab `properties_view.rs` (General, Shortcut, Compatibility, Security, Details, Digital Signatures, Sharing, Customize, Hashes).
+- [ ] **32-Bit Open/Save Dialog Support (`WOW6432Node`):** Build 32-bit (`i686-pc-windows-msvc`) `rustyfiles_dialog_x86.dll` alongside 64-bit `rustyfiles_dialog.dll`, register it under `HKCU\Software\Classes\WOW6432Node\CLSID` in `rf-win/src/dialog_reg.rs`, and keep both synchronized during installs/updates.
+- [ ] **Editable NTFS Security / Permissions Tab:** Add/remove principals, edit Allow/Deny ACEs, toggle inheritance, and Take Ownership (`SetNamedSecurityInfoW` + `rf-elevate` when admin is required).
+- [ ] **Editable Details / Metadata Tab:** Edit common file properties (Title, Authors, Tags, Comments, Rating, media/EXIF metadata) natively in Rust without `SHObjectProperties`.
+- [ ] **Editable Sharing Tab:** Create/remove/configure SMB folder shares (`NetShareAdd` / `NetShareDel`).
+- [ ] **Native Icon Picker Dialog:** Built-in `.exe`/`.dll`/`.ico` resource icon browser for Shortcut and Folder Customize tabs (replacing Windows `PickIconDlg`).
+
+### Milestone 5 — Virtual Desktops, True Task View (`Win+Tab`) & Hybrid Window Tiling Manager *(Shell +6%)*
+- [ ] **Virtual Desktops (`Win+Ctrl+D`, `Win+Ctrl+Left/Right`, `Win+Ctrl+F4`):**
+  - Integrate with `IVirtualDesktopManager` when available, plus a native Explorer-free workspace manager (window cloaking / per-desktop z-order & focus restoration) so virtual desktops work reliably even with `explorer.exe` completely absent.
+  - Add a **Desktop Strip** to `Win+Tab` Task View (create, rename, close, switch, drag windows between desktops) and an optional compact desktop pill on the Dock.
+- [ ] **Hybrid Native Rust Window Tiling Manager (`rf-core/src/tiling`, `rf-win/src/tiling`, `rf-app/src/tiling`):**
+  - **Dynamic Auto-Tiling Mode (toggleable per workspace/monitor):** Automatic BSP, Columns, and Master-Stack tiling via `SetWinEventHook` (window create/destroy/focus/minimize/move) with DWM border compensation — zero polling, zero idle CPU.
+  - **Manual Snap Layouts & FancyZones-Style Zones:** Fluent/HyperGlass `Win+Z` Snap Layout picker (Halves, 70/30, 3-Column Ultrawide, 2×2 Quarters), optional **Snap Assist** after `Win+Left/Right`, and **Shift-drag** visual drop-zone overlays.
+  - **Keyboard-Driven Control:** Focus, swap, and resize splits (`Win+Alt+Arrows` / optional `HJKL`), toggle split orientation, toggle floating for the active window, and Monocle / focus-zoom mode.
+  - **Gaps, Active Border & Floating Rules:** Configurable inner/outer gaps, crisp native DWM / overlay active-window accent border highlight, and automatic + custom per-app floating/ignore rules (dialogs, popups, Splash screens, fullscreen games).
+  - **Per-Monitor & Per-Desktop Persistence:** Each monitor and Virtual Desktop remembers its own tiling mode, layout preset, and split ratios independently.
+  - **Visual Zone & Layout Editor + Dock Indicator:** Interactive on-screen drag-to-split layout editor and a compact clickable Dock pill showing/toggling the current tiling mode (Floating / BSP / Master-Stack / Zones).
+
+### Milestone 6 — Direct MTP/Network Browsing, Desktop Polish & Full Tray/AppBar Parity *(Explorer +2%, Shell +3%)*
+- [ ] **Explorer-Free MTP (Android/iPhone) & Network Browsing:** Direct Windows Portable Devices (`IPortableDeviceManager`) file browsing/copy/move for phones/cameras, plus native SMB neighbor discovery (`WNetOpenEnumW` / mDNS) independent of Explorer's `IShellFolder`.
+- [ ] **Desktop Cover Polish:** Background-rendered **2×2 Folder Thumbnail Previews** on desktop folder tiles, plus native **Wallpaper Slideshow** timer & smooth crossfade without `IDesktopWallpaper`.
+- [ ] **Full System Tray & AppBar Parity (`rf-win/src/trayhost`):**
+  - DPI-accurate `NOTIFYICONIDENTIFIER` (`Shell_NotifyIconGetRect`) replies so third-party tray popups anchor accurately over Dock icons.
+  - Full `ABM_NEW` / `ABM_SETPOS` / `ABM_GETTASKBARPOS` AppBar reservation coordination in `appbar_server.rs`.
+
+### Milestone 7 — Windows 10 + 11 Parity, Legacy Shell Links, Performance/RAM Audit & Fork Releases *(Reaches 100%)*
+- [ ] **Windows 10 Shell Mode Parity:** Harden Windows 10 `ShellAppRuntime` / `ShellExperienceHost` gaps (Acrylic fallback, PLM UWP activation, `Win+X`, `Win+Space`, native `Win+.`/`Win+V` defaults) and clean handling of `shell:::{CLSID}` / Control Panel links (`Fonts`, `Printers`, `Network Connections`, `Programs`) without Explorer.
+- [ ] **Performance & Memory Profiling Audit:** Measure and optimize idle/active working set & GPU atlas memory across `--shell`, `--background`, and browser windows; verify strict zero-idle teardown for every flyout and smooth 60–144Hz HyperGlass rendering.
+- [ ] **Self-Hosted GitHub Actions Releases (`7ROBE/rustyfiles`):** Automated Velopack release workflow packaging `rustyfiles.exe`, `rustyfiles-elevated.exe`, 64-bit & 32-bit `rf-dialog` DLLs, and `releases.win.json` directly on `7ROBE/rustyfiles`.
+
+---
+
+## Backlog — Beyond 100% Shell & Explorer Parity (Evaluated After Milestone 7)
+- Deeper Startup Manager & Windows Services Manager UI *(Task Manager is already covered by the HyperTask add-on)*
+- Native Rust Settings / Control Panel applets (Apps, Display/Color, Storage, Power Plans)
+- Legacy `comdlg32` (`GetOpenFileNameW` / `GetSaveFileNameW`) optional hook for pre-Vista 32-bit apps

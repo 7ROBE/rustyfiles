@@ -320,7 +320,8 @@ impl NotifView {
         let groups = notif_model::keep_group_order(&prev_keys, &prev_ids, &snap.toasts, raw_groups);
         let order = toasts::draw_order(&snap.toasts, &groups);
         self.cursor = toasts::keep_cursor(&self.order, self.cursor, &order);
-        notif_state::told_by_panel(snap.access, snap.toasts.len(), cx);
+        let seen_ids: Vec<u32> = snap.toasts.iter().map(|t| t.id).collect();
+        notif_state::told_by_panel_with_ids(snap.access, snap.toasts.len(), seen_ids, cx);
         // (a notification that left and is no longer listed is done with)
         self.leaving.retain(|(id, _, _)| snap.toasts.iter().any(|t| t.id == *id));
         self.groups = groups;
@@ -389,6 +390,9 @@ impl NotifView {
         self.mute_gen = self.mute_gen.wrapping_add(1);
         let mute_gen = self.mute_gen;
         let banners_on = self.muted;
+        if !banners_on {
+            crate::toast_banners::dismiss_all(cx);
+        }
         cx.spawn(async move |this, cx| {
             let muted = cx
                 .background_executor()

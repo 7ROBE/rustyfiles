@@ -742,15 +742,95 @@ impl Drop for Attachment {
     }
 }
 
+/// A newly arrived legacy System Tray balloon (`NIF_INFO`), forwarded off the pump thread without
+/// waking the tray strip's icon subscribers.
+#[derive(Clone)]
+pub struct TrayBalloon {
+    pub seq: u64,
+    pub icon_id: u64,
+    pub owner_hwnd: isize,
+    pub app: String,
+    pub title: String,
+    pub text: String,
+    pub kind: rf_win::tray_wire::notify::BalloonKind,
+    pub respect_quiet_time: bool,
+    pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+type BalloonHandler = Arc<dyn Fn(TrayBalloon) + Send + Sync>;
+
+fn balloon_slot() -> &'static Mutex<Option<BalloonHandler>> {
+    static HANDLER: std::sync::OnceLock<Mutex<Option<BalloonHandler>>> = std::sync::OnceLock::new();
+    HANDLER.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers (or replaces) the process-wide handler for newly arrived `NIF_INFO` tray balloons.
+pub fn set_balloon_handler(handler: impl Fn(TrayBalloon) + Send + Sync + 'static) {
+    *balloon_slot().lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(handler));
+}
+
+fn balloon_app_name(icon: &rf_win::trayhost::TrayIcon) -> String {
+    if let Some(line) = icon.tip.lines().map(str::trim).find(|l| !l.is_empty()) {
+        return line.chars().take(48).collect();
+    }
+    let exe = icon.owner_exe.trim();
+    if !exe.is_empty() {
+        return exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe).to_string();
+    }
+    String::new()
+}
+
+fn emit_new_balloons(snap: &Snapshot, max_seq: &mut u64, initial: bool) {
+    let mut fresh: Vec<TrayBalloon> = Vec::new();
+    let mut highest = *max_seq;
+    for icon in &snap.icons {
+        let Some(b) = icon.balloon.as_ref() else { continue };
+        if b.seq > highest {
+            highest = b.seq;
+        }
+        if !initial && b.seq > *max_seq && (!b.title.trim().is_empty() || !b.text.trim().is_empty()) {
+            let icon_rgba = b
+                .user_icon
+                .as_ref()
+                .or(icon.image.as_ref())
+                .map(|bmp| (bmp.width, bmp.height, bgra_to_rgba(&bmp.bgra)));
+            fresh.push(TrayBalloon {
+                seq: b.seq,
+                icon_id: icon.id.0,
+                owner_hwnd: icon.hwnd_handle(),
+                app: balloon_app_name(icon),
+                title: b.title.clone(),
+                text: b.text.clone(),
+                kind: b.kind,
+                respect_quiet_time: b.respect_quiet_time,
+                icon_rgba,
+            });
+        }
+    }
+    *max_seq = highest;
+    if fresh.is_empty() {
+        return;
+    }
+    fresh.sort_by_key(|b| b.seq);
+    if let Some(cb) = balloon_slot().lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        for b in fresh {
+            cb(b);
+        }
+    }
+}
+
 fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent>, wake: Receiver<()>, quit: Receiver<()>, paths: Box<dyn PathResolver>, gap: Duration, epoch: u32) {
     let mut conv = Converter::new(paths).with_epoch(epoch);
     // (what the strip is made of, as counts: said in the log when it changes, so that a run tells whether the duplicate rule found
     // anything (`left_out`) and how many icons are Explorer's own or carry a GUID, which is what the rule goes by)
     let mut said = FeedCounts::default();
-    let mut rebuild = |conv: &mut Converter| {
+    let mut max_balloon_seq = 0u64;
+    let mut rebuild = |conv: &mut Converter, initial: bool| {
         let (buttons, security_shown) = feed.lock().shown;
         conv.set_shown(buttons, security_shown);
-        let icons = conv.convert(&port.snapshot());
+        let snap = port.snapshot();
+        emit_new_balloons(&snap, &mut max_balloon_seq, initial);
+        let icons = conv.convert(&snap);
         if conv.counts() != said {
             said = conv.counts();
             let FeedCounts { shown, with_guid, of_explorer, left_out } = said;
@@ -758,7 +838,7 @@ fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent
         }
         feed.publish(icons, conv.owners());
     };
-    rebuild(&mut conv);
+    rebuild(&mut conv, true);
     loop {
         // the rate limit, after EVERY rebuild (the first one too): hints that come during the gap wait in the queue and are the next one
         match quit.recv_timeout(gap) {
@@ -778,7 +858,7 @@ fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent
         // everything queued is one rebuild; hints are read BEFORE the model so that a change that lands meanwhile wakes us again
         while events.try_recv().is_ok() {}
         while wake.try_recv().is_ok() {}
-        rebuild(&mut conv);
+        rebuild(&mut conv, false);
     }
 }
 
