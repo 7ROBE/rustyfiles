@@ -15,15 +15,41 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
 use windows::Devices::Enumeration::{
-    DeviceInformation, DeviceInformationCustomPairing, DeviceInformationUpdate, DevicePairingKinds,
-    DevicePairingRequestedEventArgs, DevicePairingResultStatus, DeviceUnpairingResultStatus, DeviceWatcher,
+    DeviceInformation, DeviceInformationCustomPairing, DeviceInformationKind, DeviceInformationUpdate,
+    DevicePairingKinds, DevicePairingProtectionLevel, DevicePairingRequestedEventArgs, DevicePairingResultStatus,
+    DeviceUnpairingResultStatus, DeviceWatcher,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::core::HSTRING;
+use windows_collections::IIterable;
 
 use super::init_mta;
+
+/// Classic Bluetooth Association Endpoint protocol GUID (`AEP`).
+const AEP_BT_CLASSIC: &str = "{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}";
+/// Bluetooth Low Energy Association Endpoint protocol GUID (`AEP`).
+const AEP_BT_LE: &str = "{bb7bb05e-5972-42b5-94fc-76eaa7084d49}";
+
+/// AEP additional properties required so Windows populates `Pairing.CanPair`, `Pairing.IsPaired`,
+/// and device addresses on discovered Bluetooth endpoints.
+fn aep_props() -> IIterable<HSTRING> {
+    vec![
+        HSTRING::from("System.Devices.Aep.CanPair"),
+        HSTRING::from("System.Devices.Aep.IsPaired"),
+        HSTRING::from("System.Devices.Aep.DeviceAddress"),
+        HSTRING::from("System.Devices.Aep.IsConnected"),
+        HSTRING::from("System.Devices.Aep.Bluetooth.Le.IsConnectable"),
+    ]
+    .into()
+}
+
+fn aep_selector(protocol_guid: &str, paired: bool) -> HSTRING {
+    let flag = if paired { "True" } else { "False" };
+    HSTRING::from(format!(
+        "System.Devices.Aep.ProtocolId:=\"{protocol_guid}\" AND System.Devices.Aep.IsPaired:=System.StructuredQueryType.Boolean#{flag}"
+    ))
+}
 
 /// One nearby unpaired Bluetooth device found during an active scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,22 +237,27 @@ fn device_from_info(info: &DeviceInformation, le: bool) -> Option<NearbyDevice> 
     if pairing.as_ref().and_then(|p| p.IsPaired().ok()).unwrap_or(false) {
         return None;
     }
-    let can_pair = pairing.and_then(|p| p.CanPair().ok()).unwrap_or(true);
+    let can_pair = pairing.and_then(|p| p.CanPair().ok()).unwrap_or(false);
     let address = super::btaudio::address_of_winrt_id(&id);
     Some(NearbyDevice { id, name, address, le, can_pair })
 }
 
 fn start_watchers(tx: &Sender<Msg>) -> Vec<(DeviceWatcher, i64, i64, i64)> {
-    let mut selectors: Vec<(HSTRING, bool)> = Vec::new();
-    if let Ok(s) = BluetoothDevice::GetDeviceSelectorFromPairingState(false) {
-        selectors.push((s, false));
-    }
-    if let Ok(s) = BluetoothLEDevice::GetDeviceSelectorFromPairingState(false) {
-        selectors.push((s, true));
-    }
+    // Watch Bluetooth Classic and BLE Association Endpoints (`DeviceInformationKind::AssociationEndpoint`)
+    // with `System.Devices.Aep.CanPair` requested; `DeviceInterface` watchers always report `CanPair == false`.
+    let selectors = [
+        (aep_selector(AEP_BT_CLASSIC, false), false),
+        (aep_selector(AEP_BT_LE, false), true),
+    ];
     let mut out = Vec::new();
     for (sel, le) in selectors {
-        let Ok(w) = DeviceInformation::CreateWatcherAqsFilter(&sel) else { continue };
+        let Ok(w) = DeviceInformation::CreateWatcherWithKindAqsFilterAndAdditionalProperties(
+            &sel,
+            &aep_props(),
+            DeviceInformationKind::AssociationEndpoint,
+        ) else {
+            continue;
+        };
         let tx_add = tx.clone();
         let tx_upd = tx.clone();
         let tx_rem = tx.clone();
@@ -241,7 +272,11 @@ fn start_watchers(tx: &Sender<Msg>) -> Vec<(DeviceWatcher, i64, i64, i64)> {
         let u = w.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, upd| {
             if let Some(upd) = upd.as_ref()
                 && let Ok(id) = upd.Id()
-                && let Ok(op) = DeviceInformation::CreateFromIdAsync(&id)
+                && let Ok(op) = DeviceInformation::CreateFromIdAsyncWithKindAndAdditionalProperties(
+                    &id,
+                    &aep_props(),
+                    DeviceInformationKind::AssociationEndpoint,
+                )
                 && let Ok(info) = op.join()
                 && let Some(dev) = device_from_info(&info, le)
             {
@@ -266,12 +301,19 @@ fn start_watchers(tx: &Sender<Msg>) -> Vec<(DeviceWatcher, i64, i64, i64)> {
     out
 }
 
-/// Attempts to pair an unpaired Bluetooth device by its WinRT [`NearbyDevice::id`].
+/// Attempts to pair an unpaired Bluetooth Association Endpoint by its WinRT [`NearbyDevice::id`].
 /// Blocks; call off the UI thread.
 pub fn pair_device(device_id: &str) -> PairOutcome {
     init_mta();
     let h_id = HSTRING::from(device_id);
-    let Ok(info) = DeviceInformation::CreateFromIdAsync(&h_id).and_then(|op| op.join()) else {
+    let info = DeviceInformation::CreateFromIdAsyncWithKindAndAdditionalProperties(
+        &h_id,
+        &aep_props(),
+        DeviceInformationKind::AssociationEndpoint,
+    )
+    .and_then(|op| op.join())
+    .or_else(|_| DeviceInformation::CreateFromIdAsync(&h_id).and_then(|op| op.join()));
+    let Ok(info) = info else {
         log::warn!("btpair: CreateFromIdAsync failed for device");
         return PairOutcome::Failed;
     };
@@ -305,10 +347,18 @@ pub fn pair_device(device_id: &str) -> PairOutcome {
         return PairOutcome::Failed;
     };
     let kinds = DevicePairingKinds::ConfirmOnly | DevicePairingKinds::ConfirmPinMatch;
-    let status = custom
+    let mut status = custom
         .PairAsync(kinds)
         .and_then(|op| op.join())
         .and_then(|res| res.Status());
+    // Some BLE peripherals (mice, controllers, wheels) reject default encryption/MITM protection;
+    // retry with `DevicePairingProtectionLevel::None` before reporting failure.
+    if matches!(status, Ok(DevicePairingResultStatus::ProtectionLevelCouldNotBeMet)) {
+        status = custom
+            .PairWithProtectionLevelAsync(kinds, DevicePairingProtectionLevel::None)
+            .and_then(|op| op.join())
+            .and_then(|res| res.Status());
+    }
     let _ = custom.RemovePairingRequested(token);
     let was_pin = pin_needed.lock().map(|g| *g).unwrap_or(false);
     match status {
@@ -328,16 +378,19 @@ pub fn pair_device(device_id: &str) -> PairOutcome {
 /// endpoints of a dual-mode device) or `name`. Blocks; call off the UI thread.
 pub fn unpair_device(name: &str, address: Option<&str>) -> bool {
     init_mta();
-    let mut selectors = Vec::new();
-    if let Ok(s) = BluetoothDevice::GetDeviceSelectorFromPairingState(true) {
-        selectors.push(s);
-    }
-    if let Ok(s) = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true) {
-        selectors.push(s);
-    }
+    let selectors = [
+        aep_selector(AEP_BT_CLASSIC, true),
+        aep_selector(AEP_BT_LE, true),
+    ];
     let mut any_unpaired = false;
     for sel in selectors {
-        let Some(found) = DeviceInformation::FindAllAsyncAqsFilter(&sel).ok().and_then(|op| op.join().ok()) else {
+        let Some(found) = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+            &sel,
+            &aep_props(),
+            DeviceInformationKind::AssociationEndpoint,
+        )
+        .ok()
+        .and_then(|op| op.join().ok()) else {
             continue;
         };
         for info in found {
@@ -409,5 +462,24 @@ mod tests {
         assert_eq!(classify_pair_status(DevicePairingResultStatus::ProtectionLevelCouldNotBeMet, false), PairOutcome::NeedsPin);
         assert_eq!(classify_pair_status(DevicePairingResultStatus::Failed, true), PairOutcome::NeedsPin);
         assert_eq!(classify_pair_status(DevicePairingResultStatus::AuthenticationTimeout, false), PairOutcome::Failed);
+    }
+
+    /// Read-only live probe: scans nearby Bluetooth AEPs for 4 seconds and prints what Windows reports.
+    #[test]
+    #[ignore = "scans real nearby Bluetooth devices for 4 seconds; run by hand"]
+    fn live_probe_nearby_bt() {
+        let seen = Arc::new(Mutex::new(Vec::<NearbyDevice>::new()));
+        let s = seen.clone();
+        let _scan = Discovery::start(move |list| {
+            if let Ok(mut g) = s.lock() {
+                *g = list.to_vec();
+            }
+        });
+        std::thread::sleep(Duration::from_secs(4));
+        let found = seen.lock().unwrap().clone();
+        println!("FOUND {} nearby AEP devices:", found.len());
+        for d in &found {
+            println!("  name={:?} le={} can_pair={} addr={:?} id={:?}", d.name, d.le, d.can_pair, d.address, d.id);
+        }
     }
 }

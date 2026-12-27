@@ -6,6 +6,7 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 - **Targets:** Full **Windows 10 + Windows 11** parity across **64-bit and 32-bit (WOW64)** applications.
 - **Performance & Memory:** Pure Rust, zero WebView/Electron, **zero-idle-overhead** (every flyout spawns lazily on demand and drops transient textures/buffers when hidden; disk/Win32/COM never run on the UI thread), backed by dedicated RAM/CPU profiling passes.
 - **Visual Polish:** Full native Fluent / Mica / Acrylic / **HyperGlass** visuals with smooth hardware-accelerated animations.
+- **User Choice in Settings:** Whenever a feature has behavioral alternatives (e.g., Windows Explorer-style default vs power-user mode, per-operation UAC vs session reuse, native flyout vs Windows fallback), default to Windows-familiar behavior and **always expose a clear choice in Settings** across all milestones.
 - **Scope Discipline:** Reach **100% Windows Shell & File Explorer parity first**, ordered strictly **closest-to-done first**, before evaluating standalone Windows system applets.
 
 ---
