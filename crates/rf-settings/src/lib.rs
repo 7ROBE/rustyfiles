@@ -1287,6 +1287,12 @@ pub struct Settings {
     /// while still respecting per-app pinned folders (issue 5544).
     /// Off by default to preserve per-app remembered folders.
     pub dialog_auto_jump: bool,
+    /// Also register the 32-bit Open/Save dialog DLL (`rustyfiles_dialog_x86.dll` under `WOW6432Node`) whenever
+    /// rustyfiles Open/Save dialogs are enabled, so 32-bit Windows apps use rustyfiles too. On by default.
+    pub file_dialogs_32bit: bool,
+    /// Use rustyfiles' native HyperGlass Icon Picker in Properties (Shortcut, Web Shortcut, and Folder Customize)
+    /// instead of Windows' legacy `PickIconDlg`. On by default.
+    pub native_icon_picker: bool,
     pub sidebar_open: bool,
     /// The sidebar as a narrow strip of icons (drag it narrow to get there).
     pub sidebar_rail: bool,
@@ -2997,6 +3003,8 @@ impl Default for Settings {
             picker_place: None,
             dialog_placement: DialogPlacement::default(),
             dialog_auto_jump: false,
+            file_dialogs_32bit: true,
+            native_icon_picker: true,
             sidebar_open: true,
             sidebar_rail: false,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,

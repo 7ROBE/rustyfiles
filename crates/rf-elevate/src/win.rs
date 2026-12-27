@@ -390,9 +390,8 @@ impl Drop for VolumeRoot {
     }
 }
 
-/// Turns on this process's backup privilege (an administrator's token has it, off): files are then opened for reading whatever their
-/// access lists say, which is what reading every folder's descriptor needs.
-fn enable_backup_privilege() {
+/// Enables a privilege on this process's token (e.g. `SeBackupPrivilege`, `SeTakeOwnershipPrivilege`).
+fn enable_privilege(name: PCWSTR) {
     use windows::Win32::Foundation::LUID;
     use windows::Win32::Security::{AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES};
     unsafe {
@@ -401,12 +400,18 @@ fn enable_backup_privilege() {
             return;
         }
         let mut luid = LUID::default();
-        if LookupPrivilegeValueW(None, w!("SeBackupPrivilege"), &mut luid).is_ok() {
+        if LookupPrivilegeValueW(None, name, &mut luid).is_ok() {
             let tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
             let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
         }
         let _ = CloseHandle(token);
     }
+}
+
+/// Turns on this process's backup privilege (an administrator's token has it, off): files are then opened for reading whatever their
+/// access lists say, which is what reading every folder's descriptor needs.
+fn enable_backup_privilege() {
+    enable_privilege(w!("SeBackupPrivilege"));
 }
 
 /// Whether `token` may list a folder that has the self-relative security descriptor `sd`.
@@ -924,7 +929,108 @@ pub fn execute_file_op(op: &crate::FileOp) -> Result<(), String> {
             }
             if failed == 0 { Ok(()) } else { Err(format!("{failed} left: {first_err}")) }
         }
+        crate::FileOp::SetDacl { path, sddl, protected } => set_dacl_win(path, sddl, *protected),
+        crate::FileOp::TakeOwnership { path, owner_sid } => take_ownership_win(path, owner_sid),
+        crate::FileOp::ShareAdd { path, name, remark, read_only } => share_add_win(path, name, remark, *read_only),
+        crate::FileOp::ShareDel { name } => share_del_win(name),
     }
+}
+
+fn set_dacl_win(path: &str, sddl: &str, protected: bool) -> Result<(), String> {
+    use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let sd = Sd::new(sddl).ok_or_else(|| "invalid SDDL security descriptor".to_string())?;
+    let mut present = windows::core::BOOL(0);
+    let mut defaulted = windows::core::BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    unsafe {
+        GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted)
+            .map_err(|e| format!("GetSecurityDescriptorDacl: {e}"))?;
+        let flags = DACL_SECURITY_INFORMATION
+            | if protected { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+        let wpath = wide_str(path);
+        let err = SetNamedSecurityInfoW(
+            PCWSTR(wpath.as_ptr()),
+            SE_FILE_OBJECT,
+            flags,
+            None,
+            None,
+            Some(dacl),
+            None,
+        );
+        if err.0 != 0 {
+            return Err(format!("SetNamedSecurityInfoW error {}", err.0));
+        }
+    }
+    Ok(())
+}
+
+fn take_ownership_win(path: &str, owner_sid: &str) -> Result<(), String> {
+    use windows::Win32::Security::Authorization::{ConvertStringSidToSidW, SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSID};
+    enable_privilege(w!("SeTakeOwnershipPrivilege"));
+    enable_privilege(w!("SeRestorePrivilege"));
+    let mut sid = PSID::default();
+    unsafe {
+        ConvertStringSidToSidW(&HSTRING::from(owner_sid), &mut sid)
+            .map_err(|e| format!("invalid SID: {e}"))?;
+        let wpath = wide_str(path);
+        let err = SetNamedSecurityInfoW(
+            PCWSTR(wpath.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(sid),
+            None,
+            None,
+            None,
+        );
+        let _ = LocalFree(Some(HLOCAL(sid.0)));
+        if err.0 != 0 {
+            return Err(format!("TakeOwnership error {}", err.0));
+        }
+    }
+    Ok(())
+}
+
+fn share_add_win(path: &str, name: &str, remark: &str, read_only: bool) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::{ACCESS_ALL, NetShareAdd, SHARE_INFO_502, STYPE_DISKTREE};
+    // Everyone Read+Execute or Everyone Full Control (with Administrators always Full Control).
+    let sddl = if read_only { "D:(A;;0x1200a9;;;WD)(A;;FA;;;BA)" } else { "D:(A;;FA;;;WD)(A;;FA;;;BA)" };
+    let sd = Sd::new(sddl).ok_or_else(|| "could not construct share security descriptor".to_string())?;
+    let mut w_name = wide_str(name);
+    let mut w_remark = wide_str(remark);
+    let mut w_path = wide_str(path);
+    let info = SHARE_INFO_502 {
+        shi502_netname: PWSTR(w_name.as_mut_ptr()),
+        shi502_type: STYPE_DISKTREE,
+        shi502_remark: PWSTR(w_remark.as_mut_ptr()),
+        shi502_permissions: ACCESS_ALL,
+        shi502_max_uses: u32::MAX,
+        shi502_current_uses: 0,
+        shi502_path: PWSTR(w_path.as_mut_ptr()),
+        shi502_passwd: PWSTR::null(),
+        shi502_reserved: 0,
+        shi502_security_descriptor: sd.0,
+    };
+    let mut parm_err = 0u32;
+    let status = unsafe { NetShareAdd(PCWSTR::null(), 502, &info as *const _ as *const u8, Some(&mut parm_err)) };
+    if status != 0 {
+        return Err(format!("NetShareAdd error {status} (param {parm_err})"));
+    }
+    Ok(())
+}
+
+fn share_del_win(name: &str) -> Result<(), String> {
+    use windows::Win32::Storage::FileSystem::NetShareDel;
+    let w_name = wide_str(name);
+    let status = unsafe { NetShareDel(PCWSTR::null(), PCWSTR(w_name.as_ptr()), Some(0)) };
+    if status != 0 {
+        return Err(format!("NetShareDel error {status}"));
+    }
+    Ok(())
 }
 
 /// Image path of the client process connected to `pipe`.
@@ -962,6 +1068,10 @@ fn confirm_untrusted_file_op(op: &crate::FileOp) -> bool {
         crate::FileOp::Delete { paths } => format!("Permanently delete {} item(s), first:\n  {}", paths.len(), paths.first().map(String::as_str).unwrap_or("")),
         crate::FileOp::Copy { pairs } => format!("Copy {} item(s), first target:\n  {}", pairs.len(), pairs.first().map(|(_, d)| d.as_str()).unwrap_or("")),
         crate::FileOp::Move { pairs } => format!("Move {} item(s), first target:\n  {}", pairs.len(), pairs.first().map(|(_, d)| d.as_str()).unwrap_or("")),
+        crate::FileOp::SetDacl { path, .. } => format!("Change NTFS permissions on:\n  {path}"),
+        crate::FileOp::TakeOwnership { path, owner_sid } => format!("Take ownership of:\n  {path}\nfor {owner_sid}"),
+        crate::FileOp::ShareAdd { path, name, .. } => format!("Share folder \"{name}\":\n  {path}"),
+        crate::FileOp::ShareDel { name } => format!("Stop sharing \"{name}\""),
     };
     let text = format!("Another program requested an elevated file operation through the rustyfiles helper:\n\n{summary}\n\nDid you ask for this? If unsure, choose No.");
     let answer = unsafe {

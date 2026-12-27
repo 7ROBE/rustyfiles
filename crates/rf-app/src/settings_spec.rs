@@ -228,6 +228,8 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("run_in_background", Some(WindowsStartup), Top),
     p("hide_tray_icon", Some(WindowsStartup), Child),
     // 1.1 windows/dialogs
+    p("file_dialogs_32bit", Some(WindowsDialogs), Child),
+    p("native_icon_picker", Some(WindowsDialogs), Top),
     p("picker_see_through", Some(WindowsDialogs), Child),
     p("picker_sidebar_rail", Some(WindowsDialogs), Child),
     p("dialog_placement", Some(WindowsDialogs), Child),
@@ -1523,6 +1525,8 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("name_index", "rustyfiles'ın ad dizini (hızlı)", Shown::Switch),
     ("search_index", "Windows Arama dizini (dosya içerikleri, kind:, size:)", Shown::Switch),
     ("catch_explorer_windows", "Explorer pencereleri rustyfiles'a taşınsın", Shown::Switch),
+    ("file_dialogs_32bit", "32 bit uygulamalarda da Aç / Kaydet penceresini kullan", Shown::Switch),
+    ("native_icon_picker", "Özelliklerde yerel HyperGlass simge seçiciyi kullan", Shown::Switch),
     ("picker_see_through", "Aç / Kaydet penceresinde de HyperGlass", Shown::Switch),
     ("picker_sidebar_rail", "Aç / Kaydet penceresinde kenar çubuğu açık", Shown::Flipped),
     ("dialog_placement", "Aç / Kaydet penceresi nerede açılsın", Shown::Name),

@@ -3,7 +3,22 @@
 // branch ref are watched instead of the index (watching the index rebuilt this on every build).
 fn main() {
     #[cfg(windows)]
-    version_resource("rustyfiles Open and Save dialogs", "rustyfiles_dialog.dll");
+    {
+        let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        let dll_name = if arch == "x86" { "rustyfiles_dialog_x86.dll" } else { "rustyfiles_dialog.dll" };
+        version_resource("rustyfiles Open and Save dialogs", dll_name);
+        // 32-bit x86 MSVC decorates `extern "system"` (`__stdcall`) exports as `_DllGetClassObject@12`;
+        // Windows COM looks up undecorated names, so emit a `.def` file mapping them cleanly.
+        if arch == "x86" {
+            let def = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("exports_x86.def");
+            std::fs::write(
+                &def,
+                "EXPORTS\n    DllGetClassObject=_DllGetClassObject@12 PRIVATE\n    DllCanUnloadNow=_DllCanUnloadNow@0 PRIVATE\n",
+            )
+            .expect("write exports_x86.def");
+            println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def.display());
+        }
+    }
     let git = |args: &[&str]| {
         std::process::Command::new("git")
             .arg("--no-optional-locks")

@@ -131,6 +131,7 @@ fn before_uninstall() {
     // (its DLL stays, outside the install folder: a packaged app can keep the registration in a hive of its own, and without the DLL
     // that app opens no file dialog any more; see `dialog_registration`)
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
+    let _ = rf_win::dialog_reg::disable_32(rf_win::dialog_reg::CLASSES_32);
     // "rustyfiles as the Windows shell": the next sign-in starts Explorer again, and so does this session when we were its shell
     // (issue 1086: the value stayed and named a file the uninstall had deleted)
     if rf_win::shell_switch::undo_for_uninstall() {

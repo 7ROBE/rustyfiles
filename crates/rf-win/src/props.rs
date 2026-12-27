@@ -76,8 +76,8 @@ pub fn media_props(path: &Path) -> Vec<(&'static str, String)> {
     out
 }
 
-/// The descriptive fields a user may write (Explorer's Details tab: Description).
-/// `tags` and `authors` are lists, written "a; b".
+/// The descriptive fields a user may write (Explorer's Details tab: Description & Media).
+/// `tags`, `authors`, and `artists` are lists, written `"a; b"`. `rating` is `0..=5` stars.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Editable {
     pub title: String,
@@ -85,10 +85,58 @@ pub struct Editable {
     pub tags: String,
     pub comment: String,
     pub authors: String,
+    pub rating: u8,
+    pub copyright: String,
+    pub artists: String,
+    pub album: String,
+    pub year: String,
+    /// True when the file's property handler allows writing audio/media tags (artists/album/year).
+    pub has_music: bool,
 }
 
-fn editable_keys() -> [PROPERTYKEY; 5] {
-    [PKEY_Title, PKEY_Subject, PKEY_Keywords, PKEY_Comment, PKEY_Author]
+/// Maps Windows' canonical `System.Rating` 0..=99 value to 0..=5 stars. Pure.
+pub fn stars_from_rating(raw: u32) -> u8 {
+    match raw {
+        0 => 0,
+        1..=12 => 1,
+        13..=37 => 2,
+        38..=62 => 3,
+        63..=87 => 4,
+        _ => 5,
+    }
+}
+
+/// Maps 0..=5 stars to Windows' canonical `System.Rating` value (0, 1, 25, 50, 75, 99). Pure.
+pub fn rating_from_stars(stars: u8) -> u32 {
+    match stars {
+        0 => 0,
+        1 => 1,
+        2 => 25,
+        3 => 50,
+        4 => 75,
+        _ => 99,
+    }
+}
+
+fn editable_text_keys() -> [PROPERTYKEY; 9] {
+    [
+        PKEY_Title,
+        PKEY_Subject,
+        PKEY_Keywords,
+        PKEY_Comment,
+        PKEY_Author,
+        PKEY_Copyright,
+        PKEY_Music_Artist,
+        PKEY_Music_AlbumTitle,
+        PKEY_Media_Year,
+    ]
+}
+
+fn read_rating(store: &IPropertyStore) -> u8 {
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToUInt32;
+    let Ok(pv) = (unsafe { store.GetValue(&PKEY_Rating) }) else { return 0 };
+    let raw = unsafe { PropVariantToUInt32(&pv) }.unwrap_or(0);
+    stars_from_rating(raw)
 }
 
 /// The fields as they are now; None when the file's type has no properties that can be
@@ -103,25 +151,48 @@ pub fn editable(path: &Path) -> Option<Editable> {
     let caps: IPropertyStoreCapabilities = store.cast().ok()?;
     // (S_OK = writable; S_FALSE and errors are not)
     let writable = |k: &PROPERTYKEY| unsafe { caps.IsPropertyWritable(k) }.is_ok();
-    let keys = editable_keys();
-    if !keys.iter().any(writable) {
+    let keys = editable_text_keys();
+    if !keys.iter().any(writable) && !writable(&PKEY_Rating) {
         return None;
     }
+    let has_music = [PKEY_Music_Artist, PKEY_Music_AlbumTitle, PKEY_Media_Year].iter().any(writable);
     let get = |k: &PROPERTYKEY| display(&store, k).unwrap_or_default();
-    Some(Editable { title: get(&keys[0]), subject: get(&keys[1]), tags: get(&keys[2]), comment: get(&keys[3]), authors: get(&keys[4]) })
+    Some(Editable {
+        title: get(&keys[0]),
+        subject: get(&keys[1]),
+        tags: get(&keys[2]),
+        comment: get(&keys[3]),
+        authors: get(&keys[4]),
+        rating: read_rating(&store),
+        copyright: get(&keys[5]),
+        artists: get(&keys[6]),
+        album: get(&keys[7]),
+        year: get(&keys[8]),
+        has_music,
+    })
 }
 
 /// Writes the fields of `new` that differ from `old` into the file. An empty text removes the
-/// property.
+/// property; `rating == 0` removes the rating.
 pub fn set_editable(path: &Path, old: &Editable, new: &Editable) -> anyhow::Result<()> {
     use windows::Win32::System::Com::StructuredStorage::{InitPropVariantFromStringAsVector, PROPVARIANT};
     use windows::Win32::UI::Shell::PropertiesSystem::{GPS_READWRITE, PSCoerceToCanonicalValue};
     ensure_com();
     let w = wide(path);
     let store: IPropertyStore = unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, GPS_READWRITE) }?;
-    let pairs = [(&old.title, &new.title), (&old.subject, &new.subject), (&old.tags, &new.tags), (&old.comment, &new.comment), (&old.authors, &new.authors)];
+    let pairs = [
+        (&old.title, &new.title),
+        (&old.subject, &new.subject),
+        (&old.tags, &new.tags),
+        (&old.comment, &new.comment),
+        (&old.authors, &new.authors),
+        (&old.copyright, &new.copyright),
+        (&old.artists, &new.artists),
+        (&old.album, &new.album),
+        (&old.year, &new.year),
+    ];
     let mut changed = false;
-    for (key, (was, now)) in editable_keys().iter().zip(pairs) {
+    for (key, (was, now)) in editable_text_keys().iter().zip(pairs) {
         if was == now {
             continue;
         }
@@ -129,8 +200,7 @@ pub fn set_editable(path: &Path, old: &Editable, new: &Editable) -> anyhow::Resu
         let mut pv = if text.is_empty() {
             PROPVARIANT::default()
         } else {
-            // "a; b" as a list of strings; made the property's own type below (a single string
-            // for a title, a list for tags)
+            // "a; b" as a list of strings; coerced to the property's canonical type below.
             let wt = wide(text);
             unsafe { InitPropVariantFromStringAsVector(PCWSTR(wt.as_ptr())) }?
         };
@@ -140,32 +210,68 @@ pub fn set_editable(path: &Path, old: &Editable, new: &Editable) -> anyhow::Resu
         unsafe { store.SetValue(key, &pv) }?;
         changed = true;
     }
+    if old.rating != new.rating {
+        let val = rating_from_stars(new.rating);
+        let pv = if val == 0 {
+            PROPVARIANT::default()
+        } else {
+            let wt = wide(&val.to_string());
+            let mut p = unsafe { InitPropVariantFromStringAsVector(PCWSTR(wt.as_ptr())) }?;
+            unsafe { PSCoerceToCanonicalValue(&PKEY_Rating, &mut p) }?;
+            p
+        };
+        unsafe { store.SetValue(&PKEY_Rating, &pv) }?;
+        changed = true;
+    }
     if changed {
         unsafe { store.Commit() }?;
     }
     Ok(())
 }
 
+/// Clears all writable descriptive & personal metadata properties from `path` (equivalent to
+/// Explorer's "Remove Properties and Personal Information").
+pub fn clear_editable(path: &Path) -> anyhow::Result<()> {
+    let Some(cur) = editable(path) else { return Ok(()) };
+    let empty = Editable { has_music: cur.has_music, ..Default::default() };
+    set_editable(path, &cur, &empty)
+}
+
 #[cfg(test)]
 mod tests {
-    /// A JPEG's title and tags are written and read back; a text file has nothing to write.
+    /// A JPEG's title, tags, comment, copyright, and star rating are written, read back, and cleared cleanly.
     #[test]
     fn descriptive_fields_are_written_into_the_file() {
-        use super::{Editable, editable, set_editable};
+        use super::{Editable, clear_editable, editable, rating_from_stars, set_editable, stars_from_rating};
+        for s in 0..=5u8 {
+            assert_eq!(stars_from_rating(rating_from_stars(s)), s);
+        }
         let dir = std::env::temp_dir().join(format!("rf-props-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let jpg = dir.join("a.jpg");
         image::RgbImage::from_pixel(8, 8, image::Rgb([200, 80, 20])).save(&jpg).unwrap();
         let was = editable(&jpg).expect("a JPEG has writable properties");
-        assert_eq!(was, Editable::default());
-        let new = Editable { title: "Gün batımı".into(), tags: "tatil; deniz".into(), comment: "ilk deneme".into(), ..Default::default() };
+        assert_eq!(was, Editable { has_music: was.has_music, ..Default::default() });
+        let new = Editable {
+            title: "Gün batımı".into(),
+            tags: "tatil; deniz".into(),
+            comment: "ilk deneme".into(),
+            copyright: "2026 Test".into(),
+            rating: 4,
+            has_music: was.has_music,
+            ..Default::default()
+        };
         set_editable(&jpg, &was, &new).unwrap();
         let now = editable(&jpg).unwrap();
-        assert_eq!((now.title.as_str(), now.tags.as_str(), now.comment.as_str()), ("Gün batımı", "tatil; deniz", "ilk deneme"));
+        assert_eq!((now.title.as_str(), now.tags.as_str(), now.comment.as_str(), now.copyright.as_str(), now.rating), ("Gün batımı", "tatil; deniz", "ilk deneme", "2026 Test", 4));
         // an emptied field is removed; the others stay
         set_editable(&jpg, &now, &Editable { title: String::new(), ..now.clone() }).unwrap();
         let last = editable(&jpg).unwrap();
-        assert_eq!((last.title.as_str(), last.tags.as_str()), ("", "tatil; deniz"));
+        assert_eq!((last.title.as_str(), last.tags.as_str(), last.rating), ("", "tatil; deniz", 4));
+        // clear_editable removes all personal metadata cleanly
+        clear_editable(&jpg).unwrap();
+        let cleared = editable(&jpg).unwrap();
+        assert_eq!((cleared.tags.as_str(), cleared.comment.as_str(), cleared.copyright.as_str(), cleared.rating), ("", "", "", 0));
         // still a picture
         assert_eq!(image::image_dimensions(&jpg).unwrap(), (8, 8));
         let txt = dir.join("a.txt");

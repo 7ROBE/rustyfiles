@@ -28,6 +28,8 @@ impl SettingsExt for Settings {
         rf_win::engine_guard::NATIVE_ENGINE.store(self.fileops_native_engine, Ordering::Relaxed);
         rf_win::fastrecycle::AUTO_EVICT.store(self.recycle_auto_evict, Ordering::Relaxed);
         rf_win::elevate_ops::REUSE_SESSION.store(self.fileops_elevate_reuse_session, Ordering::Relaxed);
+        #[cfg(windows)]
+        crate::sync_file_dialogs_32bit(self.file_dialogs_32bit);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::layout::set_icon_gap(self.dock_icon_gap as f32);
@@ -656,6 +658,22 @@ mod tests {
         };
         let back = Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap();
         assert!(!back.fileops_native_engine && !back.recycle_auto_evict && back.fileops_elevate_reuse_session);
+    }
+
+    #[test]
+    fn milestone4_dialogs_and_icon_picker_settings_defaults_and_roundtrip() {
+        let def = Settings::default();
+        assert!(def.file_dialogs_32bit);
+        assert!(def.native_icon_picker);
+        let legacy = Settings::parse_lenient("").unwrap();
+        assert!(legacy.file_dialogs_32bit && legacy.native_icon_picker);
+        let custom = Settings {
+            file_dialogs_32bit: false,
+            native_icon_picker: false,
+            ..Default::default()
+        };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert!(!back.file_dialogs_32bit && !back.native_icon_picker);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Who may do what with a file or folder (its DACL), for the Properties window's Security tab.
-//! Read-only: the owner and the access-control list are read and summed up per principal; nothing
-//! is ever written back.
+//! Supports both reading and editing NTFS permissions (Allow/Deny toggles, add/remove principals,
+//! inheritance toggle, and Take Ownership), escalating via `rf-elevate` when admin rights are needed.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -8,10 +8,14 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::{HLOCAL, LocalFree, WIN32_ERROR};
 use windows::Win32::NetworkManagement::NetManagement::{NetApiBufferFree, NetUserGetInfo, USER_INFO_10};
-use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+};
 use windows::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl, LookupAccountSidW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, SID_NAME_USE, SidTypeUser,
+    ACL, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    LookupAccountNameW, LookupAccountSidW, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE, SidTypeUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -278,6 +282,186 @@ pub fn ticks(mask: u32, is_dir: bool) -> Vec<Right> {
     out
 }
 
+/// Flips a standard permission row (`Right`) on or off in `mask`, maintaining Windows Explorer's
+/// standard right implications (Full implies Modify/ReadExecute/Read/Write; turning off Read clears
+/// ReadExecute/Modify/Full; turning off Write clears Modify/Full). `Right::Special` is untouched. Pure.
+pub fn toggle_right(mask: u32, right: Right, enable: bool, is_dir: bool) -> u32 {
+    let mut m = map_generic(mask);
+    let read_exec = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    match (right, enable) {
+        (Right::Full, true) => m |= FILE_ALL_ACCESS,
+        (Right::Full, false) => m &= !FILE_ALL_ACCESS | MODIFY,
+        (Right::Modify, true) => m |= MODIFY,
+        (Right::Modify, false) => {
+            m &= !(FILE_ALL_ACCESS & !(read_exec | FILE_GENERIC_WRITE));
+            m &= !DELETE;
+        }
+        (Right::ReadExecute, true) => m |= read_exec,
+        (Right::ReadExecute, false) => {
+            m &= !(FILE_GENERIC_EXECUTE | DELETE | (FILE_ALL_ACCESS & !(FILE_GENERIC_READ | FILE_GENERIC_WRITE)));
+        }
+        (Right::List, true) if is_dir => m |= read_exec,
+        (Right::List, false) if is_dir => {
+            m &= !(FILE_GENERIC_EXECUTE | DELETE | (FILE_ALL_ACCESS & !(FILE_GENERIC_READ | FILE_GENERIC_WRITE)));
+        }
+        (Right::Read, true) => m |= FILE_GENERIC_READ,
+        (Right::Read, false) => {
+            m &= !(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | DELETE | (FILE_ALL_ACCESS & !FILE_GENERIC_WRITE));
+        }
+        (Right::Write, true) => m |= FILE_GENERIC_WRITE,
+        (Right::Write, false) => {
+            m &= !(FILE_GENERIC_WRITE | DELETE | (FILE_ALL_ACCESS & !read_exec));
+        }
+        _ => {}
+    }
+    m
+}
+
+/// Builds a canonical Windows SDDL DACL string (`D:...`) from edited `entries`: explicit Deny ACEs
+/// first, then explicit Allow ACEs, with `OICI` inheritance flags for directories and `D:P` when
+/// inheritance from the parent folder is disabled. Pure.
+pub fn build_dacl_sddl(entries: &[Entry], protected: bool, is_dir: bool) -> String {
+    let mut out = String::from(if protected { "D:P" } else { "D:" });
+    let flags = if is_dir { "OICI" } else { "" };
+    // Canonical order: Deny ACEs before Allow ACEs.
+    for e in entries {
+        let mask = map_generic(e.deny);
+        if mask != 0 && is_sid_text(&e.sid) {
+            out.push_str(&format!("(D;{flags};0x{mask:08x};;;{})", e.sid));
+        }
+    }
+    for e in entries {
+        let mask = map_generic(e.allow);
+        if mask != 0 && is_sid_text(&e.sid) {
+            out.push_str(&format!("(A;{flags};0x{mask:08x};;;{})", e.sid));
+        }
+    }
+    out
+}
+
+fn is_sid_text(s: &str) -> bool {
+    let mut parts = s.split('-');
+    parts.next() == Some("S")
+        && s.len() <= 184
+        && s.split('-').count() >= 3
+        && parts.all(|p| !p.is_empty() && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Resolves an account or group name (such as `"Everyone"`, `"Users"`, `"Administrators"`, or a
+/// local username) to `(sid_string, display_name)`. Blocking — call off the UI thread.
+pub fn lookup_principal(account: &str) -> Result<(String, String)> {
+    let account = account.trim();
+    anyhow::ensure!(!account.is_empty(), "account name is empty");
+    let w_name = wide(account);
+    let mut sid_len = 0u32;
+    let mut dom_len = 0u32;
+    let mut kind = SID_NAME_USE(0);
+    let _ = unsafe {
+        LookupAccountNameW(PCWSTR::null(), PCWSTR(w_name.as_ptr()), None, &mut sid_len, None, &mut dom_len, &mut kind)
+    };
+    anyhow::ensure!(sid_len > 0, "user or group \"{account}\" not found");
+    let mut sid_buf = vec![0u8; sid_len as usize];
+    let mut dom_buf = vec![0u16; dom_len.max(1) as usize];
+    unsafe {
+        LookupAccountNameW(
+            PCWSTR::null(),
+            PCWSTR(w_name.as_ptr()),
+            Some(PSID(sid_buf.as_mut_ptr().cast())),
+            &mut sid_len,
+            Some(PWSTR(dom_buf.as_mut_ptr())),
+            &mut dom_len,
+            &mut kind,
+        )
+        .map_err(|_| anyhow!("user or group \"{account}\" not found"))?;
+        let psid = PSID(sid_buf.as_mut_ptr().cast());
+        let sid_text = sid_string(psid).ok_or_else(|| anyhow!("could not format SID"))?;
+        let shown = display_name(psid, &sid_text);
+        Ok((sid_text, shown))
+    }
+}
+
+/// Writes an edited NTFS DACL onto `path`. Automatically escalates via [`crate::elevate_ops`]
+/// when `SetNamedSecurityInfoW` returns `ERROR_ACCESS_DENIED (5)` or `ERROR_PRIVILEGE_NOT_HELD (1314)`.
+pub fn apply_dacl(path: &Path, entries: &[Entry], protected: bool, is_dir: bool) -> Result<()> {
+    let sddl = build_dacl_sddl(entries, protected, is_dir);
+    let w_sddl = wide(&sddl);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(w_sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)
+            .map_err(|e| anyhow!("invalid security descriptor: {e}"))?;
+    }
+    let mut present = windows::core::BOOL(0);
+    let mut defaulted = windows::core::BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let w_path = wide(path);
+    let err = unsafe {
+        let got = GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
+        if let Err(e) = got {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            return Err(anyhow!("GetSecurityDescriptorDacl: {e}"));
+        }
+        let flags = DACL_SECURITY_INFORMATION
+            | if protected { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+        let r = SetNamedSecurityInfoW(PCWSTR(w_path.as_ptr()), SE_FILE_OBJECT, flags, None, None, Some(dacl), None);
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        r
+    };
+    if err.0 == 0 {
+        return Ok(());
+    }
+    if matches!(err.0, 5 | 1314) {
+        match crate::elevate_ops::run(crate::elevate_ops::ElevOp::SetDacl {
+            path: path.to_path_buf(),
+            sddl,
+            protected,
+        }) {
+            crate::elevate_ops::ElevOutcome::Done => return Ok(()),
+            crate::elevate_ops::ElevOutcome::Declined => return Err(anyhow!("cancelled")),
+            crate::elevate_ops::ElevOutcome::Failed(m) => return Err(anyhow!("{m}")),
+            crate::elevate_ops::ElevOutcome::Unavailable => {}
+        }
+    }
+    Err(anyhow!("could not save permissions (error {})", err.0))
+}
+
+/// Transfers ownership of `path` to the current user, escalating through [`crate::elevate_ops`]
+/// when `SetNamedSecurityInfoW` requires administrator privileges.
+pub fn take_ownership(path: &Path) -> Result<()> {
+    let sid_text = crate::dock::startuser::current_sid().ok_or_else(|| anyhow!("could not determine current user SID"))?;
+    let w_sid = wide(&sid_text);
+    let w_path = wide(path);
+    let mut psid = PSID::default();
+    let err = unsafe {
+        ConvertStringSidToSidW(PCWSTR(w_sid.as_ptr()), &mut psid).map_err(|e| anyhow!("invalid SID: {e}"))?;
+        let r = SetNamedSecurityInfoW(
+            PCWSTR(w_path.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(psid),
+            None,
+            None,
+            None,
+        );
+        let _ = LocalFree(Some(HLOCAL(psid.0)));
+        r
+    };
+    if err.0 == 0 {
+        return Ok(());
+    }
+    if matches!(err.0, 5 | 1314) {
+        match crate::elevate_ops::run(crate::elevate_ops::ElevOp::TakeOwnership {
+            path: path.to_path_buf(),
+            owner_sid: sid_text,
+        }) {
+            crate::elevate_ops::ElevOutcome::Done => return Ok(()),
+            crate::elevate_ops::ElevOutcome::Declined => return Err(anyhow!("cancelled")),
+            crate::elevate_ops::ElevOutcome::Failed(m) => return Err(anyhow!("{m}")),
+            crate::elevate_ops::ElevOutcome::Unavailable => {}
+        }
+    }
+    Err(anyhow!("could not take ownership (error {})", err.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +521,49 @@ mod tests {
     #[test]
     fn missing_file_is_an_error() {
         assert!(read(Path::new(r"C:\definitely\not\here.txt")).is_err());
+    }
+
+    #[test]
+    fn toggle_right_and_sddl_builder_maintain_explorer_implications() {
+        let mut m = toggle_right(0, Right::Read, true, false);
+        assert_eq!(ticks(m, false), vec![Right::Read]);
+        m = toggle_right(m, Right::Write, true, false);
+        assert_eq!(ticks(m, false), vec![Right::Read, Right::Write]);
+        m = toggle_right(m, Right::Full, true, true);
+        assert!(ticks(m, true).contains(&Right::Full));
+        m = toggle_right(m, Right::Read, false, true);
+        assert!(!ticks(m, true).contains(&Right::Full));
+        assert!(!ticks(m, true).contains(&Right::Read));
+
+        let entries = vec![
+            Entry { name: "Users".into(), sid: "S-1-5-32-545".into(), allow: FILE_GENERIC_READ, deny: FILE_GENERIC_WRITE },
+            Entry { name: "SYSTEM".into(), sid: "S-1-5-18".into(), allow: FILE_ALL_ACCESS, deny: 0 },
+        ];
+        let sddl = build_dacl_sddl(&entries, true, true);
+        assert!(sddl.starts_with("D:P(D;OICI;"), "deny comes before allow and protected sets D:P: {sddl}");
+        assert!(sddl.contains("(A;OICI;0x001f01ff;;;S-1-5-18)"), "{sddl}");
+    }
+
+    #[test]
+    fn lookup_and_apply_dacl_roundtrips_on_temp_file() {
+        let (sid, shown) = lookup_principal("Everyone").expect("Everyone resolves on Windows");
+        assert_eq!(sid, "S-1-1-0");
+        assert!(!shown.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("rf-sec-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("acl.txt");
+        std::fs::write(&f, b"acl").unwrap();
+
+        let mut sec = read(&f).unwrap();
+        if !sec.entries.iter().any(|e| e.sid == "S-1-1-0") {
+            sec.entries.push(Entry { name: shown, sid: "S-1-1-0".into(), allow: FILE_GENERIC_READ, deny: 0 });
+        }
+        apply_dacl(&f, &sec.entries, true, false).unwrap();
+        let after = read(&f).unwrap();
+        assert!(after.protected);
+        assert!(after.entries.iter().any(|e| e.sid == "S-1-1-0" && ticks(e.allow, false).contains(&Right::Read)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,7 +38,8 @@ pub mod mft;
 /// 9: the `mft` answer says each file's size on disk (wire version 2, #1155).
 /// 10: a shared shortcut's new hotkey is confirmed, and an icon on another computer is refused.
 /// 11: scoped elevated file operations (`fileop` over pipe and `run-op <manifest>` for per-operation UAC).
-pub const HELPER_VERSION: u32 = 11;
+/// 12: NTFS DACL / ownership edits (`setdacl`, `takeowner`) and SMB folder sharing (`shareadd`, `sharedel`).
+pub const HELPER_VERSION: u32 = 12;
 
 /// Whether `path` names a place on another computer (`\\server\share`, with either slash, also behind `\\?\UNC\`). Any other `\\?\`
 /// or `\\.\` form counts as one too: no icon needs it. Variables are expanded by Windows later, so one at the start is taken for one
@@ -198,6 +199,24 @@ pub enum FileOp {
     Delete { paths: Vec<String> },
     Copy { pairs: Vec<(String, String)> },
     Move { pairs: Vec<(String, String)> },
+    /// Apply an explicit NTFS DACL expressed as a `D:...` SDDL string with inheritance toggle.
+    SetDacl { path: String, sddl: String, protected: bool },
+    /// Take ownership of `path` for `owner_sid`.
+    TakeOwnership { path: String, owner_sid: String },
+    /// Create an SMB folder share (`NetShareAdd` level 502).
+    ShareAdd { path: String, name: String, remark: String, read_only: bool },
+    /// Remove a user-created SMB folder share (`NetShareDel`, refuses built-in `$` admin shares).
+    ShareDel { name: String },
+}
+
+/// Validates an SMB share name: 1..=80 characters, no reserved Windows share characters, and never
+/// ending in `$` so built-in administrative shares (`C$`, `ADMIN$`, `IPC$`) cannot be touched.
+pub fn valid_share_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed != name || trimmed.len() > 80 || trimmed.ends_with('$') {
+        return false;
+    }
+    !trimmed.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | '"' | '[' | ']' | ':' | '|' | '<' | '>' | '+' | '=' | ';' | ',' | '?' | '*'))
 }
 
 /// The most items/pairs one `fileop` request may carry.
@@ -278,6 +297,20 @@ impl FileOp {
                         .iter()
                         .all(|(s, d)| is_safe_fileop_path(s) && is_safe_fileop_path(d) && !is_protected_system_root(s) && !is_protected_system_root(d))
             }
+            FileOp::SetDacl { path, sddl, .. } => {
+                is_safe_fileop_path(path)
+                    && !is_protected_system_root(path)
+                    && sddl.starts_with("D:")
+                    && sddl.len() <= 32_768
+                    && !sddl.contains('\0')
+            }
+            FileOp::TakeOwnership { path, owner_sid } => {
+                is_safe_fileop_path(path) && !is_protected_system_root(path) && valid_sid(owner_sid)
+            }
+            FileOp::ShareAdd { path, name, remark, .. } => {
+                is_safe_fileop_path(path) && valid_share_name(name) && remark.len() <= 256 && !remark.contains('\0')
+            }
+            FileOp::ShareDel { name } => valid_share_name(name),
         }
     }
 }
@@ -410,6 +443,26 @@ impl Request {
                     let pairs: Vec<(String, String)> = fields.chunks_exact(2).map(|c| (c[0].clone(), c[1].clone())).collect();
                     if kind == "copy" { FileOp::Copy { pairs } } else { FileOp::Move { pairs } }
                 }
+                "setdacl" if fields.len() == 3 => {
+                    let protected = match fields[2].as_str() {
+                        "1" => true,
+                        "0" => false,
+                        _ => return None,
+                    };
+                    FileOp::SetDacl { path: fields[0].clone(), sddl: fields[1].clone(), protected }
+                }
+                "takeowner" if fields.len() == 2 => {
+                    FileOp::TakeOwnership { path: fields[0].clone(), owner_sid: fields[1].clone() }
+                }
+                "shareadd" if fields.len() == 4 => {
+                    let read_only = match fields[3].as_str() {
+                        "1" => true,
+                        "0" => false,
+                        _ => return None,
+                    };
+                    FileOp::ShareAdd { path: fields[0].clone(), name: fields[1].clone(), remark: fields[2].clone(), read_only }
+                }
+                "sharedel" if fields.len() == 1 => FileOp::ShareDel { name: fields[0].clone() },
                 _ => return None,
             };
             return op.validate().then_some(Request::FileOp(op));
@@ -492,6 +545,27 @@ impl Request {
                     let args: Vec<String> = pairs.iter().flat_map(|(s, d)| [hex_encode(s), hex_encode(d)]).collect();
                     format!("fileop\tmove\t{}", args.join("\t"))
                 }
+                FileOp::SetDacl { path, sddl, protected } => {
+                    format!(
+                        "fileop\tsetdacl\t{}\t{}\t{}",
+                        hex_encode(path),
+                        hex_encode(sddl),
+                        hex_encode(if *protected { "1" } else { "0" })
+                    )
+                }
+                FileOp::TakeOwnership { path, owner_sid } => {
+                    format!("fileop\ttakeowner\t{}\t{}", hex_encode(path), hex_encode(owner_sid))
+                }
+                FileOp::ShareAdd { path, name, remark, read_only } => {
+                    format!(
+                        "fileop\tshareadd\t{}\t{}\t{}\t{}",
+                        hex_encode(path),
+                        hex_encode(name),
+                        hex_encode(remark),
+                        hex_encode(if *read_only { "1" } else { "0" })
+                    )
+                }
+                FileOp::ShareDel { name } => format!("fileop\tsharedel\t{}", hex_encode(name)),
             },
         }
     }
@@ -694,8 +768,31 @@ mod tests {
     #[test]
     fn the_helper_version_was_raised_for_the_usb_requests() {
         // 7 brought the USB requests, 8 the helper's own question before them, 9 the size on disk in the file table answer,
-        // 10 hotkey confirmation, 11 scoped elevated file operations (`fileop` / `run-op`).
-        assert_eq!(HELPER_VERSION, 11);
+        // 10 hotkey confirmation, 11 scoped elevated file operations, 12 ACL/owner/SMB shares.
+        assert_eq!(HELPER_VERSION, 12);
+    }
+
+    #[test]
+    fn security_and_share_fileops_roundtrip_and_block_admin_shares() {
+        let cases = [
+            FileOp::SetDacl { path: r"C:\Data\report.txt".into(), sddl: "D:P(A;;FA;;;S-1-5-18)".into(), protected: true },
+            FileOp::TakeOwnership { path: r"C:\Data\locked.txt".into(), owner_sid: SID.into() },
+            FileOp::ShareAdd { path: r"D:\Public".into(), name: "Public".into(), remark: "Shared folder".into(), read_only: false },
+            FileOp::ShareDel { name: "Public".into() },
+        ];
+        for op in cases {
+            let req = Request::FileOp(op.clone());
+            assert_eq!(Request::parse(&req.line()), Some(req), "{op:?}");
+        }
+        assert!(!valid_share_name("C$"));
+        assert!(!valid_share_name("ADMIN$"));
+        assert!(!valid_share_name("IPC$"));
+        assert!(!valid_share_name("bad/name"));
+        assert!(!valid_share_name(""));
+        assert!(valid_share_name("Games-Share"));
+        assert!(!FileOp::ShareDel { name: "C$".into() }.validate());
+        assert!(!FileOp::SetDacl { path: r"C:\Windows".into(), sddl: "D:(A;;FA;;;WD)".into(), protected: false }.validate());
+        assert!(!FileOp::TakeOwnership { path: r"C:\Data\a.txt".into(), owner_sid: "bad-sid".into() }.validate());
     }
 
     #[test]

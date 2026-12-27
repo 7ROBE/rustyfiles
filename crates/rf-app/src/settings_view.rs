@@ -9421,7 +9421,8 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         set_dialogs(!dialogs_on);
         window.refresh();
     });
-    let (pp, see_through, rail, placement, auto_jump) = (*p, s.picker_see_through, s.picker_sidebar_rail, s.dialog_placement, s.dialog_auto_jump);
+    let (pp, see_through, rail, placement, auto_jump, dialogs_32) =
+        (*p, s.picker_see_through, s.picker_sidebar_rail, s.dialog_placement, s.dialog_auto_jump, s.file_dialogs_32bit);
     // (the Open / Save window is matte unless it shows the window's own material, and Mica is never matte: the switch does something
     // only while the window is HyperGlass or Acrylic, `workspace::picker_matte`)
     let glass_window = matches!(s.backdrop_in_use(), BackdropPref::Glass | BackdropPref::Acrylic);
@@ -9487,6 +9488,12 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     t!("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın"),
                     Some(t!("Açıkken pencere, son etkin rustyfiles sekmesinin klasöründe açılır; program için sabitlenmiş bir klasör varsa o öne geçer. Kaydet pencerelerindeki dosya adı korunur.")),
                     switch("dialog-auto-jump", &pp, auto_jump, move |_, cx| settings::update(cx, |s| s.dialog_auto_jump = !auto_jump)),
+                )),
+                Kid::of(sub(
+                    &pp,
+                    t!("32 bit uygulamalarda da Aç / Kaydet penceresini kullan"),
+                    Some(t!("Açıkken WOW6432Node üzerinden 32 bit Windows uygulamaları da rustyfiles Aç / Kaydet penceresini kullanır. Kapalıyken 32 bit uygulamalar Windows'un penceresiyle devam eder.")),
+                    switch("dialog-32bit", &pp, dialogs_32, move |_, cx| settings::update(cx, |s| s.file_dialogs_32bit = !dialogs_32)),
                 )),
             ];
             // the folders some apps' Open / Save windows always start in (set with the pin button of the dialog)
@@ -9607,6 +9614,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         } else {
             inert_with_line(p, 50., no_dll, list)
         });
+        out.push(card(
+            p,
+            L::Palette,
+            t!("Özelliklerde yerel HyperGlass simge seçiciyi kullan"),
+            Some(t!("Açıkken kısayol ve klasör simgesi seçerken rustyfiles'ın kendi HyperGlass simge seçicisi açılır. Kapalıyken Windows'un klasik simge penceresi açılır.")),
+            sw("native-icon-picker", p, s.native_icon_picker, |s, v| s.native_icon_picker = v),
+        ));
     }
     // issue 690: for the user's own scripts and launchers, read-only, off by default
     part_at(out.len(), Sub::Developer);

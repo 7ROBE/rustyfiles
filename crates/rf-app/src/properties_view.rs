@@ -408,6 +408,8 @@ struct Loaded {
     caps: (bool, bool),
     drive: Option<rf_win::drives::Drive>,
     share: Option<String>,
+    #[cfg(windows)]
+    shares: Vec<rf_win::smb_share::ShareEntry>,
     pe: Option<rf_win::pe::PeInfo>,
     signatures: Option<rf_win::signature::Signatures>,
     link: Option<rf_win::shortcut::Details>,
@@ -428,6 +430,19 @@ struct LinkInputs {
     args: Entity<InputState>,
     dir: Entity<InputState>,
     comment: Entity<InputState>,
+}
+
+/// The Details tab's writable metadata inputs.
+struct DescInputs {
+    title: Entity<InputState>,
+    subject: Entity<InputState>,
+    tags: Entity<InputState>,
+    comment: Entity<InputState>,
+    authors: Entity<InputState>,
+    copyright: Entity<InputState>,
+    artists: Entity<InputState>,
+    album: Entity<InputState>,
+    year: Entity<InputState>,
 }
 
 #[derive(Clone, Copy)]
@@ -461,11 +476,22 @@ pub struct PropsView {
     unblock: bool,
     drive: Option<rf_win::drives::Drive>,
     share: Option<String>,
+    #[cfg(windows)]
+    shares: Vec<rf_win::smb_share::ShareEntry>,
+    share_name_input: Option<Entity<InputState>>,
+    share_remark_input: Option<Entity<InputState>>,
+    share_read_only: bool,
+    share_busy: bool,
+    share_msg: Option<SharedString>,
     pe: Option<rf_win::pe::PeInfo>,
     signatures: Option<rf_win::signature::Signatures>,
     sig_sel: usize,
     security: Option<Result<rf_win::security::Security, String>>,
+    sec_draft: Option<rf_win::security::Security>,
     sec_sel: usize,
+    sec_add_input: Option<Entity<InputState>>,
+    sec_busy: bool,
+    sec_status: Option<SharedString>,
     link: Option<rf_win::shortcut::Details>,
     link_loaded: Option<rf_win::shortcut::Details>,
     link_inputs: Option<LinkInputs>,
@@ -475,10 +501,12 @@ pub struct PropsView {
     web_icon_loaded: Option<(String, i32)>,
     /// The Shortcut tab's "Shortcut key" field (see hotkey_field.rs).
     hotkey: crate::hotkey_field::HotkeyState,
-    /// The Details tab's writable fields as loaded, and their text boxes (title, subject, tags,
-    /// comment, authors).
+    /// The Details tab's writable fields as loaded, their text boxes, and star rating (0..=5).
     desc_loaded: Option<rf_win::props::Editable>,
-    desc_inputs: Option<[Entity<InputState>; 5]>,
+    desc_inputs: Option<DescInputs>,
+    desc_rating: u8,
+    desc_has_music: bool,
+    desc_msg: Option<SharedString>,
     /// A drive's label as loaded, and its text box.
     label_loaded: String,
     label_input: Option<Entity<InputState>>,
@@ -592,6 +620,9 @@ impl PropsView {
                 s
             })
         });
+        let sec_add_input = (paths.len() == 1).then(|| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("Kullanıcı veya grup adı (ör. Everyone)")))
+        });
         let mut v = Self {
             size_save: None,
             paths,
@@ -611,11 +642,22 @@ impl PropsView {
             unblock: false,
             drive: None,
             share: None,
+            #[cfg(windows)]
+            shares: Vec::new(),
+            share_name_input: None,
+            share_remark_input: None,
+            share_read_only: true,
+            share_busy: false,
+            share_msg: None,
             pe: None,
             signatures: None,
             sig_sel: 0,
             security: None,
+            sec_draft: None,
             sec_sel: 0,
+            sec_add_input,
+            sec_busy: false,
+            sec_status: None,
             link: None,
             link_loaded: None,
             link_inputs: None,
@@ -626,6 +668,9 @@ impl PropsView {
             hotkey: crate::hotkey_field::HotkeyState::new(window, cx),
             desc_loaded: None,
             desc_inputs: None,
+            desc_rating: 0,
+            desc_has_music: false,
+            desc_msg: None,
             label_loaded: String::new(),
             label_input: None,
             compat_exe: None,
@@ -670,6 +715,10 @@ impl PropsView {
                     v.caps = l.caps;
                     v.drive = l.drive;
                     v.share = l.share;
+                    #[cfg(windows)]
+                    {
+                        v.shares = l.shares;
+                    }
                     v.pe = l.pe;
                     v.signatures = l.signatures;
                     v.compat_exe = l.compat_exe;
@@ -694,9 +743,28 @@ impl PropsView {
                             i.set_value(joined, window, cx);
                             i
                         }));
+                        let default_share = file_name(&path);
+                        v.share_name_input = Some(cx.new(|cx| {
+                            let mut i = InputState::new(window, cx).placeholder(t!("Paylaşım adı"));
+                            i.set_value(default_share, window, cx);
+                            i
+                        }));
+                        v.share_remark_input = Some(cx.new(|cx| InputState::new(window, cx).placeholder(t!("Açıklama (isteğe bağlı)"))));
                     }
                     if let Some(d) = l.desc {
-                        v.desc_inputs = Some([&d.title, &d.subject, &d.tags, &d.comment, &d.authors].map(|s| mk_input(s, window, cx)));
+                        v.desc_inputs = Some(DescInputs {
+                            title: mk_input(&d.title, window, cx),
+                            subject: mk_input(&d.subject, window, cx),
+                            tags: mk_input(&d.tags, window, cx),
+                            comment: mk_input(&d.comment, window, cx),
+                            authors: mk_input(&d.authors, window, cx),
+                            copyright: mk_input(&d.copyright, window, cx),
+                            artists: mk_input(&d.artists, window, cx),
+                            album: mk_input(&d.album, window, cx),
+                            year: mk_input(&d.year, window, cx),
+                        });
+                        v.desc_rating = d.rating;
+                        v.desc_has_music = d.has_music;
                         v.desc_loaded = Some(d);
                     }
                     if let Some(d) = &v.drive {
@@ -875,17 +943,219 @@ impl PropsView {
         if self.security.is_some() {
             return;
         }
+        self.reload_security(cx);
+    }
+
+    fn reload_security(&mut self, cx: &mut Context<Self>) {
         let p = self.paths[0].clone();
         let task = cx.background_spawn(async move { rf_win::security::read(&p).map_err(|e| format!("{e:#}")) });
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |v, cx| {
+                v.sec_draft = r.as_ref().ok().cloned();
                 v.security = Some(r);
                 cx.notify();
             });
         })
         .detach();
         self.security = None;
+    }
+
+    fn sec_dirty(&self) -> bool {
+        matches!((&self.security, &self.sec_draft), (Some(Ok(orig)), Some(draft)) if orig != draft)
+    }
+
+    #[cfg(windows)]
+    fn add_principal(&mut self, account: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sec_busy || self.locked != Lock::Open {
+            return;
+        }
+        let account = account.trim().to_string();
+        if account.is_empty() {
+            return;
+        }
+        self.sec_busy = true;
+        self.sec_status = None;
+        let task = cx.background_spawn(async move { rf_win::security::lookup_principal(&account).map_err(|e| format!("{e:#}")) });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.sec_busy = false;
+                match res {
+                    Ok((sid, name)) => {
+                        if let Some(draft) = &mut v.sec_draft {
+                            if let Some(pos) = draft.entries.iter().position(|e| e.sid == sid) {
+                                v.sec_sel = pos;
+                            } else {
+                                // Default to Read & Execute when adding a new principal (matches Windows Explorer).
+                                draft.entries.push(rf_win::security::Entry { name, sid, allow: 0x0012_00A9, deny: 0 });
+                                v.sec_sel = draft.entries.len() - 1;
+                            }
+                        }
+                        if let Some(inp) = &v.sec_add_input {
+                            inp.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                        }
+                    }
+                    Err(e) => v.sec_status = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn take_ownership(&mut self, cx: &mut Context<Self>) {
+        if self.sec_busy || self.locked != Lock::Open {
+            return;
+        }
+        let path = self.paths[0].clone();
+        self.sec_busy = true;
+        self.sec_status = None;
+        let task = cx.background_spawn(async move {
+            rf_win::security::take_ownership(&path).map_err(|e| format!("{e:#}"))?;
+            rf_win::security::read(&path).map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.sec_busy = false;
+                match res {
+                    Ok(sec) => {
+                        v.sec_draft = Some(sec.clone());
+                        v.security = Some(Ok(sec));
+                        v.sec_status = Some(t!("Sahiplik bu hesaba devredildi.").into());
+                    }
+                    Err(e) => v.sec_status = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn create_share(&mut self, cx: &mut Context<Self>) {
+        if self.share_busy || self.locked != Lock::Open {
+            return;
+        }
+        let Some(dir) = self.single().map(Path::to_path_buf) else { return };
+        let name = self.share_name_input.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+        if !rf_win::smb_share::valid_share_name(&name) {
+            self.share_msg = Some(t!("Geçersiz paylaşım adı (boş olamaz, $ ile bitemez ve özel karakter içeremez).").into());
+            cx.notify();
+            return;
+        }
+        let remark = self.share_remark_input.as_ref().map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+        let read_only = self.share_read_only;
+        self.share_busy = true;
+        self.share_msg = None;
+        let task = cx.background_spawn(async move {
+            rf_win::smb_share::add_share(&dir, &name, &remark, read_only).map_err(|e| format!("{e:#}"))?;
+            let shares = rf_win::smb_share::shares_for_dir(&dir);
+            let share = rf_win::fileinfo::share_of(&dir);
+            Ok::<_, String>((shares, share))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.share_busy = false;
+                match res {
+                    Ok((shares, share)) => {
+                        v.shares = shares;
+                        v.share = share;
+                        v.share_msg = Some(t!("Klasör ağda paylaşıldı.").into());
+                    }
+                    Err(e) => v.share_msg = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn stop_share(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.share_busy || self.locked != Lock::Open {
+            return;
+        }
+        let Some(dir) = self.single().map(Path::to_path_buf) else { return };
+        self.share_busy = true;
+        self.share_msg = None;
+        let task = cx.background_spawn(async move {
+            rf_win::smb_share::remove_share(&name).map_err(|e| format!("{e:#}"))?;
+            let shares = rf_win::smb_share::shares_for_dir(&dir);
+            let share = rf_win::fileinfo::share_of(&dir);
+            Ok::<_, String>((shares, share))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.share_busy = false;
+                match res {
+                    Ok((shares, share)) => {
+                        v.shares = shares;
+                        v.share = share;
+                        v.share_msg = Some(t!("Paylaşım durduruldu.").into());
+                    }
+                    Err(e) => v.share_msg = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_personal_props(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.locked != Lock::Open {
+            return;
+        }
+        let Some(path) = self.single().map(Path::to_path_buf) else { return };
+        self.busy = true;
+        self.desc_msg = None;
+        self.error = None;
+        let task = cx.background_spawn(async move {
+            rf_win::props::clear_editable(&path).map_err(|e| format!("{e:#}"))?;
+            let desc = rf_win::props::editable(&path);
+            let media = rf_win::props::media_props(&path);
+            Ok::<_, String>((desc, media))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.busy = false;
+                match res {
+                    Ok((desc, media)) => {
+                        v.media = media;
+                        if let Some(d) = desc {
+                            if let Some(i) = &v.desc_inputs {
+                                i.title.update(cx, |s, cx| s.set_value(d.title.clone(), window, cx));
+                                i.subject.update(cx, |s, cx| s.set_value(d.subject.clone(), window, cx));
+                                i.tags.update(cx, |s, cx| s.set_value(d.tags.clone(), window, cx));
+                                i.comment.update(cx, |s, cx| s.set_value(d.comment.clone(), window, cx));
+                                i.authors.update(cx, |s, cx| s.set_value(d.authors.clone(), window, cx));
+                                i.copyright.update(cx, |s, cx| s.set_value(d.copyright.clone(), window, cx));
+                                i.artists.update(cx, |s, cx| s.set_value(d.artists.clone(), window, cx));
+                                i.album.update(cx, |s, cx| s.set_value(d.album.clone(), window, cx));
+                                i.year.update(cx, |s, cx| s.set_value(d.year.clone(), window, cx));
+                            }
+                            v.desc_rating = d.rating;
+                            v.desc_has_music = d.has_music;
+                            v.desc_loaded = Some(d);
+                        }
+                        v.desc_msg = Some(t!("Kişisel özellikler kaldırıldı.").into());
+                    }
+                    Err(e) => v.error = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// A key press in the Shortcut key field (see hotkey_field.rs): sets or empties the combination, or says why it is not taken.
@@ -928,8 +1198,20 @@ impl PropsView {
     /// The Details tab's writable fields as typed.
     fn desc_now(&self, cx: &App) -> Option<rf_win::props::Editable> {
         let i = self.desc_inputs.as_ref()?;
-        let get = |n: usize| i[n].read(cx).value().trim().to_string();
-        Some(rf_win::props::Editable { title: get(0), subject: get(1), tags: get(2), comment: get(3), authors: get(4) })
+        let get = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
+        Some(rf_win::props::Editable {
+            title: get(&i.title),
+            subject: get(&i.subject),
+            tags: get(&i.tags),
+            comment: get(&i.comment),
+            authors: get(&i.authors),
+            rating: self.desc_rating,
+            copyright: get(&i.copyright),
+            artists: get(&i.artists),
+            album: get(&i.album),
+            year: get(&i.year),
+            has_music: self.desc_has_music,
+        })
     }
 
     /// The folder's Windows tags as typed, when different from what was loaded (issue 6059).
@@ -966,6 +1248,7 @@ impl PropsView {
             || self.folder_tags_now(cx).is_some()
             || self.desc_now(cx) != self.desc_loaded
             || self.label_now(cx).is_some()
+            || self.sec_dirty()
     }
 
     fn dirty(&self, cx: &App) -> bool {
@@ -1033,6 +1316,12 @@ impl PropsView {
             _ => None,
         };
         let label = self.label_now(cx);
+        #[cfg(windows)]
+        let sec_edit = self
+            .sec_dirty()
+            .then(|| self.sec_draft.clone())
+            .flatten()
+            .map(|s| (s.entries, s.protected, self.is_dir()));
         // a mapped network drive's share: its name is changed as Explorer's Rename does, not on the server (issue 729)
         let network_share =
             self.drive.as_ref().filter(|d| d.kind == rf_win::drives::DriveKind::Network).and_then(|d| rf_win::drives::share_of(d.letter));
@@ -1125,6 +1414,13 @@ impl PropsView {
             if let Some((_, tags)) = &folder_tags_edit {
                 rf_win::folder_custom::set_folder_tags(&paths[0], tags).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
             }
+            let mut saved_sec = None;
+            #[cfg(windows)]
+            if let Some((entries, protected, is_dir)) = &sec_edit {
+                rf_win::security::apply_dacl(&paths[0], entries, *protected, *is_dir)
+                    .map_err(|e| named(&paths[0], &format!("{e:#}")))?;
+                saved_sec = rf_win::security::read(&paths[0]).ok();
+            }
             let mut renamed = None;
             if let Some(n) = new_name {
                 let from = paths[0].clone();
@@ -1133,14 +1429,19 @@ impl PropsView {
                 renamed = Some((from, to.clone()));
                 paths[0] = to;
             }
-            Ok::<_, String>((paths, renamed, saved_web, tags_changed))
+            Ok::<_, String>((paths, renamed, saved_web, tags_changed, saved_sec))
         });
         cx.spawn_in(window, async move |this, cx| {
             let r = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.busy = false;
                 match r {
-                    Ok((paths, renamed, saved_web, tags_changed)) => {
+                    Ok((paths, renamed, saved_web, tags_changed, saved_sec)) => {
+                        if let Some(sec) = saved_sec {
+                            v.sec_draft = Some(sec.clone());
+                            v.security = Some(Ok(sec));
+                            v.sec_status = None;
+                        }
                         if let Some(shortcut) = saved_web {
                             v.web_icon = shortcut.icon.clone();
                             v.web_icon_loaded = shortcut.icon.clone();
@@ -1279,8 +1580,34 @@ impl PropsView {
         .detach();
     }
 
-    /// Windows' "Change Icon" dialog; `apply` takes the choice to the shortcut, web shortcut or folder.
+    /// Icon picker for shortcut, web shortcut or folder: uses rustyfiles' native HyperGlass picker
+    /// when Settings → `native_icon_picker` is on, or falls back to Windows' `PickIconDlg`.
     fn pick_icon(&mut self, start: (String, i32), target: IconTarget, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if cx.global::<crate::settings::Settings>().native_icon_picker {
+            let me = cx.entity().downgrade();
+            crate::icon_picker::open(
+                start.0,
+                start.1,
+                move |file, index, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        match target {
+                            IconTarget::Link => {
+                                if let Some(d) = &mut v.link {
+                                    d.icon = file;
+                                    d.icon_index = index;
+                                }
+                            }
+                            IconTarget::WebLink => v.web_icon = Some((file, index)),
+                            IconTarget::Folder => v.folder_icon = Some((file, index)),
+                        }
+                        cx.notify();
+                    });
+                },
+                cx,
+            );
+            return;
+        }
         let owner = Self::hwnd(window);
         let (tx, rx) = futures::channel::oneshot::channel();
         rf_win::sta::run(move |_| {
@@ -1882,21 +2209,42 @@ impl PropsView {
 
     fn render_security(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use rf_win::security::{RIGHTS, Right};
-        let s = match &self.security {
+        let orig = match &self.security {
             None => return vec![note(p, t!("Yükleniyor…"))],
             Some(Err(e)) => return vec![card(p, vec![row(p, t!("Hata"), e.clone())]), self.win_props_link(p, cx)],
             Some(Ok(s)) => s,
         };
         // (Linux files have no permission list to tick through: their security is who owns them and the nine permission bits)
         if cfg!(target_os = "linux") {
-            return posix_security(p, &self.paths[0], s);
+            return posix_security(p, &self.paths[0], orig);
         }
+        let s = self.sec_draft.as_ref().unwrap_or(orig);
+        let editable = self.locked == Lock::Open && !self.sec_busy;
         let is_dir = self.is_dir();
+        let owner_text = s.owner.clone().unwrap_or_else(|| "—".into());
+        let owner_row = {
+            #[cfg(windows)]
+            if self.locked == Lock::Open {
+                row_with(
+                    p,
+                    t!("Sahip"),
+                    owner_text,
+                    link_button(p, "sec-take-owner", L::ShieldCheck, t!("Sahipliği al"))
+                        .when(self.sec_busy, |d| d.opacity(0.5))
+                        .on_click(cx.listener(|v, _, _, cx| v.take_ownership(cx)))
+                        .into_any_element(),
+                )
+            } else {
+                row(p, t!("Sahip"), owner_text)
+            }
+            #[cfg(not(windows))]
+            row(p, t!("Sahip"), owner_text)
+        };
         let mut out = vec![card(
             p,
             vec![
                 row(p, t!("Nesne adı"), breakable(&self.paths[0].to_string_lossy())),
-                row(p, t!("Sahip"), s.owner.clone().unwrap_or_else(|| "—".into())),
+                owner_row,
             ],
         )];
         if s.null_dacl {
@@ -1905,6 +2253,7 @@ impl PropsView {
             return out;
         }
         let sel = self.sec_sel.min(s.entries.len().saturating_sub(1));
+        let can_remove = editable && s.entries.len() > 1;
         let mut list = vec![section(p, t!("Grup veya kullanıcı adları"))];
         for (k, e) in s.entries.iter().enumerate() {
             let on = k == sel;
@@ -1923,6 +2272,30 @@ impl PropsView {
                     .hover(|d| d.bg(p.hover))
                     .child(Icon::new(if group { L::Users } else { L::User }).size(icon::SM).text_color(p.text_secondary))
                     .child(div().flex_1().min_w_0().truncate().child(e.name.clone()))
+                    .when(can_remove, |d| {
+                        d.child(
+                            div()
+                                .id(("ace-rm", k))
+                                .p(px(3.))
+                                .rounded(theme::RADIUS_SM)
+                                .text_color(p.text_secondary)
+                                .hover(|st| st.bg(p.danger.opacity(0.16)).text_color(p.danger))
+                                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kaldır"), cx))
+                                .child(Icon::new(L::Trash).size(px(13.)))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(draft) = &mut v.sec_draft {
+                                        if draft.entries.len() > 1 && k < draft.entries.len() {
+                                            draft.entries.remove(k);
+                                            if v.sec_sel >= draft.entries.len() {
+                                                v.sec_sel = draft.entries.len().saturating_sub(1);
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.sec_sel = k;
                         cx.notify();
@@ -1930,17 +2303,65 @@ impl PropsView {
                     .into_any_element(),
             );
         }
+        #[cfg(windows)]
+        if self.locked == Lock::Open {
+            if let Some(inp) = &self.sec_add_input {
+                let inp_clone = inp.clone();
+                let mut add_block = v_flex()
+                    .gap_2()
+                    .py(px(6.))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(text_field(p, inp))
+                            .child(
+                                link_button(p, "sec-add-btn", L::Plus, t!("Ekle"))
+                                    .when(self.sec_busy, |d| d.opacity(0.5))
+                                    .on_click(cx.listener(move |v, _, window, cx| {
+                                        let acct = inp_clone.read(cx).value().to_string();
+                                        v.add_principal(acct, window, cx);
+                                    })),
+                            ),
+                    );
+                let quick: Vec<(&str, &str)> = [
+                    ("Everyone", "S-1-1-0"),
+                    ("Users", "S-1-5-32-545"),
+                    ("Administrators", "S-1-5-32-544"),
+                ]
+                .into_iter()
+                .filter(|(_, sid)| !s.entries.iter().any(|e| e.sid == *sid))
+                .collect();
+                if !quick.is_empty() {
+                    add_block = add_block.child(
+                        h_flex().gap_1p5().flex_wrap().children(quick.into_iter().enumerate().map(|(qi, (label, _))| {
+                            let acct = label.to_string();
+                            div()
+                                .id(("sec-quick", qi))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(999.))
+                                .text_xs()
+                                .bg(p.hover)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_color(p.text_secondary)
+                                .cursor_pointer()
+                                .hover(|st| st.text_color(p.text).border_color(p.accent))
+                                .child(format!("+ {label}"))
+                                .on_click(cx.listener(move |v, _, window, cx| {
+                                    v.add_principal(acct.clone(), window, cx);
+                                }))
+                        })),
+                    );
+                }
+                list.push(add_block.into_any_element());
+            }
+        }
         out.push(card(p, list));
         if let Some(e) = s.entries.get(sel) {
             let allow = rf_win::security::ticks(e.allow, is_dir);
             let deny = rf_win::security::ticks(e.deny, is_dir);
-            let mark = |on: bool| {
-                div()
-                    .w(px(70.))
-                    .flex()
-                    .justify_center()
-                    .children(on.then(|| Icon::new(L::Check).size(icon::SM).text_color(p.accent)))
-            };
             let mut rows = vec![
                 h_flex()
                     .py(px(5.))
@@ -1951,7 +2372,7 @@ impl PropsView {
                     .child(div().w(px(70.)).flex().justify_center().child(t!("Reddet")))
                     .into_any_element(),
             ];
-            for r in RIGHTS {
+            for (ri, r) in RIGHTS.iter().copied().enumerate() {
                 if r == Right::List && !is_dir {
                     continue;
                 }
@@ -1964,23 +2385,103 @@ impl PropsView {
                     Right::Write => t!("Yazma"),
                     Right::Special => t!("Özel izinler"),
                 };
+                let is_allow = allow.contains(&r);
+                let is_deny = deny.contains(&r);
+                let cell = |id_tag: &'static str, on: bool, is_deny_col: bool, cx: &mut Context<Self>| -> AnyElement {
+                    if r == Right::Special || !editable {
+                        return div()
+                            .w(px(70.))
+                            .flex()
+                            .justify_center()
+                            .children(on.then(|| Icon::new(L::Check).size(icon::SM).text_color(if is_deny_col { p.danger } else { p.accent })))
+                            .into_any_element();
+                    }
+                    let fill = if is_deny_col { p.danger } else { p.accent };
+                    div()
+                        .w(px(70.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id((id_tag, ri))
+                                .size(px(18.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .when(on, |d| d.bg(fill))
+                                .when(!on, |d| d.border_1().border_color(p.text_secondary).hover(|st| st.border_color(fill)))
+                                .children(on.then(|| Icon::new(L::Check).size(icon::XS).text_color(p.accent_text)))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    #[cfg(windows)]
+                                    if let Some(draft) = &mut v.sec_draft {
+                                        if let Some(entry) = draft.entries.get_mut(sel) {
+                                            if is_deny_col {
+                                                let next = !on;
+                                                entry.deny = rf_win::security::toggle_right(entry.deny, r, next, is_dir);
+                                                if next {
+                                                    entry.allow = rf_win::security::toggle_right(entry.allow, r, false, is_dir);
+                                                }
+                                            } else {
+                                                let next = !on;
+                                                entry.allow = rf_win::security::toggle_right(entry.allow, r, next, is_dir);
+                                                if next {
+                                                    entry.deny = rf_win::security::toggle_right(entry.deny, r, false, is_dir);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                };
                 rows.push(
                     h_flex()
                         .py(px(5.))
                         .text_sm()
                         .items_center()
                         .child(div().flex_1().child(label))
-                        .child(mark(allow.contains(&r)))
-                        .child(mark(deny.contains(&r)))
+                        .child(cell("sec-allow", is_allow, false, cx))
+                        .child(cell("sec-deny", is_deny, true, cx))
                         .into_any_element(),
                 );
             }
             out.push(card(p, rows));
         }
-        if s.protected {
+        let inherit_on = !s.protected;
+        if editable {
+            out.push(card(
+                p,
+                vec![check_row(p, "sec-inherit", t!("Üst klasörden izinleri devral"), Some(inherit_on), cx.listener(move |v, _, _, cx| {
+                    if let Some(draft) = &mut v.sec_draft {
+                        draft.protected = !draft.protected;
+                    }
+                    cx.notify();
+                }))],
+            ));
+        } else if s.protected {
             out.push(note(p, t!("Bu öğe izinlerini üst klasörden devralmıyor.")));
         }
-        out.push(note(p, t!("İzinleri değiştirmek için Windows'un Güvenlik penceresini kullanın (yönetici izni isteyebilir).")));
+        if self.sec_dirty() {
+            out.push(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().flex_1().text_xs().text_color(p.accent).child(t!("Kaydedilmemiş izin değişiklikleri var — Tamam veya Uygula ile kaydedin.")))
+                    .child(link_button(p, "sec-revert", L::RotateCcw, t!("Geri al")).on_click(cx.listener(|v, _, _, cx| {
+                        v.sec_draft = v.security.as_ref().and_then(|r| r.as_ref().ok().cloned());
+                        v.sec_status = None;
+                        cx.notify();
+                    })))
+                    .into_any_element(),
+            );
+        }
+        if let Some(msg) = &self.sec_status {
+            out.push(div().text_xs().text_color(p.text_secondary).child(msg.clone()).into_any_element());
+        }
+        out.push(note(p, t!("Değişiklikler gerekirse yönetici izni isteyerek doğrudan uygulanır.")));
         out.push(self.win_props_link(p, cx));
         out
     }
@@ -1989,7 +2490,7 @@ impl PropsView {
         link_button(p, "win-props2", L::ExternalLink, t!("Windows özellikleri…")).when(no_windows_properties(self.in_archive()), |d| d.hidden()).on_click(cx.listener(|v, _, _, _| v.windows_properties())).into_any_element()
     }
 
-    fn render_details(&self, p: &Palette) -> Vec<AnyElement> {
+    fn render_details(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
         if let Some(inputs) = &self.desc_inputs {
             let field = |label: &'static str, input: &Entity<InputState>| {
@@ -2003,18 +2504,89 @@ impl PropsView {
                     .child(text_field(p, input))
                     .into_any_element()
             };
-            out.push(card(
-                p,
-                vec![
-                    section(p, t!("Açıklama")),
-                    field(t!("Başlık"), &inputs[0]),
-                    field(t!("Konu"), &inputs[1]),
-                    field(t!("Etiketler"), &inputs[2]),
-                    field(t!("Yorumlar"), &inputs[3]),
-                    field(t!("Yazarlar"), &inputs[4]),
-                    note(p, t!("Dosyanın içine yazılır; birden çok etiket ya da yazar noktalı virgülle ayrılır.")),
-                ],
-            ));
+            let rating = self.desc_rating;
+            let rating_row = h_flex()
+                .w_full()
+                .gap_3()
+                .items_center()
+                .py(px(5.))
+                .text_sm()
+                .child(div().w(px(150.)).flex_shrink_0().text_color(p.text_secondary).child(t!("Derecelendirme")))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .children((1..=5u8).map(|star| {
+                            let filled = star <= rating;
+                            div()
+                                .id(("prop-star", star as usize))
+                                .p(px(2.))
+                                .rounded(theme::RADIUS_SM)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .child(
+                                    Icon::new(L::Star)
+                                        .size(icon::MD)
+                                        .text_color(if filled { p.accent } else { p.text_secondary.opacity(0.45) }),
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.desc_rating = if v.desc_rating == star { 0 } else { star };
+                                    cx.notify();
+                                }))
+                        }))
+                        .when(rating > 0, |d| {
+                            d.child(
+                                div()
+                                    .id("prop-star-clear")
+                                    .ml_1()
+                                    .px_1p5()
+                                    .py(px(2.))
+                                    .rounded(theme::RADIUS_SM)
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                                    .child(t!("Temizle"))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.desc_rating = 0;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element();
+            let mut desc_rows = vec![
+                section(p, t!("Açıklama")),
+                field(t!("Başlık"), &inputs.title),
+                field(t!("Konu"), &inputs.subject),
+                rating_row,
+                field(t!("Etiketler"), &inputs.tags),
+                field(t!("Yorumlar"), &inputs.comment),
+                field(t!("Yazarlar"), &inputs.authors),
+                field(t!("Telif hakkı"), &inputs.copyright),
+            ];
+            if self.desc_has_music {
+                desc_rows.push(field(t!("Sanatçı"), &inputs.artists));
+                desc_rows.push(field(t!("Albüm"), &inputs.album));
+                desc_rows.push(field(t!("Yıl"), &inputs.year));
+            }
+            desc_rows.push(note(p, t!("Dosyanın içine yazılır; birden çok etiket ya da yazar noktalı virgülle ayrılır.")));
+            if self.locked == Lock::Open {
+                desc_rows.push(
+                    h_flex()
+                        .py_1()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            link_button(p, "clear-personal-props", L::Eraser, t!("Kişisel özellikleri kaldır"))
+                                .when(self.busy, |d| d.opacity(0.5))
+                                .on_click(cx.listener(|v, _, window, cx| v.clear_personal_props(window, cx))),
+                        )
+                        .children(self.desc_msg.clone().map(|m| div().text_xs().text_color(p.text_secondary).child(m)))
+                        .into_any_element(),
+                );
+            }
+            out.push(card(p, desc_rows));
         }
         if let Some(pe) = &self.pe {
             let mut rows = vec![section(p, t!("Program"))];
@@ -2154,18 +2726,127 @@ impl PropsView {
 
     fn render_sharing(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = vec![section(p, t!("Ağ dosya ve klasör paylaşımı"))];
-        match &self.share {
-            Some(s) => {
+        #[cfg(windows)]
+        let has_shares = !self.shares.is_empty();
+        #[cfg(not(windows))]
+        let has_shares = false;
+        if has_shares {
+            #[cfg(windows)]
+            {
                 rows.push(row(p, t!("Durum"), t!("Paylaşılıyor").to_string()));
-                rows.push(row(p, t!("Ağ yolu"), s.clone()));
+                for (si, sh) in self.shares.iter().enumerate() {
+                    let name = sh.name.clone();
+                    let unc = sh.unc.clone();
+                    let remark = sh.remark.clone();
+                    let stop_btn = h_flex()
+                        .id(("stop-share", si))
+                        .gap_1p5()
+                        .items_center()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(p.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.8))
+                        .when(self.share_busy || self.locked != Lock::Open, |d| d.opacity(0.5))
+                        .child(Icon::new(L::X).size(icon::SM))
+                        .child(t!("Paylaşımı durdur"))
+                        .on_click(cx.listener(move |v, _, _, cx| v.stop_share(name.clone(), cx)))
+                        .into_any_element();
+                    rows.push(
+                        v_flex()
+                            .gap_1()
+                            .py(px(5.))
+                            .child(row_with(p, t!("Ağ yolu"), unc, stop_btn))
+                            .when(!remark.is_empty(), |d| d.child(note(p, &remark)))
+                            .into_any_element(),
+                    );
+                }
             }
-            None => rows.push(row(p, t!("Durum"), t!("Paylaşılmıyor").to_string())),
+        } else {
+            match &self.share {
+                Some(s) => {
+                    rows.push(row(p, t!("Durum"), t!("Paylaşılıyor").to_string()));
+                    rows.push(row(p, t!("Ağ yolu"), s.clone()));
+                }
+                None => rows.push(row(p, t!("Durum"), t!("Paylaşılmıyor").to_string())),
+            }
         }
-        vec![
-            card(p, rows),
-            note(p, t!("Paylaşımı açmak ya da değiştirmek yönetici izni gerektirir; Windows'un Paylaşım penceresinden yapılır.")),
-            self.win_props_link(p, cx),
-        ]
+        let mut out = vec![card(p, rows)];
+        #[cfg(windows)]
+        if self.locked == Lock::Open && self.drive.is_none() && self.single().is_some_and(|dir| !is_root(dir)) {
+            if let (Some(name_inp), Some(remark_inp)) = (&self.share_name_input, &self.share_remark_input) {
+                let ro = self.share_read_only;
+                let pill = |id: &'static str, label: &'static str, active: bool, next_ro: bool| {
+                    div()
+                        .id(id)
+                        .px_2p5()
+                        .py(px(4.))
+                        .rounded(px(999.))
+                        .text_xs()
+                        .border_1()
+                        .cursor_pointer()
+                        .when(active, |d| d.bg(p.accent.opacity(0.20)).border_color(p.accent).text_color(p.text).font_weight(FontWeight::SEMIBOLD))
+                        .when(!active, |d| d.bg(p.hover).border_color(p.border).text_color(p.text_secondary).hover(|st| st.text_color(p.text)))
+                        .child(label)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.share_read_only = next_ro;
+                            cx.notify();
+                        }))
+                };
+                out.push(card(
+                    p,
+                    vec![
+                        section(p, t!("Bu klasörü ağda paylaş")),
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .py(px(4.))
+                            .text_sm()
+                            .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(t!("Paylaşım adı")))
+                            .child(text_field(p, name_inp))
+                            .into_any_element(),
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .py(px(4.))
+                            .text_sm()
+                            .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(t!("Açıklama")))
+                            .child(text_field(p, remark_inp))
+                            .into_any_element(),
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .py(px(6.))
+                            .text_sm()
+                            .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(t!("Erişim düzeyi")))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(pill("share-ro", t!("Salt okunur"), ro, true))
+                                    .child(pill("share-rw", t!("Okuma ve yazma"), !ro, false)),
+                            )
+                            .into_any_element(),
+                        h_flex()
+                            .py_1()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                link_button(p, "create-share-btn", L::Share2, t!("Klasörü paylaş"))
+                                    .when(self.share_busy, |d| d.opacity(0.5))
+                                    .on_click(cx.listener(|v, _, _, cx| v.create_share(cx))),
+                            )
+                            .children(self.share_msg.clone().map(|m| div().text_xs().text_color(p.text_secondary).child(m)))
+                            .into_any_element(),
+                    ],
+                ));
+            }
+        }
+        out.push(note(p, t!("Değişiklikler gerekirse yönetici izni isteyerek doğrudan uygulanır.")));
+        out.push(self.win_props_link(p, cx));
+        out
     }
 
     fn render_customize(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2241,6 +2922,10 @@ fn load_one(p: &Path) -> Loaded {
     }
     if is_dir {
         l.share = rf_win::fileinfo::share_of(p);
+        #[cfg(windows)]
+        {
+            l.shares = rf_win::smb_share::shares_for_dir(p);
+        }
         if l.drive.is_none() {
             l.folder_icon = rf_win::folder_custom::folder_icon(p);
             l.folder_tags = rf_win::folder_custom::folder_tags(p);
@@ -2680,7 +3365,7 @@ impl Render for PropsView {
             Page::WebShortcut => self.render_web_shortcut(&p, cx),
             Page::Compat => self.render_compat(&p, cx),
             Page::Security => self.render_security(&p, cx),
-            Page::Details => self.render_details(&p),
+            Page::Details => self.render_details(&p, cx),
             Page::Signatures => self.render_signatures(&p, cx),
             Page::Sharing => self.render_sharing(&p, cx),
             Page::Customize => self.render_customize(&p, cx),
@@ -2715,7 +3400,22 @@ impl Render for PropsView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
                 "escape" => window.remove_window(),
-                "enter" => v.apply(true, window, cx),
+                "enter" => {
+                    #[cfg(windows)]
+                    if let Some(inp) = v.sec_add_input.as_ref().filter(|i| i.read(cx).focus_handle(cx).is_focused(window)) {
+                        let acct = inp.read(cx).value().to_string();
+                        v.add_principal(acct, window, cx);
+                        return;
+                    }
+                    #[cfg(windows)]
+                    if v.share_name_input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+                        || v.share_remark_input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+                    {
+                        v.create_share(cx);
+                        return;
+                    }
+                    v.apply(true, window, cx);
+                }
                 _ => {}
             }))
             .child(

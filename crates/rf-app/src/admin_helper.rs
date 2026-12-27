@@ -339,6 +339,22 @@ pub fn install_fileops_handler() {
             ElevOp::Move(pairs) => rf_elevate::FileOp::Move {
                 pairs: pairs.into_iter().map(|(s, d)| (s.to_string_lossy().into_owned(), d.to_string_lossy().into_owned())).collect(),
             },
+            ElevOp::SetDacl { path, sddl, protected } => rf_elevate::FileOp::SetDacl {
+                path: path.to_string_lossy().into_owned(),
+                sddl,
+                protected,
+            },
+            ElevOp::TakeOwnership { path, owner_sid } => rf_elevate::FileOp::TakeOwnership {
+                path: path.to_string_lossy().into_owned(),
+                owner_sid,
+            },
+            ElevOp::ShareAdd { path, name, remark, read_only } => rf_elevate::FileOp::ShareAdd {
+                path: path.to_string_lossy().into_owned(),
+                name,
+                remark,
+                read_only,
+            },
+            ElevOp::ShareDel { name } => rf_elevate::FileOp::ShareDel { name },
         };
         let map_res = |r: rf_elevate::win::FileOpResult| match r {
             rf_elevate::win::FileOpResult::Ok => ElevOutcome::Done,

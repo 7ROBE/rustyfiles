@@ -104,6 +104,8 @@ pub(crate) use rf_i18n::i18n_en;
 mod folder_history;
 mod folder_view;
 mod icons;
+#[cfg(windows)]
+mod icon_picker;
 mod icon_theme;
 mod keymap_editor;
 mod last_window;
@@ -364,6 +366,10 @@ pub(crate) fn install_panic_log() {
 pub static DEFAULT_FM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// rustyfiles answers other apps' Open/Save dialogs (registry state, read off the UI thread).
 pub static FILE_DIALOGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// rustyfiles answers 32-bit (WOW64) apps' Open/Save dialogs (`WOW6432Node` registry state).
+pub static FILE_DIALOGS_32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Mirrors Settings → `file_dialogs_32bit` (default `true`): whether 32-bit WOW64 registration follows the main switch.
+pub static WANT_DIALOGS_32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// What [`dialog_registration`] does with the Open/Save dialog registration.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,11 +385,38 @@ pub(crate) enum DialogReg {
 /// (`installer::dialogs_on_by_default`, issue 3007). An uninstall takes the registration away without it, so installing again
 /// starts with the dialogs on.
 pub(crate) fn set_file_dialogs(on: bool) -> anyhow::Result<()> {
-    let r = if on { dialog_registration(DialogReg::Enable).map(|_| ()) } else { rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES) };
+    let r = if on {
+        dialog_registration(DialogReg::Enable).map(|_| ())
+    } else {
+        let r64 = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
+        let _ = rf_win::dialog_reg::disable_32(rf_win::dialog_reg::CLASSES_32);
+        FILE_DIALOGS_32.store(false, std::sync::atomic::Ordering::Relaxed);
+        r64
+    };
     if r.is_ok() {
         mark_file_dialogs_off(!on);
     }
     r
+}
+
+/// Applies the independent 32-bit (WOW64) Open/Save dialog setting off the UI thread.
+#[cfg(windows)]
+pub(crate) fn sync_file_dialogs_32bit(want: bool) {
+    let prev = WANT_DIALOGS_32.swap(want, std::sync::atomic::Ordering::Relaxed);
+    if prev == want {
+        return;
+    }
+    std::thread::spawn(move || {
+        if !want {
+            let _ = rf_win::dialog_reg::disable_32(rf_win::dialog_reg::CLASSES_32);
+        } else if rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES) {
+            let _ = dialog_registration(DialogReg::Follow);
+        }
+        FILE_DIALOGS_32.store(
+            rf_win::dialog_reg::is_enabled_32(rf_win::dialog_reg::CLASSES_32),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    });
 }
 
 fn file_dialogs_off_mark() -> Option<std::path::PathBuf> {
@@ -449,8 +482,35 @@ pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
         log::warn!("file dialogs: the registered DLL is gone; Windows' own dialog is back");
         changed = true;
     }
-    let mut keep: Vec<PathBuf> = reg::registered_paths(reg::CLASSES).iter().filter_map(|p| std::path::Path::new(p).parent().map(PathBuf::from)).collect();
+    // 32-bit (WOW64) companion DLL (`rustyfiles_dialog_x86.dll` under `WOW6432Node`):
+    // follows the main Open/Save switch whenever `file_dialogs_32bit` is on and the x86 DLL exists.
+    let want32 = WANT_DIALOGS_32.load(std::sync::atomic::Ordering::Relaxed);
+    let dll32 = if want32 && reg::is_enabled(reg::CLASSES) { dialog_copy_32(&root) } else { None };
+    if want32 && reg::is_enabled(reg::CLASSES) {
+        if let Some(ref d32) = dll32 {
+            if !reg::is_enabled_32(reg::CLASSES_32) {
+                if reg::enable_32(d32, reg::CLASSES_32).is_ok() {
+                    changed = true;
+                }
+            } else if reg::point_to_32(d32, reg::CLASSES_32) {
+                changed = true;
+            }
+        }
+    } else if reg::any_ours_32(reg::CLASSES_32) && reg::disable_32(reg::CLASSES_32).is_ok() {
+        changed = true;
+    }
+    if reg::drop_dangling_32(reg::CLASSES_32) {
+        log::warn!("file dialogs (32-bit): the registered x86 DLL is gone; Windows' own dialog is back");
+        changed = true;
+    }
+    FILE_DIALOGS_32.store(reg::is_enabled_32(reg::CLASSES_32), std::sync::atomic::Ordering::Relaxed);
+    let mut keep: Vec<PathBuf> = reg::registered_paths(reg::CLASSES)
+        .into_iter()
+        .chain(reg::registered_paths(reg::CLASSES_32))
+        .filter_map(|p| std::path::Path::new(&p).parent().map(PathBuf::from))
+        .collect();
     keep.extend(dll.as_deref().and_then(|d| std::path::Path::new(d).parent().map(PathBuf::from)));
+    keep.extend(dll32.as_deref().and_then(|d| std::path::Path::new(d).parent().map(PathBuf::from)));
     delete_old_copies(&root, &keep);
     if former.exists() {
         // (a packaged app may still name the DLL at the former stable path from its own hive: that one is kept, as new as ours)
@@ -592,6 +652,7 @@ fn store_leaves_something() -> bool {
     let autohide = crate::settings::path().and_then(|p| p.parent().map(|d| d.join(rf_win::taskbar_autohide::NOTE_FILE))).is_some_and(|n| n.exists());
     rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES)
         || rf_win::dialog_reg::any_ours(rf_win::dialog_reg::CLASSES)
+        || rf_win::dialog_reg::any_ours_32(rf_win::dialog_reg::CLASSES_32)
         || rf_win::dialogs::starts_with_windows()
         || autohide
         || helper
@@ -603,7 +664,15 @@ fn dialog_copy(root: &std::path::Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let src = exe.with_file_name(rf_win::dialog_reg::DLL_NAME);
     let exe_text = rf_win::package::launch_path(&exe).display().to_string();
-    stage_dialog_dll(root, &src, &exe_text)
+    stage_dialog_dll_named(root, &src, rf_win::dialog_reg::DLL_NAME, &exe_text)
+}
+
+/// Same staging for the optional 32-bit (`WOW64`) companion DLL (`rustyfiles_dialog_x86.dll`).
+fn dialog_copy_32(root: &std::path::Path) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let src = exe.with_file_name(rf_win::dialog_reg::DLL_NAME_32);
+    let exe_text = rf_win::package::launch_path(&exe).display().to_string();
+    stage_dialog_dll_named(root, &src, rf_win::dialog_reg::DLL_NAME_32, &exe_text)
 }
 
 fn files_identical(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -633,13 +702,13 @@ fn unique_retired_dir(root: &std::path::Path, len: u64, stamp: u64) -> PathBuf {
     base
 }
 
-fn stage_versioned_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &str, len: u64, stamp: u64) -> Option<String> {
+fn stage_versioned_dialog_dll(root: &std::path::Path, src: &std::path::Path, dll_name: &str, exe_text: &str, len: u64, stamp: u64) -> Option<String> {
     let dir = root.join(format!("{}-{len:x}-{stamp:x}", env!("CARGO_PKG_VERSION")));
-    let dst = dir.join(rf_win::dialog_reg::DLL_NAME);
+    let dst = dir.join(dll_name);
     if !dst.exists() {
         std::fs::create_dir_all(&dir).ok()?;
         grant_app_packages(&dir);
-        let part = dir.join("rustyfiles_dialog.dll.part");
+        let part = dir.join(format!("{dll_name}.part"));
         std::fs::copy(src, &part).ok()?;
         std::fs::rename(&part, &dst).ok()?;
     }
@@ -647,17 +716,22 @@ fn stage_versioned_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe
     Some(dst.display().to_string())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn stage_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &str) -> Option<String> {
+    stage_dialog_dll_named(root, src, rf_win::dialog_reg::DLL_NAME, exe_text)
+}
+
+fn stage_dialog_dll_named(root: &std::path::Path, src: &std::path::Path, dll_name: &str, exe_text: &str) -> Option<String> {
     let meta = std::fs::metadata(src).ok()?;
     let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let dst = root.join(rf_win::dialog_reg::DLL_NAME);
+    let dst = root.join(dll_name);
     let sidecar = root.join("rustyfiles-exe.txt");
 
     if !files_identical(src, &dst) {
         std::fs::create_dir_all(root).ok()?;
         // Grant on root itself so upgrades from versioned subfolders still let PickerHost/MSIX read the stable DLL.
         grant_app_packages(root);
-        let part = root.join("rustyfiles_dialog.dll.part");
+        let part = root.join(format!("{dll_name}.part"));
         std::fs::copy(src, &part).ok()?;
         let mut moved_old = None;
         if dst.exists() {
@@ -667,7 +741,7 @@ fn stage_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &st
             let retired = unique_retired_dir(root, old_len, old_stamp);
             if std::fs::create_dir_all(&retired).is_err() {
                 let _ = std::fs::remove_file(&part);
-                return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
+                return stage_versioned_dialog_dll(root, src, dll_name, exe_text, meta.len(), stamp);
             }
             let retired_sidecar = retired.join("rustyfiles-exe.txt");
             if sidecar.exists() {
@@ -675,11 +749,11 @@ fn stage_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &st
             } else {
                 let _ = std::fs::write(&retired_sidecar, exe_text);
             }
-            let retired_dll = retired.join(rf_win::dialog_reg::DLL_NAME);
+            let retired_dll = retired.join(dll_name);
             if std::fs::rename(&dst, &retired_dll).is_err() {
                 let _ = std::fs::remove_file(&part);
                 let _ = std::fs::remove_dir_all(&retired);
-                return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
+                return stage_versioned_dialog_dll(root, src, dll_name, exe_text, meta.len(), stamp);
             }
             moved_old = Some((retired, retired_dll));
         }
@@ -689,7 +763,7 @@ fn stage_dialog_dll(root: &std::path::Path, src: &std::path::Path, exe_text: &st
                 let _ = std::fs::rename(&retired_dll, &dst);
                 let _ = std::fs::remove_dir_all(&retired);
             }
-            return stage_versioned_dialog_dll(root, src, exe_text, meta.len(), stamp);
+            return stage_versioned_dialog_dll(root, src, dll_name, exe_text, meta.len(), stamp);
         }
     }
     write_exe_sidecar(&sidecar, exe_text);
@@ -1938,6 +2012,7 @@ pub fn main() {
             }
         }
         FILE_DIALOGS.store(rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES), std::sync::atomic::Ordering::Relaxed);
+        FILE_DIALOGS_32.store(rf_win::dialog_reg::is_enabled_32(rf_win::dialog_reg::CLASSES_32), std::sync::atomic::Ordering::Relaxed);
         DEFAULT_FM.store(
             rf_win::default_fm::is_enabled(rf_win::default_fm::CLASSES),
             std::sync::atomic::Ordering::Relaxed,

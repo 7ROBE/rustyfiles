@@ -27,6 +27,10 @@ pub enum ElevOp {
     Delete(Vec<PathBuf>),
     Copy(Vec<(PathBuf, PathBuf)>),
     Move(Vec<(PathBuf, PathBuf)>),
+    SetDacl { path: PathBuf, sddl: String, protected: bool },
+    TakeOwnership { path: PathBuf, owner_sid: String },
+    ShareAdd { path: PathBuf, name: String, remark: String, read_only: bool },
+    ShareDel { name: String },
 }
 
 /// Outcome of requesting an elevated file operation.

@@ -11,8 +11,8 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 
 ---
 
-## Progress Tracker (~94% Overall)
-- **File Explorer:** ~94% (fast listing, tabs/panes, **Zero-Explorer pure-Rust file operations engine: `fastcopy`/`fastdelete`/`fastrecycle` across NTFS/ReFS/FAT32/exFAT w/ auto-evict, scoped `rf-elevate` v11 protected-folder ops w/ UAC vs session-reuse choice, Explorer-free Recycle Bin cut/paste/drag/restore/delete/empty**, shellless same-folder copy, built-in 9-tab Properties, archives, DirectLook, HyperSearch + Command Palette, 64-bit Open/Save dialog)
+## Progress Tracker (~98% Overall)
+- **File Explorer:** ~98% (fast listing, tabs/panes, Zero-Explorer pure-Rust file operations engine + `rf-elevate` v12, shellless same-folder copy, **built-in 9-tab editable Properties — Security ACL/owner, SMB Sharing, Details/Rating/Remove personal properties, native HyperGlass Icon Picker**, archives, DirectLook, HyperSearch + Command Palette, **64-bit & 32-bit (`WOW6432Node`) Open/Save dialogs**)
 - **Desktop Shell:** ~90% (Desktop cover + shortcut/UAC/cloud overlays, Dock/Taskbar, Start menu, **Control Centre w/ Wi-Fi password prompt, Night Light warmth slider, inline Bluetooth pairing, Volume Mixer, DND, HyperGlass Project & HyperGlass Cast quick tiles**, Notification Center panel w/ inline image previews & action buttons, Native Fluent/HyperGlass Toast Banners & Tray Balloons, Tray host + AppBar server, Alt+Tab / Win+Tab switcher, Modern `Win+R`, `Win+P` Display Switcher flyout, **HyperGlass `Win+K` Cast flyout**, `Win+Arrows` Aero Snap, `Win+M`/`Win+Shift+M`, `Win+Ctrl+V`/`Win+Alt+D`, `Win+Shift+S` Snip & `Win+PrtScn`, Emoji/Clipboard panel w/ persistent Windows Clipboard History backend)
 
 ### Completed in This Fork
@@ -52,13 +52,13 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 - [x] **Explorer-Free Empty Recycle Bin:** Direct `$Recycle.Bin` purge (`empty_bin_dirs` / `empty_without_shell`) plus inline HyperGlass Dock confirmation and disabled-when-empty menu rows.
 - [x] **Zero-Refusal Delete-to-Bin (`Op::RecycleDelete`):** `Plan::Own` in `engine_guard` + `fastrecycle` covering NTFS, ReFS, FAT32, and exFAT with multi-drive grouping, auto-created `$Recycle.Bin`, and Settings-controlled oldest-item eviction (`recycle_auto_evict`).
 
-### Milestone 4 — 32-Bit Open/Save Dialogs (`WOW6432Node`) & Editable In-App Properties *(Next · Explorer +4%)*
-> **Already built:** 64-bit `rf-dialog` (`rustyfiles_dialog.dll`) + 9-tab `properties_view.rs` (General, Shortcut, Compatibility, Security, Details, Digital Signatures, Sharing, Customize, Hashes).
-- [ ] **32-Bit Open/Save Dialog Support (`WOW6432Node`):** Build 32-bit (`i686-pc-windows-msvc`) `rustyfiles_dialog_x86.dll` alongside 64-bit `rustyfiles_dialog.dll`, register it under `HKCU\Software\Classes\WOW6432Node\CLSID` in `rf-win/src/dialog_reg.rs`, and keep both synchronized during installs/updates.
-- [ ] **Editable NTFS Security / Permissions Tab:** Add/remove principals, edit Allow/Deny ACEs, toggle inheritance, and Take Ownership (`SetNamedSecurityInfoW` + `rf-elevate` when admin is required).
-- [ ] **Editable Details / Metadata Tab:** Edit common file properties (Title, Authors, Tags, Comments, Rating, media/EXIF metadata) natively in Rust without `SHObjectProperties`.
-- [ ] **Editable Sharing Tab:** Create/remove/configure SMB folder shares (`NetShareAdd` / `NetShareDel`).
-- [ ] **Native Icon Picker Dialog:** Built-in `.exe`/`.dll`/`.ico` resource icon browser for Shortcut and Folder Customize tabs (replacing Windows `PickIconDlg`).
+### Milestone 4 — 32-Bit Open/Save Dialogs (`WOW6432Node`) & Editable In-App Properties *(Completed · Explorer +4%)*
+> **Done:** Built 32-bit `i686-pc-windows-msvc` `rustyfiles_dialog_x86.dll` with undecorated COM exports (`exports_x86.def`) and `HKCU\Software\Classes\WOW6432Node` registration (`dialog_reg.rs`, `installer.rs`, `lib.rs`); upgraded `rf-elevate` (`HELPER_VERSION = 12`) with `SetDacl`, `TakeOwnership`, `ShareAdd`, and `ShareDel`; added pure-Rust NTFS ACL editor (`security.rs`), SMB folder sharing (`smb_share.rs`), extended Details metadata + star rating + personal property stripping (`props.rs`), pure-Rust `PrivateExtractIconsW` enumerator (`icon_extract.rs`), native HyperGlass Icon Picker (`icon_picker.rs`), and Settings switches (`file_dialogs_32bit`, `native_icon_picker`).
+- [x] **32-Bit Open/Save Dialog Support (`WOW6432Node`):** Build 32-bit (`i686-pc-windows-msvc`) `rustyfiles_dialog_x86.dll` alongside 64-bit `rustyfiles_dialog.dll`, register it under `HKCU\Software\Classes\WOW6432Node\CLSID` in `rf-win/src/dialog_reg.rs`, and keep both synchronized during installs/updates with Settings switch `file_dialogs_32bit`.
+- [x] **Editable NTFS Security / Permissions Tab:** Add/remove principals (with quick-add pills), click-to-toggle Allow/Deny ACEs, toggle inheritance, and Take Ownership (`SetNamedSecurityInfoW` + `rf-elevate` v12 when admin is required).
+- [x] **Editable Details / Metadata Tab:** Edit Title, Subject, 5-star Rating, Tags, Comments, Authors, Copyright, plus audio Artist/Album/Year and one-click "Remove personal properties" natively in Rust without `SHObjectProperties`.
+- [x] **Editable Sharing Tab:** Create/remove/configure SMB folder shares (`NetShareAdd` / `NetShareDel` + `rf-elevate` v12) with Read-only vs Read & Write choice and copyable UNC paths.
+- [x] **Native HyperGlass Icon Picker Dialog:** Built-in `.exe`/`.dll`/`.ico` resource icon browser (`icon_picker.rs`) for Shortcut, Web Shortcut, and Folder Customize tabs, with Settings switch `native_icon_picker` to revert to Windows `PickIconDlg` anytime.
 
 ### Milestone 5 — Virtual Desktops, True Task View (`Win+Tab`) & Hybrid Window Tiling Manager *(Shell +6%)*
 - [ ] **Virtual Desktops (`Win+Ctrl+D`, `Win+Ctrl+Left/Right`, `Win+Ctrl+F4`):**
