@@ -13,6 +13,7 @@
 //! PRIVACY: Notification titles, bodies, action arguments, and image paths belong to the user and
 //! are never written to logs (custom `Debug` prints only IDs and lengths).
 
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -86,6 +87,21 @@ impl fmt::Debug for RichToast {
             self.actions.len(),
             self.silent
         )
+    }
+}
+
+/// Rich per-toast extras (inline/hero preview image & inline action buttons) read from
+/// `wpndatabase.db` to enrich WinRT `UserNotificationListener` snapshots in the Notifications panel.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ToastExtras {
+    pub hero_image: Option<PathBuf>,
+    pub actions: Vec<ToastAction>,
+}
+
+impl fmt::Debug for ToastExtras {
+    /// Never prints local file paths, action labels, or launch arguments into logs.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ToastExtras {{ hero={}, actions={} }}", self.hero_image.is_some(), self.actions.len())
     }
 }
 
@@ -283,6 +299,55 @@ pub fn poll_since(since_id: u32) -> Option<PollResult> {
     poll_from_db(&db_path, since_id)
 }
 
+/// Maximum active toast rows scanned for inline preview images & actions when opening Notifications.
+const MAX_EXTRAS_ROWS: i64 = 200;
+
+/// Reads inline/hero preview image paths and action buttons for active toast rows in `db_path`
+/// in a single read-only query (< 1 ms, zero writes). Only returns entries that have a local
+/// existing preview image file or at least one inline action button.
+pub fn read_extras_from_db(db_path: &Path) -> HashMap<u32, ToastExtras> {
+    let mut out = HashMap::new();
+    let Some(db) = open_readonly(db_path) else {
+        return out;
+    };
+    const SQL: &[u8] = b"SELECT Id, Payload FROM Notification WHERE Type = 'toast' ORDER BY Id DESC LIMIT ?1\0";
+    let mut stmt = std::ptr::null_mut();
+    let rc = unsafe { (db.api.prepare_v2)(db.db, SQL.as_ptr() as *const c_char, -1, &mut stmt, std::ptr::null_mut()) };
+    let stmt_guard = StmtGuard { api: db.api, stmt };
+    if rc != SQLITE_OK || stmt_guard.stmt.is_null() {
+        return out;
+    }
+    unsafe {
+        if (db.api.bind_int64)(stmt_guard.stmt, 1, MAX_EXTRAS_ROWS) != SQLITE_OK {
+            return out;
+        }
+        while (db.api.step)(stmt_guard.stmt) == SQLITE_ROW {
+            let id = (db.api.column_int64)(stmt_guard.stmt, 0).max(0) as u32;
+            let payload_ptr = (db.api.column_blob)(stmt_guard.stmt, 1);
+            let payload_len = (db.api.column_bytes)(stmt_guard.stmt, 1);
+            if payload_ptr.is_null() || payload_len <= 0 {
+                continue;
+            }
+            let payload = std::slice::from_raw_parts(payload_ptr as *const u8, payload_len as usize);
+            if let Some(mut extras) = parse_toast_extras_xml(payload) {
+                extras.hero_image = extras.hero_image.filter(|p| p.is_file());
+                if extras.hero_image.is_some() || !extras.actions.is_empty() {
+                    out.insert(id, extras);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads inline preview images & action buttons from Windows' live `wpndatabase.db` (read-only).
+pub fn read_extras_map() -> HashMap<u32, ToastExtras> {
+    let Some(db_path) = notifications_dir().map(|d| d.join("wpndatabase.db")) else {
+        return HashMap::new();
+    };
+    read_extras_from_db(&db_path)
+}
+
 // ------------------------------------------------------------------ XML & metadata parsing (pure)
 
 fn parse_activation_type(raw: Option<&str>) -> ActivationType {
@@ -403,6 +468,70 @@ fn registry_aumid_display_name(app_id: &str) -> Option<String> {
     };
     read_from(windows_registry::CURRENT_USER, r"Software\Classes\AppUserModelId")
         .or_else(|| read_from(windows_registry::LOCAL_MACHINE, r"SOFTWARE\Classes\AppUserModelId"))
+}
+
+/// Extracts only the local hero/inline image path and inline action buttons from a raw toast XML
+/// payload (used to enrich `UserNotificationListener` items in the Notifications panel).
+pub fn parse_toast_extras_xml(payload: &[u8]) -> Option<ToastExtras> {
+    let end = payload.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let text = std::str::from_utf8(&payload[..end]).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+    if text.is_empty() {
+        return None;
+    }
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let root = doc.root_element();
+    if !root.has_tag_name("toast") {
+        return None;
+    }
+    let mut hero_image = None;
+    if let Some(visual) = root.children().find(|n| n.is_element() && n.has_tag_name("visual")) {
+        let bindings: Vec<_> = visual.children().filter(|n| n.is_element() && n.has_tag_name("binding")).collect();
+        let binding = bindings
+            .iter()
+            .copied()
+            .find(|b| b.attribute("template").is_some_and(|t| t.eq_ignore_ascii_case("ToastGeneric")))
+            .or_else(|| bindings.first().copied());
+        if let Some(binding) = binding {
+            for node in binding.descendants().filter(|n| n.is_element() && n.has_tag_name("image")) {
+                if node.attribute("placement").is_some_and(|p| p.trim().eq_ignore_ascii_case("appLogoOverride")) {
+                    continue;
+                }
+                if let Some(src) = node.attribute("src")
+                    && let Some(path) = parse_local_image_src(src)
+                {
+                    hero_image = Some(path);
+                    break;
+                }
+            }
+        }
+    }
+    let mut actions = Vec::new();
+    if let Some(actions_el) = root.children().find(|n| n.is_element() && n.has_tag_name("actions")) {
+        for act in actions_el.children().filter(|n| n.is_element() && n.has_tag_name("action")) {
+            if actions.len() >= MAX_ACTIONS {
+                break;
+            }
+            if act.attribute("placement").is_some_and(|p| p.eq_ignore_ascii_case("contextMenu")) {
+                continue;
+            }
+            let content = act.attribute("content").unwrap_or_default().trim();
+            if content.is_empty() || super::restext::is_reference(content) {
+                continue;
+            }
+            let arguments = act.attribute("arguments").unwrap_or_default().to_string();
+            let activation_type = parse_activation_type(act.attribute("activationType"));
+            if activation_type == ActivationType::System && arguments.eq_ignore_ascii_case("dismiss") {
+                continue;
+            }
+            actions.push(ToastAction {
+                content: content.chars().take(40).collect(),
+                arguments,
+                activation_type,
+            });
+        }
+    }
+    (hero_image.is_some() || !actions.is_empty()).then_some(ToastExtras { hero_image, actions })
 }
 
 /// Parses a raw UTF-8 toast XML payload stored in `wpndatabase.db` into a [`RichToast`].
@@ -661,5 +790,14 @@ mod tests {
         // Polling again at max_id returns empty arrived list immediately.
         let res2 = poll_from_db(&db_path, 13).expect("second poll");
         assert!(res2.arrived.is_empty());
+
+        // Extras XML parsing extracts hero image and actions while ignoring appLogoOverride & dismiss.
+        let xml = br#"<toast><visual><binding template="ToastGeneric"><text>Snip</text><image placement="appLogoOverride" src="file:///C:/Icons/a.png"/><image src="file:///C:/Temp/shot.png"/></binding></visual><actions><action activationType="protocol" arguments="app:open" content="Open"/><action activationType="system" arguments="dismiss" content="Dismiss"/></actions></toast>"#;
+        let extras = super::parse_toast_extras_xml(xml).expect("extras parsed");
+        assert_eq!(extras.hero_image, Some(PathBuf::from(r"C:\Temp\shot.png")));
+        assert_eq!(extras.actions.len(), 1);
+        assert_eq!(extras.actions[0].content, "Open");
+        let dbg = format!("{extras:?}");
+        assert!(!dbg.contains("shot.png") && !dbg.contains("Open"), "privacy: {dbg}");
     }
 }

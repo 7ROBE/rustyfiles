@@ -320,7 +320,7 @@ fn read(listener: Option<&UserNotificationListener>) -> Option<Snapshot> {
     let n = list.Size().unwrap_or(0);
     let items: Vec<UserNotification> = (0..n).filter_map(|i| list.GetAt(i).ok()).collect();
     let workers = super::read_worker_count(items.len());
-    let toasts = if workers <= 1 {
+    let mut toasts: Vec<Toast> = if workers <= 1 {
         items.iter().filter_map(read_toast).collect()
     } else {
         // Fan out per-item WinRT metadata reads (notably `AppInfo`) across bounded MTA threads (issue 5190).
@@ -344,6 +344,17 @@ fn read(listener: Option<&UserNotificationListener>) -> Option<Snapshot> {
             out
         })
     };
+    // Enrich WinRT notifications with local inline/hero preview images & action buttons from
+    // `wpndatabase.db` (read-only, <1 ms), which `UserNotificationListener` does not expose.
+    if !toasts.is_empty() {
+        let mut extras = super::db::read_extras_map();
+        for t in &mut toasts {
+            if let Some(ex) = extras.remove(&t.id) {
+                t.hero_image = ex.hero_image;
+                t.actions = ex.actions;
+            }
+        }
+    }
     Some(Snapshot { access, toasts, remove_refused: false })
 }
 
@@ -379,7 +390,7 @@ fn read_toast(n: &UserNotification) -> Option<Toast> {
         })
         .unwrap_or_default();
     let (title, body) = super::toast_texts(texts)?;
-    Some(Toast { id, app_id, app, title, body, created })
+    Some(Toast { id, app_id, app, title, body, created, hero_image: None, actions: Vec::new() })
 }
 
 /// Whether a toast has at least one readable text element after trimming and `ms-resource:` lookup (issue 5189).

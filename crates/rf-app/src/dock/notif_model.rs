@@ -23,6 +23,12 @@ pub const GROUP_H: f32 = 32.0;
 /// up to three lines of text (16 each). It was 84, a row of three lines did not fit, and even one notification scrolled (Discord,
 /// 2026-11-23: "even with a single notification I have to scroll").
 pub const ITEM_H: f32 = 92.0;
+/// Inline preview image height inside a notification card (logical px).
+pub const PREVIEW_H: f32 = 136.0;
+/// Extra vertical space added to a notification row that carries an inline preview image.
+pub const PREVIEW_EXTRA_H: f32 = 144.0;
+/// Extra vertical space added to a notification row that carries inline action buttons.
+pub const ACTIONS_EXTRA_H: f32 = 36.0;
 /// The space between the header and the list, and between the rows of the list.
 pub const GAP: f32 = 4.0;
 const MIN_H: f32 = 190.0;
@@ -104,7 +110,7 @@ pub enum Content {
     NoAccess,
     /// "Bildirim yok".
     Empty,
-    List { groups: usize, items: usize },
+    List { groups: usize, items: usize, previews: usize, action_rows: usize },
 }
 
 /// The window's height for what it shows: the header, the content as estimated, the padding; held between a small and a large size
@@ -114,16 +120,20 @@ pub fn height(c: Content) -> f32 {
         Content::Loading { items: 0 } | Content::Empty => 96.0,
         Content::NoAccess => 120.0,
         // (a guess of two notifications to a program, until the list has come)
-        Content::Loading { items } => list(items.div_ceil(2), items),
-        Content::List { groups, items } => list(groups, items),
+        Content::Loading { items } => list(items.div_ceil(2), items, 0, 0),
+        Content::List { groups, items, previews, action_rows } => list(groups, items, previews, action_rows),
     };
     (HEADER_H + GAP + body + 2.0 * PAD).clamp(MIN_H, MAX_H)
 }
 
-/// The list's height: the headings, the rows and the gaps between them all.
-fn list(groups: usize, items: usize) -> f32 {
+/// The list's height: the headings, the rows, inline previews/actions, and the gaps between them all.
+fn list(groups: usize, items: usize, previews: usize, action_rows: usize) -> f32 {
     let rows = groups + items;
-    groups as f32 * GROUP_H + items as f32 * ITEM_H + rows.saturating_sub(1) as f32 * GAP
+    groups as f32 * GROUP_H
+        + items as f32 * ITEM_H
+        + previews as f32 * PREVIEW_EXTRA_H
+        + action_rows as f32 * ACTIONS_EXTRA_H
+        + rows.saturating_sub(1) as f32 * GAP
 }
 
 // ------------------------------------------------------------------ words
@@ -232,7 +242,7 @@ mod tests {
     const EN: Words = Words { tr: tr_en, pct: |p| format!("{p}%") };
 
     fn toast(id: u32, app_id: &str, created: i64) -> Toast {
-        Toast { id, app_id: app_id.into(), app: app_id.into(), title: String::new(), body: String::new(), created }
+        Toast { id, app_id: app_id.into(), app: app_id.into(), title: String::new(), body: String::new(), created, hero_image: None, actions: Vec::new() }
     }
 
     #[test]
@@ -273,14 +283,15 @@ mod tests {
         assert_eq!(h(Content::Empty), h(Content::Loading { items: 0 }));
         assert!(h(Content::Empty) >= MIN_H);
         assert!(h(Content::NoAccess) >= h(Content::Empty));
-        assert!(h(Content::List { groups: 1, items: 1 }) > h(Content::Empty) - 1.0);
-        assert!(h(Content::List { groups: 2, items: 3 }) > h(Content::List { groups: 1, items: 1 }));
-        assert_eq!(h(Content::List { groups: 30, items: 90 }), MAX_H, "a long list scrolls inside the largest panel");
+        assert!(h(Content::List { groups: 1, items: 1, previews: 0, action_rows: 0 }) > h(Content::Empty) - 1.0);
+        assert!(h(Content::List { groups: 2, items: 3, previews: 0, action_rows: 0 }) > h(Content::List { groups: 1, items: 1, previews: 0, action_rows: 0 }));
+        assert!(h(Content::List { groups: 1, items: 1, previews: 1, action_rows: 0 }) > h(Content::List { groups: 1, items: 1, previews: 0, action_rows: 0 }));
+        assert_eq!(h(Content::List { groups: 30, items: 90, previews: 5, action_rows: 5 }), MAX_H, "a long list scrolls inside the largest panel");
         // the guess before the first reading is a list of that many
-        assert_eq!(h(Content::Loading { items: 4 }), h(Content::List { groups: 2, items: 4 }));
-        assert!(h(Content::List { groups: 3, items: 6 }) <= MAX_H);
+        assert_eq!(h(Content::Loading { items: 4 }), h(Content::List { groups: 2, items: 4, previews: 0, action_rows: 0 }));
+        assert!(h(Content::List { groups: 3, items: 6, previews: 0, action_rows: 0 }) <= MAX_H);
         // one notification of three lines fits without scrolling: header, gap, heading, gap, the row, the padding
-        assert!(h(Content::List { groups: 1, items: 1 }) >= HEADER_H + GAP + GROUP_H + GAP + (16.0 + 4.0 + 20.0 + 2.0 + 3.0 * 16.0) + 2.0 * PAD);
+        assert!(h(Content::List { groups: 1, items: 1, previews: 0, action_rows: 0 }) >= HEADER_H + GAP + GROUP_H + GAP + (16.0 + 4.0 + 20.0 + 2.0 + 3.0 * 16.0) + 2.0 * PAD);
     }
 
     #[test]

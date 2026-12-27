@@ -28,7 +28,8 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -64,6 +65,38 @@ const X_SIZE: f32 = 28.0;
 /// How often the ages ("5 dk") are written again while the panel is open (they change at most once a minute).
 const AGE_EVERY: Duration = Duration::from_secs(20);
 
+/// Maximum bytes read for a local notification inline preview image (8 MB safety guard).
+const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Decodes a local inline/hero notification preview off the UI thread and converts RGBA -> BGRA.
+fn load_preview_image(path: &Path) -> Option<Arc<RenderImage>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PREVIEW_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    let resized = if decoded.width() > 680 || decoded.height() > 300 {
+        decoded.resize(680, 300, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut raw = rgba.into_raw();
+    for px in raw.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let img = image::RgbaImage::from_raw(w, h, raw)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
+}
+
+enum PreviewSlot {
+    Loading(PathBuf),
+    Ready(PathBuf, Arc<RenderImage>),
+    Failed(PathBuf),
+}
+
 /// Cache key for a notification app icon at a given physical pixel size.
 fn icon_key(app_id: &str, px_size: u32) -> String {
     format!("n:{app_id}@{px_size}")
@@ -92,6 +125,8 @@ pub struct NotifView {
     cursor: Option<u32>,
     scroll: ScrollHandle,
     icons: IconCache,
+    /// Inline preview images decoded lazily while the panel is open (retired completely on hide).
+    previews: HashMap<u32, PreviewSlot>,
     /// The user's date pattern and AM / PM words, for the date of an old notification.
     date_pattern: String,
     am: String,
@@ -137,6 +172,7 @@ impl NotifView {
             cursor: None,
             scroll: ScrollHandle::new(),
             icons: IconCache::default(),
+            previews: HashMap::new(),
             date_pattern: "dd.MM.yyyy".into(),
             am: "AM".into(),
             pm: "PM".into(),
@@ -160,7 +196,12 @@ impl NotifView {
             None => Content::Loading { items: notif_state::last_count(cx) },
             Some(s) if !s.access.may_read() => Content::NoAccess,
             Some(s) if s.toasts.is_empty() => Content::Empty,
-            Some(s) => Content::List { groups: self.groups.len(), items: s.toasts.len() },
+            Some(s) => Content::List {
+                groups: self.groups.len(),
+                items: s.toasts.len(),
+                previews: s.toasts.iter().filter(|t| t.hero_image.is_some()).count(),
+                action_rows: s.toasts.iter().filter(|t| !t.actions.is_empty()).count(),
+            },
         }
     }
 
@@ -271,7 +312,12 @@ impl NotifView {
         self.mute_busy = false;
         self.mute_gen = self.mute_gen.wrapping_add(1);
         // keep only active groups' icons at the current scale (capped) and retire evicted pictures from GPUI's atlas
-        let evicted = self.icons.prune_returning(MAX_ICONS, |k| keep.contains(k));
+        let mut evicted = self.icons.prune_returning(MAX_ICONS, |k| keep.contains(k));
+        for (_, slot) in self.previews.drain() {
+            if let PreviewSlot::Ready(_, img) = slot {
+                evicted.push(img);
+            }
+        }
         super::tray_strip::retire(evicted, cx);
         notif_state::panel_open(false, cx);
         cx.notify();
@@ -324,6 +370,17 @@ impl NotifView {
         notif_state::told_by_panel_with_ids(snap.access, snap.toasts.len(), seen_ids, cx);
         // (a notification that left and is no longer listed is done with)
         self.leaving.retain(|(id, _, _)| snap.toasts.iter().any(|t| t.id == *id));
+        let mut evicted_previews = Vec::new();
+        self.previews.retain(|id, slot| {
+            let keep = snap.toasts.iter().any(|t| t.id == *id && t.hero_image.is_some());
+            if !keep && let PreviewSlot::Ready(_, img) = slot {
+                evicted_previews.push(img.clone());
+            }
+            keep
+        });
+        if !evicted_previews.is_empty() {
+            super::tray_strip::retire(evicted_previews, cx);
+        }
         self.groups = groups;
         self.order = order;
         self.snapshot = Some(snap);
@@ -373,6 +430,62 @@ impl NotifView {
             })
             .detach();
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
+    }
+
+    fn invoke_action(&mut self, id: u32, action: rf_win::toasts::db::ToastAction, cx: &mut Context<Self>) {
+        if !self.live_now() || self.is_leaving(id) {
+            return;
+        }
+        let Some(t) = self.snapshot.as_ref().and_then(|s| s.toasts.iter().find(|t| t.id == id)) else { return };
+        let app_id = t.app_id.clone();
+        let remove_after = self.can_remove();
+        self.closing = true;
+        cx.background_executor()
+            .spawn(async move {
+                let ran = rf_win::toasts::activate::activate_toast_action(&app_id, &action.arguments, action.activation_type);
+                if !ran {
+                    let _ = rf_win::toasts::activate::activate_toast(id, &app_id);
+                }
+                if remove_after {
+                    rf_win::toasts::listener::remove_one(id);
+                }
+            })
+            .detach();
+        cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
+    }
+
+    fn preview_image(&mut self, id: u32, path: &Path, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        match self.previews.get(&id) {
+            Some(PreviewSlot::Ready(p, img)) if p == path => return Some(img.clone()),
+            Some(PreviewSlot::Loading(p) | PreviewSlot::Failed(p)) if p == path => return None,
+            _ => {}
+        }
+        let path_buf = path.to_path_buf();
+        if let Some(PreviewSlot::Ready(_, old)) = self.previews.insert(id, PreviewSlot::Loading(path_buf.clone())) {
+            super::tray_strip::retire(vec![old], cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let p_bg = path_buf.clone();
+            let loaded = cx.background_executor().spawn(async move { load_preview_image(&p_bg) }).await;
+            let _ = this.update(cx, |me, cx| {
+                if !me.shown {
+                    if let Some(img) = loaded {
+                        super::tray_strip::retire(vec![img], cx);
+                    }
+                    return;
+                }
+                let next = match loaded {
+                    Some(img) => PreviewSlot::Ready(path_buf.clone(), img),
+                    None => PreviewSlot::Failed(path_buf.clone()),
+                };
+                if let Some(PreviewSlot::Ready(_, old)) = me.previews.insert(id, next) {
+                    super::tray_strip::retire(vec![old], cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        None
     }
 
     fn remove(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -549,7 +662,7 @@ impl NotifView {
 
     /// `removable` comes from the snapshot being drawn (which `render` has taken out of `self` for the drawing: asking `self` here would
     /// always say no and the x would never be drawn).
-    fn render_item(&self, t: &Toast, removable: bool, (now, today): (i64, i64), look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
+    fn render_item(&mut self, t: &Toast, removable: bool, (now, today): (i64, i64), look: &Look, words: Words, cx: &mut Context<Self>) -> AnyElement {
         let id = t.id;
         let selected = self.cursor == Some(id);
         let (hover, pressed, ring) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla(), look.accent);
@@ -564,8 +677,15 @@ impl NotifView {
                 this.remove(id, cx);
             }));
         let body = toasts::body_lines(&t.body);
+        let has_preview = t.hero_image.is_some();
+        let preview_img = t.hero_image.as_deref().and_then(|p| self.preview_image(id, p, cx));
+        let preview_well = if look.dark { hsla(0.0, 0.0, 0.0, 0.28) } else { hsla(0.0, 0.0, 0.0, 0.06) };
+        let preview_border = if look.dark { hsla(0.0, 0.0, 1.0, 0.10) } else { hsla(0.0, 0.0, 0.0, 0.09) };
+        let action_bg = if look.dark { hsla(0.0, 0.0, 1.0, 0.08) } else { hsla(0.0, 0.0, 0.0, 0.06) };
+        let action_hover = if look.dark { hsla(0.0, 0.0, 1.0, 0.14) } else { hsla(0.0, 0.0, 0.0, 0.10) };
+        let actions = t.actions.clone();
         let (alpha, slide, _, _) = self.leave_state(id, Instant::now());
-        h_flex()
+        v_flex()
             .id(("notif", id as usize))
             .group("notif-row")
             .w_full()
@@ -574,8 +694,6 @@ impl NotifView {
             .when(alpha < 1.0 || slide > 0.0, |d| d.relative().left(px(slide)).opacity(alpha))
             .px(px(10.))
             .py(px(8.))
-            .gap(px(8.))
-            .items_start()
             .rounded(px(10.))
             .border_2()
             .border_color(if selected { ring } else { transparent_black() })
@@ -584,20 +702,80 @@ impl NotifView {
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.))
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .items_start()
                     .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .items_baseline()
-                            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(t.title.clone()))
-                            .child(div().flex_shrink_0().text_xs().text_color(secondary).child(when)),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .gap(px(8.))
+                                    .items_baseline()
+                                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(t.title.clone()))
+                                    .child(div().flex_shrink_0().text_xs().text_color(secondary).child(when)),
+                            )
+                            .when(!body.is_empty(), |d| d.child(div().w_full().line_clamp(3).text_ellipsis().text_xs().text_color(secondary).child(body))),
                     )
-                    .when(!body.is_empty(), |d| d.child(div().w_full().line_clamp(3).text_ellipsis().text_xs().text_color(secondary).child(body))),
+                    .when(removable, |d| d.child(div().flex_shrink_0().opacity(if selected { 1.0 } else { 0.0 }).group_hover("notif-row", |s| s.opacity(1.0)).child(x))),
             )
-            .when(removable, |d| d.child(div().flex_shrink_0().opacity(if selected { 1.0 } else { 0.0 }).group_hover("notif-row", |s| s.opacity(1.0)).child(x)))
+            .when(has_preview, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .h(px(notif_model::PREVIEW_H))
+                        .mt(px(8.))
+                        .rounded(px(7.))
+                        .bg(preview_well)
+                        .border_1()
+                        .border_color(preview_border)
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(preview_img, |box_d, im| {
+                            box_d.child(gpui::img(im).size_full().object_fit(ObjectFit::Contain))
+                        }),
+                )
+            })
+            .when(!actions.is_empty(), |d| {
+                d.child(
+                    h_flex()
+                        .w_full()
+                        .mt(px(8.))
+                        .gap(px(6.))
+                        .children(actions.into_iter().enumerate().map(|(ai, act)| {
+                            let label = act.content.clone();
+                            div()
+                                .id(("notif-act", id as usize * 8 + ai))
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .bg(action_bg)
+                                .border_1()
+                                .border_color(preview_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .hover(move |s| s.bg(action_hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.invoke_action(id, act.clone(), cx);
+                                }))
+                                .child(label)
+                        })),
+                )
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.open_app(id, cx)))
             .into_any_element()
     }

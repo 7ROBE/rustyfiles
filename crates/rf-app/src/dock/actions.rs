@@ -64,11 +64,12 @@ pub fn open_place(place: Place) {
     }
 }
 
-/// The Dock's Recycle Bin menu: Windows empties the bin after its own question (discussion 1439). Off the interface thread.
+/// The Dock's Recycle Bin menu: empties the bin silently after our own HyperGlass confirmation
+/// in `island_menu.rs` (avoiding Windows' legacy white Win32 `SHEmptyRecycleBinW` dialog). Off the interface thread.
 pub fn empty_bin() {
     std::thread::spawn(|| {
         rf_win::shell::ensure_com();
-        if let Err(e) = rf_win::recycle::empty(true) {
+        if let Err(e) = rf_win::recycle::empty(false) {
             log::warn!("dock: empty the Recycle Bin: {e:#}");
         }
     });

@@ -615,6 +615,11 @@ pub struct MenuView {
     hot: Option<Row>,
     /// The IME's rows' window, mode and settings (`ImeMenu`), while the menu is the IME mode button's or the input language's list.
     ime: Option<ImeMenu>,
+    /// Inline HyperGlass confirmation shown after clicking "Empty the Recycle Bin" (replaces Windows' white Win32 dialog).
+    confirm_empty_bin: bool,
+    confirm_yes: bool,
+    confirm_count: Option<u64>,
+    confirm_gen: u64,
 }
 
 impl MenuView {
@@ -631,6 +636,10 @@ impl MenuView {
             items: Vec::new(),
             hot: None,
             ime: None,
+            confirm_empty_bin: false,
+            confirm_yes: false,
+            confirm_count: None,
+            confirm_gen: 0,
         }
     }
 
@@ -640,6 +649,10 @@ impl MenuView {
         self.ime = ime;
         self.island = island;
         self.hot = None;
+        self.confirm_empty_bin = false;
+        self.confirm_yes = false;
+        self.confirm_count = None;
+        self.confirm_gen = self.confirm_gen.wrapping_add(1);
         self.shown = true;
         self.closing = false;
         self.anim = Some((Instant::now(), true));
@@ -670,6 +683,10 @@ impl MenuView {
         self.items.clear();
         self.retire_ime(cx);
         self.hot = None;
+        self.confirm_empty_bin = false;
+        self.confirm_yes = false;
+        self.confirm_count = None;
+        self.confirm_gen = self.confirm_gen.wrapping_add(1);
         cx.notify();
     }
 
@@ -747,9 +764,24 @@ impl MenuView {
             }
             Row::RestoreLastDeleted => super::actions::restore_last_deleted(),
             Row::EmptyBin => {
-                // (Windows' question comes to the front)
-                rf_win::look::win::allow_any_foreground();
-                super::actions::empty_bin();
+                // Flip into our inline HyperGlass confirmation instead of popping Windows' white Win32 dialog.
+                self.confirm_empty_bin = true;
+                self.confirm_yes = false;
+                self.confirm_count = None;
+                self.confirm_gen = self.confirm_gen.wrapping_add(1);
+                let g = self.confirm_gen;
+                cx.spawn(async move |this, cx| {
+                    let count = cx.background_executor().spawn(async { rf_win::recycle::info().ok().map(|(n, _)| n) }).await;
+                    let _ = this.update(cx, |me, cx| {
+                        if me.confirm_empty_bin && me.confirm_gen == g {
+                            me.confirm_count = count;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
             }
             Row::OpenDownloads => {
                 rf_win::look::win::allow_any_foreground();
@@ -812,8 +844,35 @@ impl MenuView {
         cx.defer(|cx| close(CloseCause::Chosen, cx));
     }
 
+    fn answer_empty_bin(&mut self, yes: bool, cx: &mut Context<Self>) {
+        if !self.live() || !self.confirm_empty_bin {
+            return;
+        }
+        self.confirm_empty_bin = false;
+        self.confirm_yes = false;
+        self.confirm_count = None;
+        if yes {
+            super::actions::empty_bin();
+            self.closing = true;
+            cx.defer(|cx| close(CloseCause::Chosen, cx));
+        }
+        cx.notify();
+    }
+
     fn key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
         if !self.live() {
+            return;
+        }
+        if self.confirm_empty_bin {
+            match key {
+                "escape" => self.answer_empty_bin(false, cx),
+                "left" | "right" | "up" | "down" | "tab" => {
+                    self.confirm_yes = !self.confirm_yes;
+                    cx.notify();
+                }
+                "enter" | "space" => self.answer_empty_bin(self.confirm_yes, cx),
+                _ => {}
+            }
             return;
         }
         match key {
@@ -931,9 +990,89 @@ impl Render for MenuView {
         if !frame.done {
             window.request_animation_frame();
         }
-        let (hover, text, secondary, line) = (pal.hover_fill().hsla(), pal.text().hsla(), pal.text_secondary().hsla(), pal.separator().hsla());
+        let (hover, pressed, field, text, secondary, line) = (
+            pal.hover_fill().hsla(),
+            pal.pressed_fill().hsla(),
+            pal.field_fill().hsla(),
+            pal.text().hsla(),
+            pal.text_secondary().hsla(),
+            pal.separator().hsla(),
+        );
         let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
-        let mut column = v_flex().size_full().p(px(PAD)).opacity(frame.opacity).mt(px(frame.drop_px));
+        let danger = crate::theme::Palette::for_window(window).danger;
+
+        let body: AnyElement = if self.confirm_empty_bin {
+            let yes_on = self.confirm_yes;
+            let count_tag = self.confirm_count.filter(|&n| n > 0).map(|n| crate::i18n::items(n as usize));
+            let danger_bg = Hsla { a: if dark { 0.28 } else { 0.18 }, ..danger };
+            let danger_hot = Hsla { a: if dark { 0.42 } else { 0.28 }, ..danger };
+            let cancel_btn = div()
+                .id("island-empty-cancel")
+                .flex_1()
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(crate::theme::RADIUS_SM)
+                .bg(if !yes_on { pressed } else { field })
+                .cursor_pointer()
+                .hover(move |s| s.bg(pressed))
+                .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                    if *on && this.confirm_yes {
+                        this.confirm_yes = false;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.answer_empty_bin(false, cx)))
+                .child(t!("İptal"));
+            let empty_btn = div()
+                .id("island-empty-yes")
+                .flex_1()
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(crate::theme::RADIUS_SM)
+                .bg(if yes_on { danger_hot } else { danger_bg })
+                .text_color(danger)
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(move |s| s.bg(danger_hot))
+                .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                    if *on && !this.confirm_yes {
+                        this.confirm_yes = true;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.answer_empty_bin(true, cx)))
+                .child(t!("Boşalt"));
+            v_flex()
+                .size_full()
+                .p(px(14.))
+                .gap(px(8.))
+                .justify_center()
+                .opacity(frame.opacity)
+                .mt(px(frame.drop_px))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(Icon::new(L::Trash).size(icon::MD).text_color(danger))
+                        .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Geri Dönüşüm Kutusu boşaltılsın mı?")))
+                        .when_some(count_tag, |d, tag| {
+                            d.child(div().px(px(6.)).py(px(1.)).rounded(px(99.)).bg(field).text_size(px(11.)).text_color(secondary).child(tag))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(secondary)
+                        .child(t!("Kutudaki tüm öğeler kalıcı olarak silinecek. Bu geri alınamaz.")),
+                )
+                .child(h_flex().gap(px(8.)).mt(px(4.)).child(cancel_btn).child(empty_btn))
+                .into_any_element()
+        } else {
+            let mut column = v_flex().size_full().p(px(PAD)).opacity(frame.opacity).mt(px(frame.drop_px));
         for item in self.items.clone() {
             column = column.child(match item {
                 // (an input method, as a row of Windows' own list: its icon, or the language's short name for a keyboard layout; the
@@ -1049,7 +1188,9 @@ impl Render for MenuView {
                     .child(div().h(px(1.)).w_full().bg(line))
                     .into_any_element(),
             });
-        }
+            }
+            column.into_any_element()
+        };
         let font = host::dock_font(cx);
         div()
             .id("island-menu")
@@ -1062,12 +1203,12 @@ impl Render for MenuView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let key = ev.keystroke.key.as_str();
-                if matches!(key, "escape" | "enter" | "space" | "down" | "up" | "tab" | "home" | "end") {
+                if matches!(key, "escape" | "enter" | "space" | "down" | "up" | "left" | "right" | "tab" | "home" | "end") {
                     cx.stop_propagation();
                     this.key(key, ev.keystroke.modifiers.shift, cx);
                 }
             }))
-            .child(column)
+            .child(body)
             .into_any_element()
     }
 }
