@@ -51,6 +51,8 @@ pub struct Layout {
     row_h: i32,
     /// The number of cards in the last row (1..=cols).
     last_row: usize,
+    /// Horizontal centering offset (device px) when the window is widened beyond the card grid (e.g., Task View desktop strip).
+    extra_x: i32,
 }
 
 fn columns_for(n: usize, avail_w: f32, card_w: f32) -> usize {
@@ -114,17 +116,30 @@ pub fn plan(n: usize, work: Rect, scale: f32) -> Layout {
         thumb_h: px(THUMB_H * factor, scale),
         row_h: px(ROW_H * factor, scale),
         last_row,
+        extra_x: 0,
     }
 }
 
 impl Layout {
+    /// Widens/extends the panel window to accommodate a bottom strip (such as Task View's virtual
+    /// desktop strip) while re-centering the card grid horizontally and keeping all coordinates consistent.
+    pub fn extend_for_strip(&mut self, min_w: i32, strip_h: i32, work: Rect) {
+        let orig_w = self.window.width();
+        let target_w = orig_w.max(min_w).min(work.width());
+        let target_h = (self.window.height() + strip_h).min(work.height());
+        self.extra_x = (target_w - orig_w).max(0) / 2;
+        let left = work.left + (work.width() - target_w) / 2;
+        let top = work.top + (work.height() - target_h) / 2;
+        self.window = Rect::new(left, top, left + target_w, top + target_h);
+    }
+
     /// Card `i`'s rectangle in the panel's client coordinates (device px).
     pub fn card(&self, i: usize) -> Rect {
         let (row, col) = (i / self.cols, i % self.cols);
         let in_row = if row + 1 == self.rows { self.last_row } else { self.cols };
         // a row that is not full is centred
         let shift = (self.cols - in_row) as i32 * (self.card_w + self.gap) / 2;
-        let x = self.pad + shift + col as i32 * (self.card_w + self.gap);
+        let x = self.pad + self.extra_x + shift + col as i32 * (self.card_w + self.gap);
         let y = self.pad + row as i32 * (self.card_h + self.gap);
         Rect::from_xywh(x, y, self.card_w, self.card_h)
     }
@@ -327,5 +342,18 @@ mod tests {
         assert_eq!((r.left + r.right) / 2, (b.left + b.right) / 2);
         // nothing known: the whole box
         assert_eq!(fit_picture((0, 0), b), b);
+    }
+
+    #[test]
+    fn extend_for_strip_centers_single_card_and_reserves_strip_height() {
+        let mut l = plan(1, FHD, 1.0);
+        let orig_h = l.window.height();
+        l.extend_for_strip(420, 58, FHD);
+        assert_eq!(l.window.width(), 420);
+        assert_eq!(l.window.height(), orig_h + 58);
+        let c0 = l.card(0);
+        let left_space = c0.left;
+        let right_space = l.window.width() - c0.right;
+        assert!((left_space - right_space).abs() <= 1, "single card must stay centered: {left_space} vs {right_space}");
     }
 }

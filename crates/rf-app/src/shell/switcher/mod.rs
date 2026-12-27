@@ -181,7 +181,8 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     session.fit(&plan);
     let show_desktop_strip = req.trigger == SwitcherTrigger::TaskView && vdesktop_on && rf_win::vdesktop::is_enabled();
     if show_desktop_strip {
-        view::extend_window_for_strip(&mut plan, mon.work);
+        let desktop_count = rf_win::vdesktop::summaries(session.items().len()).len();
+        view::extend_window_for_strip(&mut plan, mon.work, desktop_count);
     }
     let dark = rf_win::accent::system_is_dark();
 

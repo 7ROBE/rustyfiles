@@ -68,16 +68,13 @@ fn to_image(b: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
 pub(super) const DESKTOP_STRIP_H: f32 = 58.0;
 const DESKTOP_STRIP_MIN_W: f32 = 420.0;
 
-/// Extends `plan.window` vertically (and widens if empty) to host the Task View Desktop Strip
-/// without altering any card or DWM thumbnail rectangle. Pure.
-pub(super) fn extend_window_for_strip(plan: &mut Layout, work: rf_win::dock::Rect) {
+/// Extends `plan.window` vertically (and widens if needed for the desktop pills) to host the
+/// Task View Desktop Strip while keeping single-card grids dead-centered horizontally. Pure.
+pub(super) fn extend_window_for_strip(plan: &mut Layout, work: rf_win::dock::Rect, desktop_count: usize) {
     let strip_px = (DESKTOP_STRIP_H * plan.scale).round() as i32;
-    let min_w = (DESKTOP_STRIP_MIN_W * plan.scale).round() as i32;
-    let target_w = plan.window.width().max(min_w).min(work.width());
-    let target_h = (plan.window.height() + strip_px).min(work.height());
-    let left = work.left + (work.width() - target_w) / 2;
-    let top = work.top + (work.height() - target_h) / 2;
-    plan.window = rf_win::dock::Rect::new(left, top, left + target_w, top + target_h);
+    let pills_w = desktop_count.max(1) as f32 * 124.0 + 150.0;
+    let min_w = (pills_w.max(DESKTOP_STRIP_MIN_W) * plan.scale).round() as i32;
+    plan.extend_for_strip(min_w, strip_px, work);
 }
 
 /// How often an open switcher looks at the foreground and the mouse (the same as the dock's panels).
@@ -266,22 +263,36 @@ impl SwitcherView {
     /// Reloads the window list and desktop strip after switching, creating, closing a desktop,
     /// or moving a window to another desktop from Task View.
     fn reload_after_desktop_change(&mut self, cx: &mut Context<Self>) {
+        // Clear any existing selection lens / live thumbnails before resizing the window so
+        // an empty desktop never inherits a ghost lens from the previous desktop.
+        self.thumbs = None;
+        self.pictures.clear();
+        self.plate = None;
+        self.lens_placed = false;
+        rf_win::glass::set_lens(self.hwnd, 0, None, false);
+
         let listing = rf_win::switcher::list(rf_win::switcher::ComRoute::OwnThread, rf_win::switcher::Options::default());
         let mut session = Session::open_from(listing.items, rf_win::switcher::chord::Scope::AllWindows, false, false);
         let mut plan = rf_win::switcher::layout::plan(session.items().len(), self.work, self.layout.scale);
         session.fit(&plan);
         if self.show_desktop_strip {
-            extend_window_for_strip(&mut plan, self.work);
             self.desktops = rf_win::vdesktop::summaries(session.items().len());
+            extend_window_for_strip(&mut plan, self.work, self.desktops.len());
         }
         self.session = session;
         self.layout = plan;
-        self.show_pictures();
         self.load_icons(cx);
         let me = self.hwnd;
-        cx.spawn(async move |_, _| {
-            geo::show_at(me, plan.window);
+        let rect = plan.window;
+        cx.spawn(async move |this, cx| {
+            geo::show_at(me, rect);
             rf_win::window::bring_to_front_quietly(me);
+            let _ = this.update(cx, |v, cx| {
+                if !v.closing {
+                    v.show_pictures();
+                    cx.notify();
+                }
+            });
         })
         .detach();
         cx.refresh_windows();
@@ -426,13 +437,13 @@ impl SwitcherView {
     /// switcher that never got the keyboard from sitting over the monitor for ever. (The decision is `watch::should_dismiss`.)
     fn start_guard(&mut self, cx: &mut Context<Self>) {
         let mut grace_since = std::time::Instant::now();
-        let (hwnd, rect) = (self.hwnd, self.layout.window);
+        let hwnd = self.hwnd;
         self._guard = Some(cx.spawn(async move |this, cx| {
             let mut was_down = geo::any_button_down();
             let mut been_front = false;
             loop {
                 cx.background_executor().timer(WATCH_EVERY).await;
-                let Ok((hooked, held)) = this.update(cx, |this, cx| (this.hooked, this.hold_open(cx))) else {
+                let Ok((hooked, held, rect)) = this.update(cx, |this, cx| (this.hooked, this.hold_open(cx), this.layout.window)) else {
                     break;
                 };
                 if held {
@@ -677,11 +688,16 @@ impl SwitcherView {
         if self.session.is_empty() && !self.show_desktop_strip {
             return self.finish(Closing::Cancelled, cx);
         }
+        if self.session.is_empty() {
+            self.plate = None;
+            self.lens_placed = false;
+            rf_win::glass::set_lens(self.hwnd, 0, None, false);
+        }
         let mut plan = rf_win::switcher::layout::plan(self.session.items().len(), self.work, self.layout.scale);
         self.session.fit(&plan);
         if self.show_desktop_strip {
-            extend_window_for_strip(&mut plan, self.work);
             self.desktops = rf_win::vdesktop::summaries(self.session.items().len());
+            extend_window_for_strip(&mut plan, self.work, self.desktops.len());
         }
         self.layout = plan;
         self.show_pictures();
@@ -835,6 +851,7 @@ impl Render for SwitcherView {
                 .border_color(border)
                 .flex()
                 .items_center()
+                .justify_center()
                 .gap_2()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(self.desktops.iter().map(|d| {
@@ -916,6 +933,10 @@ impl Render for SwitcherView {
         });
 
         if self.session.is_empty() {
+            // Clear any HyperGlass lens or plate left over from the previous desktop before returning.
+            self.plate = None;
+            self.lens_placed = false;
+            rf_win::glass::set_lens(self.hwnd, 0, None, false);
             let empty_msg = if self.filtered_monitor { t!("Bu ekranda açık pencere yok") } else { t!("Açık pencere yok") };
             return root
                 .child(
