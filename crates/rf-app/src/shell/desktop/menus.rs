@@ -343,7 +343,8 @@ impl DesktopView {
             hide_sort: !cx.global::<crate::settings::Settings>().menu.sort,
             hide_terminal: !cx.global::<crate::settings::Settings>().menu.terminal,
         };
-        let shown = !super::choices::menu_hidden();
+        // Reflect actual visibility (including Windows' HideIcons = 1), not just the local menu flag.
+        let shown = self.backend.as_ref().map_or(!super::choices::menu_hidden(), |b| b.items.icons_shown());
         let shift = shift_held();
         let menu_set = &cx.global::<crate::settings::Settings>().menu;
         if should_use_classic(menu_set.always_classic, menu_set.shift_classic, shift) && !read_only {

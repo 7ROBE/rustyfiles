@@ -306,8 +306,17 @@ impl DesktopView {
         self.touch_layout();
         self.store.edit().set_show_icons(on);
         super::choices::set_menu_hidden(!on);
+        // If Windows' registry has HideIcons = 1 while Settings is on "Follow Windows", explicitly
+        // turning "Show desktop icons" ON from the desktop menu switches desktop_show_icons to Show
+        // so the icons appear immediately instead of staying hidden.
+        let windows_hides = self.backend.as_ref().is_some_and(|b| b.items.windows_hides_icons());
+        if on && super::choices::promote_to_show(cx.global::<crate::settings::Settings>().desktop_show_icons, windows_hides) {
+            crate::settings::update(cx, |s| s.desktop_show_icons = rf_core::desktop::virtuals::IconChoice::Show);
+            super::choices::update_from_settings(cx.global::<crate::settings::Settings>());
+        }
         // the item source reads its answer again (on a thread of its own: the Recycle Bin's state is asked of the shell)
         self.reread_system_icons();
+        self.refresh_peers(cx);
         self.schedule_save(cx);
         cx.notify();
     }

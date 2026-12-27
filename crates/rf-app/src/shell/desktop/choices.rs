@@ -102,6 +102,13 @@ pub fn hidden_by_settings() -> bool {
     SETTINGS.read().show_icons == IconChoice::Hide
 }
 
+/// When the user explicitly clicks "Show desktop icons" ON in the desktop context menu,
+/// if Settings is on `Follow` while Windows' `HideIcons = 1` hides desktop icons, promoting
+/// `desktop_show_icons` to `Show` lets the menu toggle actually reveal the icons. Pure.
+pub fn promote_to_show(setting: IconChoice, windows_hides: bool) -> bool {
+    setting == IconChoice::Follow && windows_hides
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +133,14 @@ mod tests {
         }
         let s = Settings { desktop_show_icons: IconChoice::Hide, ..Default::default() };
         assert_eq!(from_settings(&s).show_icons, IconChoice::Hide);
+    }
+
+    #[test]
+    fn menu_show_promotes_follow_only_when_windows_hides_icons() {
+        assert!(promote_to_show(IconChoice::Follow, true));
+        assert!(!promote_to_show(IconChoice::Follow, false));
+        assert!(!promote_to_show(IconChoice::Show, true));
+        assert!(!promote_to_show(IconChoice::Hide, true));
     }
 
     #[test]

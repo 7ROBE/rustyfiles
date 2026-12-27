@@ -37,6 +37,10 @@ pub trait Folders: Send + Sync {
 pub trait VirtualSource: Send + Sync {
     fn settings(&self) -> VirtualSettings;
     fn recycle_full(&self) -> bool;
+    /// Whether Windows' own `Explorer\Advanced\HideIcons` registry flag is currently hiding desktop icons.
+    fn windows_hides_icons(&self) -> bool {
+        false
+    }
 }
 
 /// The user's own folder (`C:\Users\name`), what the "User's files" desktop icon stands for.
@@ -194,25 +198,31 @@ fn ask_the_bin_folders() -> Option<bool> {
 pub struct SystemVirtuals {
     pub registry: Arc<dyn RegRead + Send + Sync>,
     last: LastKnown,
+    windows_hides: AtomicBool,
     ask: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
 }
 
 impl SystemVirtuals {
     pub fn new(registry: Arc<dyn RegRead + Send + Sync>) -> Self {
-        SystemVirtuals { registry, last: LastKnown::default(), ask: Arc::new(ask_the_bin_folders) }
+        SystemVirtuals { registry, last: LastKnown::default(), windows_hides: AtomicBool::new(false), ask: Arc::new(ask_the_bin_folders) }
     }
     /// With another way to ask about the bin (tests: no real bin is touched or even looked at).
     pub fn with_asker(registry: Arc<dyn RegRead + Send + Sync>, ask: Arc<dyn Fn() -> Option<bool> + Send + Sync>) -> Self {
-        SystemVirtuals { registry, last: LastKnown::default(), ask }
+        SystemVirtuals { registry, last: LastKnown::default(), windows_hides: AtomicBool::new(false), ask }
     }
 }
 
 impl VirtualSource for SystemVirtuals {
     fn settings(&self) -> VirtualSettings {
-        virtuals::read(self.registry.as_ref())
+        let s = virtuals::read(self.registry.as_ref());
+        self.windows_hides.store(!s.show_icons, Ordering::Relaxed);
+        s
     }
     fn recycle_full(&self) -> bool {
         self.last.settle((self.ask)())
+    }
+    fn windows_hides_icons(&self) -> bool {
+        self.windows_hides.load(Ordering::Relaxed)
     }
 }
 
@@ -230,6 +240,9 @@ impl VirtualSource for ChosenVirtuals {
     }
     fn recycle_full(&self) -> bool {
         self.inner.recycle_full()
+    }
+    fn windows_hides_icons(&self) -> bool {
+        self.inner.windows_hides_icons()
     }
 }
 
@@ -433,6 +446,16 @@ impl DesktopItems {
     /// The visible items now (virtual first, then the user's Desktop, then the Public one).
     pub fn items(&self) -> Vec<DesktopItem> {
         self.state.lock().model.items()
+    }
+
+    /// Whether desktop icons are currently visible (not hidden by Windows' `HideIcons`, Settings, menu, or policy).
+    pub fn icons_shown(&self) -> bool {
+        !self.state.lock().model.icons_disabled()
+    }
+
+    /// Whether Windows' own `Explorer\Advanced\HideIcons` flag is currently hiding desktop icons.
+    pub fn windows_hides_icons(&self) -> bool {
+        self.virtuals.windows_hides_icons()
     }
 
     /// The app's "show hidden" settings changed.

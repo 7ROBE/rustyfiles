@@ -193,6 +193,11 @@ impl DesktopModel {
         }
     }
 
+    /// Whether all desktop icons are currently hidden (Windows' `HideIcons`, Settings, menu, or policy).
+    pub fn icons_disabled(&self) -> bool {
+        self.virt.disabled
+    }
+
     /// What the layout needs to know (see `layout::Listing`): the items drawn, the ones that exist but are not drawn (hidden by the
     /// "show hidden" rules, virtual items that are off, everything when the desktop is switched off), and whether both folders have
     /// been listed. Pass this to `Store::resolve`, never `items()` alone: the list of what is drawn says nothing about what is gone.
