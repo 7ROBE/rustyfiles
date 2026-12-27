@@ -2411,6 +2411,10 @@ pub struct Settings {
     /// The dock's bell opens our own notification panel and wears a dot while there are notifications (on). Off: the old behaviour,
     /// it sends Win+N.
     pub dock_own_notifications: bool,
+    /// Win+K and the Control Centre Cast button open our HyperGlass Cast flyout (on). Off: Windows' Cast box.
+    pub dock_own_cast: bool,
+    /// Win+P and the Control Centre Project button open our HyperGlass Display Switcher flyout (on). Off: Windows' Project panel.
+    pub dock_own_project: bool,
     /// The order of the right island's own buttons, as keys ("eject", "security", "network", "volume"); empty: the usual order. A list
     /// that names only some, or names a key this version does not know, is completed (`rf_win::dock::status_order`).
     pub dock_status_order: Vec<String>,
@@ -3419,6 +3423,8 @@ impl Default for Settings {
             dock_own_calendar: true,
             dock_calendar_weeks: false,
             dock_own_notifications: true,
+            dock_own_cast: true,
+            dock_own_project: true,
             dock_status_order: Vec::new(),
             dock_status_hidden: Vec::new(),
             dock_language_hint: false,

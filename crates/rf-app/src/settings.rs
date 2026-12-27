@@ -1581,6 +1581,19 @@ dock_own_notifications = 3
         assert!(wrong.dock_own_calendar && wrong.dock_own_notifications, "wrong values fall back to the default");
     }
 
+    #[test]
+    fn the_dock_opens_our_own_cast_and_project_flyouts_unless_told_not_to() {
+        let d = Settings::default();
+        assert!(d.dock_own_cast && d.dock_own_project);
+        let old = Settings::parse_lenient("theme = \"dark\"\n").unwrap();
+        assert!(old.dock_own_cast && old.dock_own_project, "a file from before them: on");
+        let off = Settings { dock_own_cast: false, dock_own_project: false, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&off).unwrap()).unwrap();
+        assert!(!back.dock_own_cast && !back.dock_own_project, "off survives a save and a load");
+        let wrong = Settings::parse_lenient("dock_own_cast = \"nein\"\ndock_own_project = 3\n").unwrap();
+        assert!(wrong.dock_own_cast && wrong.dock_own_project, "wrong values fall back to the default");
+    }
+
     /// The language shown at the caret is new behaviour: off by default and for a file from before it, and on survives a save.
     #[test]
     fn the_language_at_the_caret_is_off_unless_asked_for() {

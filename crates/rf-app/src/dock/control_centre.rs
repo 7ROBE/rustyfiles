@@ -1414,13 +1414,32 @@ impl CcView {
                     self.power = Some(next);
                 }
             }
-            // Open our native HyperGlass Win+P Display Switcher directly (works with or without Explorer).
+            // Open our native HyperGlass Win+P Display Switcher (or Windows' Project panel if opted out in Settings).
             Quick::Project => {
+                let own_proj = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_own_project);
                 self.closing = true;
-                cx.defer(|cx| {
+                cx.defer(move |cx| {
                     super::panel::close(CloseCause::Chosen, cx);
-                    crate::display_flyout::open(cx);
+                    if own_proj {
+                        crate::display_flyout::open(cx);
+                    } else {
+                        super::panel_parts::open_uri("DisplaySwitch.exe");
+                    }
                 });
+                return;
+            }
+            // Open our native HyperGlass Win+K Cast flyout (or Windows' Cast box if opted out in Settings).
+            Quick::Cast => {
+                let own_cast = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_own_cast);
+                if own_cast {
+                    self.closing = true;
+                    cx.defer(|cx| {
+                        super::panel::close(CloseCause::Chosen, cx);
+                        crate::cast_flyout::open(cx);
+                    });
+                } else {
+                    self.open_settings("ms-settings-connectabledevices:devicediscovery", cx);
+                }
                 return;
             }
             Quick::NightLight => {
@@ -1435,7 +1454,7 @@ impl CcView {
                 self.toggle_dnd(cx);
                 return;
             }
-            Quick::Airplane | Quick::Cast => {
+            Quick::Airplane => {
                 if let Some(page) = q.page() {
                     self.open_settings(page, cx);
                 }

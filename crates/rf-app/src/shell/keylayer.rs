@@ -709,7 +709,11 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn toggle_project_flyout(&mut self) {
-        crate::display_flyout::toggle(self.cx);
+        if self.cx.try_global::<Settings>().is_none_or(|s| s.dock_own_project) {
+            crate::display_flyout::toggle(self.cx);
+        } else {
+            crate::dock::panel_parts::open_uri("DisplaySwitch.exe");
+        }
     }
 
     fn capture_screenshot(&mut self) {
@@ -763,7 +767,11 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn open_cast(&mut self) {
-        crate::dock::panel_parts::open_uri("ms-settings-connectabledevices:devicediscovery");
+        if self.cx.try_global::<Settings>().is_none_or(|s| s.dock_own_cast) {
+            crate::cast_flyout::toggle(self.cx);
+        } else {
+            crate::dock::panel_parts::open_uri("ms-settings-connectabledevices:devicediscovery");
+        }
     }
 
     fn open_task_manager(&mut self) {

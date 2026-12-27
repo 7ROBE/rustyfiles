@@ -617,8 +617,7 @@ impl Quick {
     pub fn page(self) -> Option<&'static str> {
         match self {
             Quick::Airplane => Some("ms-settings:network-airplanemode"),
-            Quick::Cast => Some("ms-settings-connectabledevices:devicediscovery"),
-            Quick::Dark | Quick::Awake | Quick::Power | Quick::NightLight | Quick::Focus | Quick::Project => None,
+            Quick::Dark | Quick::Awake | Quick::Power | Quick::NightLight | Quick::Focus | Quick::Project | Quick::Cast => None,
         }
     }
 
@@ -1684,9 +1683,11 @@ mod tests {
             assert!(q.key().starts_with("quick.") && keys.insert(q.key()), "{q:?}");
             assert_eq!(q.tip(&no_power, TR).is_empty(), false);
         }
-        assert_eq!(Quick::ALL.iter().filter(|q| q.page().is_some()).count(), 2);
+        assert_eq!(Quick::ALL.iter().filter(|q| q.page().is_some()).count(), 1);
         assert_eq!(Quick::NightLight.page(), None);
         assert_eq!(Quick::Focus.page(), None);
+        assert_eq!(Quick::Project.page(), None);
+        assert_eq!(Quick::Cast.page(), None);
         // energy saver holds the power mode: the button says so and opens energy saver's page instead of asking for a mode Windows
         // would undo; the other buttons are not touched by it
         let held = QuickState { saver: true, ..state };

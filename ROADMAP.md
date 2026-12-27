@@ -13,7 +13,7 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 
 ## Progress Tracker (~91% Overall)
 - **File Explorer:** ~91% (fast listing, tabs/panes, `fastcopy`/`fastdelete`/`fastrecycle`, shellless Recycle Bin restore/delete/drop-out/empty, shellless same-folder copy, built-in 9-tab Properties, archives, DirectLook, HyperSearch + Command Palette, 64-bit Open/Save dialog)
-- **Desktop Shell:** ~88% (Desktop cover + shortcut/UAC/cloud overlays, Dock/Taskbar, Start menu, **Control Centre w/ Wi-Fi password prompt, Night Light warmth slider, inline Bluetooth pairing, Volume Mixer, DND & HyperGlass Project quick tiles**, Notification Center panel, Native Fluent/HyperGlass Toast Banners & Tray Balloons, Tray host + AppBar server, Alt+Tab / Win+Tab switcher, Modern `Win+R`, `Win+P` Display Switcher flyout, `Win+Arrows` Aero Snap, `Win+M`/`Win+Shift+M`, `Win+Ctrl+V`/`Win+Alt+D`/`Win+K`, `Win+Shift+S` Snip & `Win+PrtScn`, Emoji/Clipboard panel)
+- **Desktop Shell:** ~89% (Desktop cover + shortcut/UAC/cloud overlays, Dock/Taskbar, Start menu, **Control Centre w/ Wi-Fi password prompt, Night Light warmth slider, inline Bluetooth pairing, Volume Mixer, DND, HyperGlass Project & HyperGlass Cast quick tiles**, Notification Center panel, Native Fluent/HyperGlass Toast Banners & Tray Balloons, Tray host + AppBar server, Alt+Tab / Win+Tab switcher, Modern `Win+R`, `Win+P` Display Switcher flyout, **HyperGlass `Win+K` Cast flyout**, `Win+Arrows` Aero Snap, `Win+M`/`Win+Shift+M`, `Win+Ctrl+V`/`Win+Alt+D`, `Win+Shift+S` Snip & `Win+PrtScn`, Emoji/Clipboard panel)
 
 ### Completed in This Fork
 - [x] **Independent Fork Setup & Auto-Update Isolation** (`installer.rs`, `settings_view.rs`, `whats_new.rs`, local `update-custom-nightly.ps1`)
@@ -37,13 +37,13 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 - [x] Route legacy System Tray balloon tips (`NIF_INFO` from `rf-win/src/trayhost`) through the same native banner stack without waking strip redraws.
 - [x] Respect Windows **Do Not Disturb** (`rf-win/src/toasts/mute`), open Notification panel, and exclusive full-screen game suppression, plus `--toast-preview` for live QA.
 
-### Milestone 2 — Control Centre & Shell Flyout Parity *(Completed · Shell +2%)*
-> **Done:** Built native Windows CloudStore Night Light toggle + live `1200 K – 6500 K` warmth slider (`rf-win/src/sysstatus/nightlight.rs`), on-demand WinRT Bluetooth nearby discovery/pairing/unpairing (`rf-win/src/sysstatus/btpair.rs`), wired Control Centre's Project tile to `display_flyout` and Focus tile to native DND, and added `Win+Ctrl+V` (Volume Mixer), `Win+Alt+D` (Calendar), and `Win+K` (Cast) to `winkey` + `keylayer`.
+### Milestone 2 — Control Centre & Shell Flyout Parity *(Completed · Shell +3%)*
+> **Done:** Built native Windows CloudStore Night Light toggle + live `1200 K – 6500 K` warmth slider (`rf-win/src/sysstatus/nightlight.rs`), on-demand WinRT Bluetooth nearby discovery/pairing/unpairing (`rf-win/src/sysstatus/btpair.rs` via AEP selectors), native HyperGlass `Win+K` Cast flyout + zero-idle Wi-Fi Direct/Miracast/DLNA/Bluetooth-audio discovery engine (`rf-win/src/cast.rs`, `rf-app/src/cast_flyout.rs`), Settings switches (`dock_own_cast`, `dock_own_project`), wired Control Centre's Project/Cast/Focus tiles, and added `Win+Ctrl+V` (Volume Mixer), `Win+Alt+D` (Calendar), and `Win+K` (Cast) to `winkey` + `keylayer`.
 - [x] **In-Flyout Wi-Fi Password Prompt:** Enter WPA2/WPA3 credentials and connect to new networks directly via `WlanSetProfile` + `WlanConnect` without leaving the Control Centre.
 - [x] **Native Night Light / Color Temperature:** 1-click warm-tint toggle, inline & detail `1200 K – 6500 K` color-temperature slider, and warmth presets directly in Control Centre.
-- [x] **Inline Bluetooth Discovery & Pairing:** On-demand nearby device scanning and inline pair/unpair inside the Bluetooth detail view (WinRT `DeviceInformation` / `DeviceInformationCustomPairing`).
-- [x] **Control Centre Quick Tiles:** Wired **Project (`Win+P`)** tile directly to `display_flyout` and **Do Not Disturb** tile to Milestone 1's Toast Banner engine.
-- [x] **Missing Shell Flyout Shortcuts:** `Win+Ctrl+V` (open Control Centre directly on Volume Mixer), `Win+Alt+D` (toggle Calendar/Clock flyout), and `Win+K` (Cast / Wireless Display).
+- [x] **Inline Bluetooth Discovery & Pairing:** On-demand nearby device scanning and inline pair/unpair inside the Bluetooth detail view (WinRT Association Endpoint `DeviceInformation` / `DeviceInformationCustomPairing`).
+- [x] **Native HyperGlass Cast (`Win+K`) & Project (`Win+P`) Flyouts + Settings Choices:** Pure-Rust zero-idle Miracast/DLNA/Bluetooth-audio Cast flyout (`--cast`) and Display Switcher (`--project`) wired to Control Centre & keyboard shortcuts, with Settings switches (`dock_own_cast`, `dock_own_project`) to choose between rustyfiles' HyperGlass flyouts and Windows' panels.
+- [x] **Control Centre Quick Tiles & Missing Shell Flyout Shortcuts:** Wired **Do Not Disturb** to Milestone 1's Toast Banner engine, plus `Win+Ctrl+V` (Volume Mixer), `Win+Alt+D` (Calendar/Clock), and `Win+K` (Cast).
 
 ### Milestone 3 — Zero-Explorer File Operations Engine *(Next · Closest Explorer Gap · Explorer +3%)*
 > **Already built:** `crates/rf-elevate` (`rustyfiles-elevated.exe`, `HELPER_VERSION = 10`) already provides a secure, scoped Program Files elevated helper over a user-SID named pipe, and shellless Empty Recycle Bin is live in `rf-win/src/recycle.rs`.

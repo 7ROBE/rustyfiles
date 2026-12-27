@@ -33,6 +33,7 @@ pub mod menuskip;
 pub mod default_fm;
 pub mod default_fm_undo;
 pub mod desktop;
+pub mod cast;
 pub mod display_proj;
 pub mod design;
 pub mod psd_thumb;

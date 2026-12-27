@@ -4626,6 +4626,28 @@ pub const EN: &[(&str, &str)] = &[
     ("Eşleştirme başarısız", "Pairing failed"),
     ("Eşleştirmeyi kaldır", "Unpair"),
     ("Kaldırılıyor…", "Removing…"),
+    // Native HyperGlass Cast (Win+K) flyout & Settings switches for Cast/Project
+    ("Kablosuz ekran", "Wireless display"),
+    ("Ağ ekranı / medya", "Network display / media"),
+    ("Kablosuz ses", "Wireless audio"),
+    ("Eşleştirildi", "Paired"),
+    ("Bağlantıyı kes", "Disconnect"),
+    ("Aygıtlar aranıyor…", "Searching for devices…"),
+    ("1 aygıt bulundu", "1 device found"),
+    ("{n} aygıt bulundu", "{n} devices found"),
+    ("Wi-Fi'yi aç", "Turn on Wi-Fi"),
+    ("Kablosuz ekranları bulmak için Wi-Fi'yi açın", "Turn on Wi-Fi to discover wireless displays"),
+    ("Yakında kablosuz ekran bulunamadı", "No wireless displays found nearby"),
+    ("Ekranınızın veya TV'nizin açık ve kablosuz yayına hazır olduğundan emin olun.", "Make sure your display or TV is turned on and ready for wireless casting."),
+    ("Yeniden tara", "Scan again"),
+    ("Windows Yayınla", "Windows Cast"),
+    ("Eşleştirildi — akış Windows Yayınla ile başlatılıyor…", "Paired — starting stream with Windows Cast…"),
+    ("Akış Windows Yayınla ile başlatılıyor…", "Starting stream with Windows Cast…"),
+    ("Bağlantı kurulamadı", "Could not connect"),
+    ("rustyfiles Yayınla panelini kullan", "Use the rustyfiles Cast flyout"),
+    ("Win+K kısayolu ve denetim merkezindeki Yayınla düğmesi Windows'un gri Yayınla kutusu yerine rustyfiles'ın HyperGlass Yayınla panelini açar. Kapalıyken Windows'un Yayınla paneli açılır.", "Win+K and the Control Centre Cast button open rustyfiles' HyperGlass Cast flyout instead of Windows' grey Cast box. When off, Windows' Cast panel opens."),
+    ("rustyfiles Yansıt panelini kullan", "Use the rustyfiles Project flyout"),
+    ("Win+P kısayolu ve denetim merkezindeki Yansıt düğmesi Windows'un ekran değiştiricisi yerine rustyfiles'ın HyperGlass Yansıt panelini açar. Kapalıyken Windows'un Yansıt paneli açılır.", "Win+P and the Control Centre Project button open rustyfiles' HyperGlass Project flyout instead of Windows' display switcher. When off, Windows' Project panel opens."),
 ];
 
 

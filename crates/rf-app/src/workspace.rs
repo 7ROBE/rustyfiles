@@ -2829,6 +2829,10 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         crate::display_flyout::toggle(cx);
         return RouteStep::Done(true);
     }
+    if msg.trim() == crate::cast_flyout::LAUNCH_ARG {
+        crate::cast_flyout::toggle(cx);
+        return RouteStep::Done(true);
+    }
     if msg.trim() == crate::toast_banners::LAUNCH_ARG {
         crate::toast_banners::open_preview(cx);
         return RouteStep::Done(true);
