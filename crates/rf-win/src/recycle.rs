@@ -174,20 +174,88 @@ pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
     Ok(out)
 }
 
-/// Restores `items` to their original locations. When Explorer is present, invokes the shell's
-/// "undelete" verb; without Explorer, restores `$R` directly to its `$I` original path (creating
-/// missing parent folders and avoiding overwrites) and deletes the `$I` record.
+/// Restores `items` to their original locations. When `use_native_engine()` is active (default, and
+/// always in Shell mode), restores `$R` directly to its `$I` original path (creating missing parent
+/// folders, supporting cross-drive and protected-folder restores via `rf-elevate`, and avoiding
+/// overwrites) and deletes the `$I` record. Otherwise invokes the shell's "undelete" verb.
 pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    if !crate::engine_guard::shell_present() {
+    if crate::engine_guard::use_native_engine() {
         return restore_without_shell(items);
     }
     invoke_on(items, s!("undelete"))
 }
 
-/// Native `$I`/`$R` restore used when no Explorer shell window exists.
+/// Copies a file or directory tree (without following symlinks) for cross-drive Recycle Bin restores.
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink()
+        && let Ok(target) = std::fs::read_link(src)
+    {
+        if meta.is_dir() {
+            return std::os::windows::fs::symlink_dir(target, dst);
+        }
+        return std::os::windows::fs::symlink_file(target, dst);
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
+/// Moves a `$R` entry from the Recycle Bin to `target`, handling same-drive atomic rename,
+/// cross-drive copy+delete (`ERROR_NOT_SAME_DEVICE = 17`), and protected folders via `rf-elevate`.
+fn move_bin_entry(bin: &Path, target: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = target.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+        && crate::elevate_ops::is_permission_denied(&e)
+    {
+        match crate::elevate_ops::run(crate::elevate_ops::ElevOp::Move(vec![(bin.to_path_buf(), target.to_path_buf())])) {
+            crate::elevate_ops::ElevOutcome::Done => return Ok(()),
+            crate::elevate_ops::ElevOutcome::Declined => anyhow::bail!("cancelled"),
+            crate::elevate_ops::ElevOutcome::Failed(msg) => anyhow::bail!("{msg}"),
+            crate::elevate_ops::ElevOutcome::Unavailable => return Err(e.into()),
+        }
+    }
+    match std::fs::rename(bin, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(17) => {
+            // Cross-drive restore or cut/paste (e.g., C:\$Recycle.Bin -> D:\Folder).
+            copy_tree(bin, target)?;
+            let meta = std::fs::symlink_metadata(bin)?;
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_dir(bin).or_else(|_| std::fs::remove_file(bin));
+            } else if meta.is_dir() {
+                std::fs::remove_dir_all(bin)?;
+            } else {
+                std::fs::remove_file(bin)?;
+            }
+            Ok(())
+        }
+        Err(e) if crate::elevate_ops::is_permission_denied(&e) => {
+            match crate::elevate_ops::run(crate::elevate_ops::ElevOp::Move(vec![(bin.to_path_buf(), target.to_path_buf())])) {
+                crate::elevate_ops::ElevOutcome::Done => Ok(()),
+                crate::elevate_ops::ElevOutcome::Declined => anyhow::bail!("cancelled"),
+                crate::elevate_ops::ElevOutcome::Failed(msg) => anyhow::bail!("{msg}"),
+                crate::elevate_ops::ElevOutcome::Unavailable => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Native `$I`/`$R` restore used when `use_native_engine()` is active or no Explorer shell window exists.
 fn restore_without_shell(items: &[RecycleItem]) -> anyhow::Result<()> {
     let mut restored_any = false;
     for item in items {
@@ -212,15 +280,15 @@ fn restore_without_shell(items: &[RecycleItem]) -> anyhow::Result<()> {
         let Some(orig_name) = original.file_name().and_then(|n| n.to_str()) else {
             anyhow::bail!("invalid original file name for Recycle Bin item");
         };
-        std::fs::create_dir_all(parent)?;
         let target_name = rf_core::copy_name::unique_restore_name(orig_name, is_dir, |cand| {
             std::fs::symlink_metadata(parent.join(cand)).is_ok()
         });
         let target = parent.join(target_name);
-        std::fs::rename(bin, &target)?;
+        move_bin_entry(bin, &target)?;
         if let Some(info) = info_path {
             let _ = std::fs::remove_file(info);
         }
+        crate::shell::notify_updated(parent);
         restored_any = true;
     }
     if restored_any {
@@ -291,13 +359,30 @@ fn info_record_of(bin: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(bin.with_file_name(format!("$I{rest}")))
 }
 
-/// Cuts `items` to the clipboard with the bin's own "cut" verb, as Explorer's Ctrl+X in the bin does: a paste then restores them into
-/// the folder pasted into, under their own names, and the bin forgets them (a Discord request, 2026-11-29: "use Ctrl + X on a file or
-/// folder directly in the Recycle Bin, rather than having to restore it, locate it in its original folder, and then move it"). The
-/// paste must be the shell's too (`ctxmenu::invoke_verb` "paste" on the folder): the clipboard holds the bin's `$R` names.
+/// Cuts `items` to the clipboard for pasting into any folder (`Ctrl+X` -> `Ctrl+V`).
+/// When `use_native_engine()` is active (default, and always in Shell mode), writes `CF_HDROP` +
+/// `DROPEFFECT_MOVE` with the `$R` paths directly via our native clipboard STA — zero Explorer or
+/// `IContextMenu` dependency — and [`drop_into_native`] restores them under their original `$I` names
+/// on paste. Otherwise invokes the shell bin's `"cut"` verb.
 pub fn cut(items: &[RecycleItem]) -> anyhow::Result<()> {
     if items.is_empty() {
         return Ok(());
+    }
+    if crate::engine_guard::use_native_engine() {
+        let mut paths = Vec::with_capacity(items.len());
+        for item in items {
+            let p = PathBuf::from(&item.parsing_path);
+            anyhow::ensure!(
+                !item.parsing_path.is_empty() && std::fs::symlink_metadata(&p).is_ok(),
+                crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı")
+            );
+            paths.push(p);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::sta::run_clipboard(move |owner| {
+            let _ = tx.send(crate::clipboard::set_files(owner, &paths, crate::fileops::Transfer::Move));
+        });
+        return rx.recv().map_err(|_| anyhow::anyhow!("clipboard STA unavailable"))?;
     }
     invoke_on(items, s!("cut"))
 }
@@ -313,45 +398,69 @@ fn data_object(keys: &[String]) -> anyhow::Result<windows::Win32::System::Com::I
     Ok(unsafe { folder.GetUIObjectOf(HWND::default(), &raw, None)? })
 }
 
-/// Drags items of the bin out of the app, as File Explorer drags them out of its bin (issue 1817: "Cannot drag files from Recycle
-/// Bin to another folder"): let go over a folder, they are restored there under their own names. A move only, as Explorer's bin
-/// allows. Runs the modal drag on the calling thread, the drag thread (`sta::run_drag`), like `dnd::drag_out`.
+/// Drags items of the bin out of the app: let go over a folder, they are restored there under their
+/// own names (move only). When `use_native_engine()` is active (default, and always in Shell mode),
+/// drags the `$R` paths directly via `dnd::drag_out_allowing` without binding `FOLDERID_RecycleBinFolder`.
+/// Runs the modal drag on the calling thread, the drag thread (`sta::run_drag`), like `dnd::drag_out`.
 pub fn drag_out(owner: HWND, ui_thread: u32, keys: &[String]) -> anyhow::Result<windows::Win32::System::Ole::DROPEFFECT> {
+    if crate::engine_guard::use_native_engine() {
+        let mut paths = Vec::with_capacity(keys.len());
+        for k in keys {
+            let p = PathBuf::from(k);
+            anyhow::ensure!(
+                !k.is_empty() && std::fs::symlink_metadata(&p).is_ok(),
+                crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı")
+            );
+            paths.push(p);
+        }
+        anyhow::ensure!(!paths.is_empty(), crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı"));
+        return crate::dnd::drag_out_allowing(owner, ui_thread, &paths, windows::Win32::System::Ole::DROPEFFECT_MOVE);
+    }
     let data = data_object(keys)?;
     crate::dnd::drag_data(owner, ui_thread, data, windows::Win32::System::Ole::DROPEFFECT_MOVE)
 }
 
-/// Items of the bin dropped on one of our windows, given as the `$R` paths of the drop's file list: the bin's own data object for
-/// them is dropped on `dir` with the shell, which restores them there under their own names. Without Explorer, restores each `$R`
-/// directly into `dir` under its original `$I` filename and removes the `$I` record. Call on the shell STA thread (`sta::run`).
+/// Restores Recycle Bin `$R` entries directly into `dir` under their original `$I` names (handling
+/// name collisions, cross-drive moves, and protected destinations via `rf-elevate`), deletes each
+/// paired `$I` record, notifies `dir` and the Recycle Bin, and returns the arrived paths.
+/// Safe to call from any background thread (zero COM / Explorer dependency).
+pub fn drop_into_native(dir: &std::path::Path, bin_paths: &[std::path::PathBuf]) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let mut arrived = Vec::with_capacity(bin_paths.len());
+    for bin in bin_paths {
+        let meta = std::fs::symlink_metadata(bin)
+            .map_err(|_| anyhow::anyhow!(crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı")))?;
+        let is_dir = directory_attribute(std::os::windows::fs::MetadataExt::file_attributes(&meta));
+        let info_path = info_record_of(bin);
+        let orig_name = info_path
+            .as_ref()
+            .and_then(|p| std::fs::File::open(p).ok())
+            .and_then(|f| read_record(f).ok().flatten())
+            .and_then(|r| Path::new(&r.original).file_name().map(|n| n.to_string_lossy().into_owned()))
+            .or_else(|| bin.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "restored".to_string());
+        let target_name = rf_core::copy_name::unique_restore_name(&orig_name, is_dir, |cand| {
+            std::fs::symlink_metadata(dir.join(cand)).is_ok()
+        });
+        let target = dir.join(target_name);
+        move_bin_entry(bin, &target)?;
+        if let Some(info) = info_path {
+            let _ = std::fs::remove_file(info);
+        }
+        arrived.push(target);
+    }
+    if !arrived.is_empty() {
+        crate::shell::notify_updated(dir);
+        crate::fastrecycle::notify_bin();
+    }
+    Ok(arrived)
+}
+
+/// Items of the bin dropped on one of our windows, given as the `$R` paths of the drop's file list.
+/// When `use_native_engine()` is active (default, and always in Shell mode), restores directly via
+/// [`drop_into_native`]; otherwise drops the bin's shell data object on `dir`.
 pub fn drop_into(owner: HWND, dir: &std::path::Path, bin_paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
-    if !crate::engine_guard::shell_present() {
-        let mut moved = false;
-        std::fs::create_dir_all(dir)?;
-        for bin in bin_paths {
-            let meta = std::fs::symlink_metadata(bin)
-                .map_err(|_| anyhow::anyhow!(crate::tr::tr("Öğeler Geri Dönüşüm Kutusu'nda bulunamadı")))?;
-            let is_dir = directory_attribute(std::os::windows::fs::MetadataExt::file_attributes(&meta));
-            let info_path = info_record_of(bin);
-            let orig_name = info_path
-                .as_ref()
-                .and_then(|p| std::fs::File::open(p).ok())
-                .and_then(|f| read_record(f).ok().flatten())
-                .and_then(|r| Path::new(&r.original).file_name().map(|n| n.to_string_lossy().into_owned()))
-                .or_else(|| bin.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| "restored".to_string());
-            let target_name = rf_core::copy_name::unique_restore_name(&orig_name, is_dir, |cand| {
-                std::fs::symlink_metadata(dir.join(cand)).is_ok()
-            });
-            std::fs::rename(bin, dir.join(target_name))?;
-            if let Some(info) = info_path {
-                let _ = std::fs::remove_file(info);
-            }
-            moved = true;
-        }
-        if moved {
-            crate::fastrecycle::notify_bin();
-        }
+    if crate::engine_guard::use_native_engine() {
+        drop_into_native(dir, bin_paths)?;
         return Ok(());
     }
     let keys: Vec<String> = bin_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -443,7 +552,7 @@ const BIN_DELETE_ELEVATE_FLAGS: u32 = FOF_NOCONFIRMATION.0 | FOFX_SHOWELEVATIONP
 /// deletes each `$R` entry and its paired `$I` record directly through `fastdelete`.
 pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!keys.is_empty(), "no items to delete");
-    if !crate::engine_guard::shell_present() {
+    if crate::engine_guard::use_native_engine() {
         return delete_without_shell(keys);
     }
     let folder = bin_folder()?;
@@ -641,7 +750,7 @@ pub fn empty(confirm: bool) -> anyhow::Result<()> {
 /// In Shell mode (no Explorer window), purges `$I`/`$R` entries directly across every drive's
 /// `$Recycle.Bin` folder because `SHEmptyRecycleBinW` fails with `E_UNEXPECTED` (`0x8000FFFF`) without Explorer.
 fn empty_locked(confirm: bool) -> anyhow::Result<()> {
-    if !crate::engine_guard::shell_present() {
+    if !crate::engine_guard::shell_present() || (!confirm && crate::engine_guard::use_native_engine()) {
         return empty_without_shell();
     }
     ensure_com();
@@ -1045,6 +1154,37 @@ mod tests {
         assert_eq!(super::bin_dir_for('G', "S-1-5-21-1", "FAT32"), PathBuf::from(r"G:\$Recycle.Bin"));
         assert_eq!(super::bin_dir_for('C', "S-1-5-21-1", "NTFS"), PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1"));
         assert_eq!(super::bin_dir_for('D', "S-1-5-21-1", ""), PathBuf::from(r"D:\$Recycle.Bin\S-1-5-21-1"), "unknown: as before");
+    }
+
+    #[test]
+    fn drop_into_native_restores_original_name_handles_collision_and_cleans_info_record() {
+        let root = std::env::temp_dir().join(format!("rf-bin-drop-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let r_file = bin.join("$RABC123.txt");
+        let i_file = bin.join("$IABC123.txt");
+        std::fs::write(&r_file, b"restored-payload").unwrap();
+        std::fs::write(&i_file, crate::fastrecycle::info_bytes(16, 133_000_000_000_000_000, r"C:\old\notes.txt")).unwrap();
+        // Existing collision in destination forces `notes (2).txt`.
+        std::fs::write(dst.join("notes.txt"), b"existing").unwrap();
+
+        let r_dir = bin.join("$RDEF456");
+        let i_dir = bin.join("$IDEF456");
+        std::fs::create_dir_all(r_dir.join("sub")).unwrap();
+        std::fs::write(r_dir.join("sub/a.bin"), b"dir-payload").unwrap();
+        std::fs::write(&i_dir, crate::fastrecycle::info_bytes(11, 133_000_000_000_000_000, r"C:\old\MyFolder")).unwrap();
+
+        let arrived = super::drop_into_native(&dst, &[r_file.clone(), r_dir.clone()]).unwrap();
+        assert_eq!(arrived, vec![dst.join("notes (2).txt"), dst.join("MyFolder")]);
+        assert_eq!(std::fs::read(dst.join("notes (2).txt")).unwrap(), b"restored-payload");
+        assert_eq!(std::fs::read(dst.join("notes.txt")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(dst.join("MyFolder/sub/a.bin")).unwrap(), b"dir-payload");
+        assert!(!r_file.exists() && !i_file.exists() && !r_dir.exists() && !i_dir.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

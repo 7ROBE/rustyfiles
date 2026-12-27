@@ -2108,13 +2108,24 @@ pub struct Settings {
     /// Our own parallel engine for copies, moves to other drives and permanent deletes
     /// (off: Windows' engine for everything, like Explorer).
     pub fast_file_ops: bool,
+    /// Prefer rustyfiles' pure-Rust file operations engine (native Recycle Bin across NTFS/ReFS/FAT32/exFAT,
+    /// native Recycle Bin cut/drag/paste, same-folder copy, and `rf-elevate` for protected folders)
+    /// even when Windows Explorer is running. Off: use Windows' `IFileOperation` while Explorer runs.
+    pub fileops_native_engine: bool,
     /// Disk kinds chosen by hand for the copy engine, by drive ("E:"): they win over what Windows reports (Settings › Advanced ›
     /// Disk kinds for copying). A drive not named here is detected.
     #[serde(default)]
     pub copy_disk_kinds: std::collections::BTreeMap<String, rf_win::drives::DiskKind>,
-    /// To the Recycle Bin by renaming each item into it on NTFS drives (`rf_win::fastrecycle`), instead of Windows' engine, which
+    /// To the Recycle Bin by renaming each item into it on local fixed drives (`rf_win::fastrecycle`), instead of Windows' engine, which
     /// takes ~47 s for 20,000 files. Its own switch, so it can be turned off by itself if it ever misbehaves on a PC.
     pub fast_recycle: bool,
+    /// When deleting an item that fits under a drive's Recycle Bin quota on a full bin, automatically evict the oldest
+    /// recycled items first (Windows Explorer style). Off: stop rather than silently evicting older entries.
+    pub recycle_auto_evict: bool,
+    /// Reuse the active administrator helper session (Settings › Advanced) for protected-folder file operations
+    /// (`Program Files`, `Windows`, `ProgramData`) instead of prompting UAC per operation like File Explorer.
+    #[serde(default)]
+    pub fileops_elevate_reuse_session: bool,
     /// Check copies after writing them.
     pub copy_verify: CopyVerify,
     /// The highlighted answer when a copy or move meets names that already exist (Settings > Files > Copy and move).
@@ -3311,8 +3322,11 @@ impl Default for Settings {
             folder_size_on_hover: false,
             folder_contents_on_hover: false,
             fast_file_ops: true,
+            fileops_native_engine: true,
             copy_disk_kinds: Default::default(),
             fast_recycle: true,
+            recycle_auto_evict: true,
+            fileops_elevate_reuse_session: false,
             copy_verify: CopyVerify::Off,
             conflict_primary: ConflictPrimary::KeepBoth,
             conflict_in_dialog: true,

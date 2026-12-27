@@ -2669,6 +2669,8 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
             let rest = rf_win::fastrecycle::recycle(&paths, &t);
             if rest.is_empty() {
                 Ok(true)
+            } else if t.cancel.load(Ordering::Relaxed) {
+                Ok(false)
             } else {
                 retitle_if_refused(&rest, &t, refused);
                 fileops::delete_tracked(&rest, false, t.clone())

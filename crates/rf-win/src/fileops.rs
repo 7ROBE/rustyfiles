@@ -523,11 +523,41 @@ fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker
     };
     let op_kind = if permanent { Op::PermanentDelete } else { Op::RecycleDelete };
     if guard::plan(op_kind, guard::shell_present()) == Plan::Own {
+        if !permanent {
+            // Shellless / native Recycle Bin delete (NTFS, ReFS, FAT32, exFAT): never refuses local fixed drives.
+            let rest = crate::fastrecycle::recycle(paths, &tracker);
+            if rest.is_empty() {
+                return Ok(true);
+            }
+            if tracker.cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            anyhow::bail!(
+                "{} item(s) could not be moved to the Recycle Bin (no bin on that drive, item larger than bin limit, bin full with auto-evict off, or access denied).",
+                rest.len()
+            );
+        }
         let threads = crate::fastdelete::threads_for(paths);
         let done = crate::fastdelete::delete_without_shell(paths, tracker.clone(), threads)?;
         if !done && !tracker.cancel.load(Ordering::Relaxed) {
+            let left: Vec<PathBuf> = paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
+            if !left.is_empty() {
+                match crate::elevate_ops::run(crate::elevate_ops::ElevOp::Delete(left.clone())) {
+                    crate::elevate_ops::ElevOutcome::Done => {
+                        let mut parents: Vec<&Path> = left.iter().filter_map(|p| p.parent()).collect();
+                        parents.dedup();
+                        for p in parents {
+                            crate::shell::notify_updated(p);
+                        }
+                        return Ok(true);
+                    }
+                    crate::elevate_ops::ElevOutcome::Declined => return Ok(false),
+                    crate::elevate_ops::ElevOutcome::Failed(msg) => anyhow::bail!("{msg}"),
+                    crate::elevate_ops::ElevOutcome::Unavailable => {}
+                }
+            }
             // (something may well have been deleted already: this is not the "nothing was changed" refusal)
-            return Err(guard::PartlyDone { op: Op::PermanentDelete, left: None }.into());
+            return Err(guard::PartlyDone { op: Op::PermanentDelete, left: Some(left.len()).filter(|&n| n > 0) }.into());
         }
         return Ok(done);
     }
@@ -595,6 +625,33 @@ fn remove_device_named(p: &Path) -> std::io::Result<()> {
 }
 
 pub fn rename(path: &Path, new_name: &str) -> anyhow::Result<bool> {
+    if guard::use_native_engine() {
+        let to = path.with_file_name(new_name);
+        match rename_no_replace(path, &to) {
+            Ok(()) => {
+                if let Some(dir) = path.parent() {
+                    crate::shell::notify_updated(dir);
+                }
+                return Ok(true);
+            }
+            Err(e) if crate::elevate_ops::is_in_use(&e) => return Err(InUse.into()),
+            Err(e) if crate::elevate_ops::is_permission_denied(&e) => {
+                match crate::elevate_ops::run(crate::elevate_ops::ElevOp::Rename { from: path.to_path_buf(), to: to.clone() }) {
+                    crate::elevate_ops::ElevOutcome::Done => {
+                        if let Some(dir) = path.parent() {
+                            crate::shell::notify_updated(dir);
+                        }
+                        return Ok(true);
+                    }
+                    crate::elevate_ops::ElevOutcome::Declined => return Ok(false),
+                    crate::elevate_ops::ElevOutcome::Failed(msg) => anyhow::bail!("{msg}"),
+                    crate::elevate_ops::ElevOutcome::Unavailable if !guard::shell_present() => return Err(e.into()),
+                    crate::elevate_ops::ElevOutcome::Unavailable => {}
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     if guard::plan(Op::Rename, guard::shell_present()) == Plan::Own {
         // no shell: the same rename as a plain file call, failing instead of replacing; the app's own undo list records it as before
         let to = path.with_file_name(new_name);
@@ -667,7 +724,11 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let p = unique_name(dir, name, "");
     match std::fs::create_dir(&p) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, true)?,
+        Err(e) if crate::elevate_ops::is_permission_denied(&e) => {
+            if !new_item_elevated(&p, true)? {
+                new_item_by_shell(&p, true)?;
+            }
+        }
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => r?,
     }
@@ -677,11 +738,40 @@ pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let p = unique_name(dir, name, ".txt");
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, false)?,
+        Err(e) if crate::elevate_ops::is_permission_denied(&e) => {
+            if !new_item_elevated(&p, false)? {
+                new_item_by_shell(&p, false)?;
+            }
+        }
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => drop(r?),
     }
     Ok(p)
+}
+
+/// Attempts to create `p` through `rf-elevate` when `use_native_engine()` is active.
+/// Returns `Ok(true)` when created, `Ok(false)` when elevation is unavailable (caller may try shell),
+/// or `Err` when the user declined UAC or the elevated create failed.
+fn new_item_elevated(p: &Path, folder: bool) -> anyhow::Result<bool> {
+    if !guard::use_native_engine() {
+        return Ok(false);
+    }
+    let op = if folder {
+        crate::elevate_ops::ElevOp::Mkdir(p.to_path_buf())
+    } else {
+        crate::elevate_ops::ElevOp::Mkfile(p.to_path_buf())
+    };
+    match crate::elevate_ops::run(op) {
+        crate::elevate_ops::ElevOutcome::Done => {
+            if let Some(dir) = p.parent() {
+                crate::shell::notify_updated(dir);
+            }
+            Ok(true)
+        }
+        crate::elevate_ops::ElevOutcome::Declined => anyhow::bail!("making the new item was cancelled"),
+        crate::elevate_ops::ElevOutcome::Failed(msg) => anyhow::bail!("{msg}"),
+        crate::elevate_ops::ElevOutcome::Unavailable => Ok(false),
+    }
 }
 
 /// Makes the folder or empty file `p` with the shell's engine: for a folder only administrators may write to (`Program Files`,
@@ -1534,17 +1624,17 @@ mod tests {
     }
 
     #[test]
-    fn without_a_shell_the_recycle_bin_and_the_shells_copy_are_refused_and_nothing_is_touched() {
+    fn without_a_shell_the_shells_copy_is_refused_and_native_recycle_never_returns_no_shell_engine() {
         let d = scratch("refuse");
         let f = d.join("keep.txt");
         std::fs::write(&f, b"x").unwrap();
         std::fs::create_dir_all(d.join("dst")).unwrap();
         guard::with_no_shell(|| {
             let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
-            let e = delete_tracked(std::slice::from_ref(&f), false, t.clone()).expect_err("the bin needs the shell");
-            assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::RecycleDelete), "{e:#}");
-            let e = delete(std::slice::from_ref(&f), false).expect_err("same, untracked");
-            assert!(e.downcast_ref::<NoShellEngine>().is_some());
+            // An unrecyclable network path fails with a clear message (never `NoShellEngine`) and touches nothing.
+            let unc = PathBuf::from(r"\\missing-rf-test-host\share\keep.txt");
+            let e = delete_tracked(std::slice::from_ref(&unc), false, t.clone()).expect_err("UNC path has no Recycle Bin");
+            assert!(e.downcast_ref::<NoShellEngine>().is_none(), "RecycleDelete uses Plan::Own, not NoShellEngine: {e:#}");
             let e = transfer_tracked(Transfer::Copy, std::slice::from_ref(&f), &d.join("dst"), t.clone()).expect_err("the engine copy needs the shell");
             assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::Copy));
             let e = transfer(Transfer::Move, std::slice::from_ref(&f), &d.join("dst")).expect_err("and so does a move");

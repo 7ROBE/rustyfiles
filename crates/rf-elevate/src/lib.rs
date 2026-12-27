@@ -37,7 +37,8 @@ pub mod mft;
 /// 8: `usbstop` and `usbresume` are confirmed by the helper itself, as `deleteshared` and shortcut changes are.
 /// 9: the `mft` answer says each file's size on disk (wire version 2, #1155).
 /// 10: a shared shortcut's new hotkey is confirmed, and an icon on another computer is refused.
-pub const HELPER_VERSION: u32 = 10;
+/// 11: scoped elevated file operations (`fileop` over pipe and `run-op <manifest>` for per-operation UAC).
+pub const HELPER_VERSION: u32 = 11;
 
 /// Whether `path` names a place on another computer (`\\server\share`, with either slash, also behind `\\?\UNC\`). Any other `\\?\`
 /// or `\\.\` form counts as one too: no icon needs it. Variables are expanded by Windows later, so one at the start is taken for one
@@ -186,6 +187,101 @@ pub struct ShortcutSave {
     pub details: ShortcutDetails,
 }
 
+/// A scoped local file operation performed with administrator rights (protected folders such as
+/// `Program Files`, `C:\Windows`, `ProgramData`). Both the per-operation UAC `run-op` path and the
+/// reusable Admin Helper pipe share this exact schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOp {
+    Mkdir { path: String },
+    Mkfile { path: String },
+    Rename { from: String, to: String },
+    Delete { paths: Vec<String> },
+    Copy { pairs: Vec<(String, String)> },
+    Move { pairs: Vec<(String, String)> },
+}
+
+/// The most items/pairs one `fileop` request may carry.
+pub const FILEOP_MAX: usize = 4096;
+
+/// Whether `path` is a safe local absolute drive path for an elevated file operation:
+/// drive-letter rooted (`X:\...`, with optional `\\?\` prefix), no `..` traversal, no remote UNC or device path.
+pub fn is_safe_fileop_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    let normalized = path.replace('/', "\\");
+    if normalized.starts_with(r"\\.\") || normalized.starts_with(r"\\?\UNC\") {
+        return false;
+    }
+    let body = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    let b = body.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    if std::path::Path::new(body)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether `path` names a drive root or top-level Windows system directory itself (never allowed as
+/// the direct target of an elevated delete, move source, or rename source). Children inside them
+/// (such as `C:\Program Files\App\file.dll`) are allowed.
+pub fn is_protected_system_root(path: &str) -> bool {
+    let n = norm_win_path(std::path::Path::new(path));
+    if n.len() <= 2 {
+        // drive root `c:` after trimming trailing `\`
+        return true;
+    }
+    let Some(rest) = n.get(2..) else { return true };
+    matches!(
+        rest,
+        "" | "\\windows"
+            | "\\windows\\system32"
+            | "\\windows\\syswow64"
+            | "\\program files"
+            | "\\program files (x86)"
+            | "\\programdata"
+            | "\\users"
+    )
+}
+
+impl FileOp {
+    pub fn validate(&self) -> bool {
+        match self {
+            FileOp::Mkdir { path } | FileOp::Mkfile { path } => {
+                is_safe_fileop_path(path) && !is_protected_system_root(path)
+            }
+            FileOp::Rename { from, to } => {
+                is_safe_fileop_path(from)
+                    && is_safe_fileop_path(to)
+                    && !is_protected_system_root(from)
+                    && !is_protected_system_root(to)
+            }
+            FileOp::Delete { paths } => {
+                !paths.is_empty()
+                    && paths.len() <= FILEOP_MAX
+                    && paths.iter().all(|p| is_safe_fileop_path(p) && !is_protected_system_root(p))
+            }
+            FileOp::Copy { pairs } => {
+                !pairs.is_empty()
+                    && pairs.len() <= FILEOP_MAX
+                    && pairs.iter().all(|(s, d)| is_safe_fileop_path(s) && is_safe_fileop_path(d) && !is_protected_system_root(d))
+            }
+            FileOp::Move { pairs } => {
+                !pairs.is_empty()
+                    && pairs.len() <= FILEOP_MAX
+                    && pairs
+                        .iter()
+                        .all(|(s, d)| is_safe_fileop_path(s) && is_safe_fileop_path(d) && !is_protected_system_root(s) && !is_protected_system_root(d))
+            }
+        }
+    }
+}
+
 /// A job the app may ask for. One line of text each; the answer is one line too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -205,6 +301,8 @@ pub enum Request {
     UsbStop(char),
     /// Enable again the USB device node with this device instance id (`USB\...`), as returned by [`Request::UsbStop`].
     UsbResume(String),
+    /// Perform a scoped local file operation in a protected folder (`Program Files`, `Windows`, `ProgramData`).
+    FileOp(FileOp),
 }
 
 /// The most items one `deleteshared` request may name.
@@ -298,6 +396,24 @@ impl Request {
         if let Some(rest) = line.strip_prefix("usbresume ") {
             return valid_usb_id(rest).then(|| Request::UsbResume(rest.to_string()));
         }
+        if let Some(rest) = line.strip_prefix("fileop\t") {
+            let mut parts = rest.split('\t');
+            let kind = parts.next()?;
+            let fields: Option<Vec<String>> = parts.map(hex_decode).collect();
+            let fields = fields?;
+            let op = match kind {
+                "mkdir" if fields.len() == 1 => FileOp::Mkdir { path: fields[0].clone() },
+                "mkfile" if fields.len() == 1 => FileOp::Mkfile { path: fields[0].clone() },
+                "rename" if fields.len() == 2 => FileOp::Rename { from: fields[0].clone(), to: fields[1].clone() },
+                "delete" if !fields.is_empty() && fields.len() <= FILEOP_MAX => FileOp::Delete { paths: fields },
+                "copy" | "move" if !fields.is_empty() && fields.len().is_multiple_of(2) && fields.len() / 2 <= FILEOP_MAX => {
+                    let pairs: Vec<(String, String)> = fields.chunks_exact(2).map(|c| (c[0].clone(), c[1].clone())).collect();
+                    if kind == "copy" { FileOp::Copy { pairs } } else { FileOp::Move { pairs } }
+                }
+                _ => return None,
+            };
+            return op.validate().then_some(Request::FileOp(op));
+        }
         if let Some(rest) = line.strip_prefix("deleteshared\t") {
             let paths: Option<Vec<String>> = rest.split('\t').map(hex_decode).collect();
             let paths = paths?;
@@ -361,6 +477,22 @@ impl Request {
                 s.details.icon_index,
                 if s.details.run_as_admin { 1 } else { 0 },
             ),
+            Request::FileOp(op) => match op {
+                FileOp::Mkdir { path } => format!("fileop\tmkdir\t{}", hex_encode(path)),
+                FileOp::Mkfile { path } => format!("fileop\tmkfile\t{}", hex_encode(path)),
+                FileOp::Rename { from, to } => format!("fileop\trename\t{}\t{}", hex_encode(from), hex_encode(to)),
+                FileOp::Delete { paths } => {
+                    format!("fileop\tdelete\t{}", paths.iter().map(|p| hex_encode(p)).collect::<Vec<_>>().join("\t"))
+                }
+                FileOp::Copy { pairs } => {
+                    let args: Vec<String> = pairs.iter().flat_map(|(s, d)| [hex_encode(s), hex_encode(d)]).collect();
+                    format!("fileop\tcopy\t{}", args.join("\t"))
+                }
+                FileOp::Move { pairs } => {
+                    let args: Vec<String> = pairs.iter().flat_map(|(s, d)| [hex_encode(s), hex_encode(d)]).collect();
+                    format!("fileop\tmove\t{}", args.join("\t"))
+                }
+            },
         }
     }
 }
@@ -477,11 +609,14 @@ pub enum Command {
     Uninstall { sid: String },
     /// Listen for the app's requests (what the task runs).
     Serve,
+    /// Execute a single scoped [`FileOp`] from a manifest file (run via per-operation UAC `runas`).
+    RunOp { manifest: String },
 }
 
 pub fn parse_args(args: &[String]) -> Option<Command> {
     match args {
         [c] if c == "serve" => Some(Command::Serve),
+        [c, manifest] if c == "run-op" && !manifest.is_empty() => Some(Command::RunOp { manifest: manifest.clone() }),
         [c, flag, sid] if flag == "--user" && valid_sid(sid) => match c.as_str() {
             "install" => Some(Command::Install { sid: sid.clone() }),
             "uninstall" => Some(Command::Uninstall { sid: sid.clone() }),
@@ -558,9 +693,44 @@ mod tests {
 
     #[test]
     fn the_helper_version_was_raised_for_the_usb_requests() {
-        // 7 brought the USB requests, 8 the helper's own question before them, 9 the size on disk in the file table answer: an
-        // installed copy older than that is replaced
-        assert_eq!(HELPER_VERSION, 10);
+        // 7 brought the USB requests, 8 the helper's own question before them, 9 the size on disk in the file table answer,
+        // 10 hotkey confirmation, 11 scoped elevated file operations (`fileop` / `run-op`).
+        assert_eq!(HELPER_VERSION, 11);
+    }
+
+    #[test]
+    fn fileop_requests_roundtrip_and_reject_unsafe_paths() {
+        let cases = [
+            FileOp::Mkdir { path: r"C:\Program Files\MyApp\Sub".into() },
+            FileOp::Mkfile { path: r"C:\ProgramData\MyApp\new.txt".into() },
+            FileOp::Rename { from: r"C:\Program Files\MyApp\old.txt".into(), to: r"C:\Program Files\MyApp\new.txt".into() },
+            FileOp::Delete { paths: vec![r"C:\Program Files\MyApp\a.dll".into(), r"C:\ProgramData\MyApp\old".into()] },
+            FileOp::Copy { pairs: vec![(r"D:\Downloads\a.dll".into(), r"C:\Program Files\MyApp\a.dll".into())] },
+            FileOp::Move { pairs: vec![(r"C:\Program Files\MyApp\a.dll".into(), r"C:\$Recycle.Bin\S-1-5-21-1\$RABC123.dll".into())] },
+        ];
+        for op in cases {
+            let req = Request::FileOp(op.clone());
+            assert_eq!(Request::parse(&req.line()), Some(req), "{op:?}");
+        }
+        // Reject traversal, UNC, device paths, and top-level system roots.
+        let unsafe_ops = [
+            FileOp::Mkdir { path: r"C:\Program Files\..\Windows\bad".into() },
+            FileOp::Mkdir { path: r"\\server\share\dir".into() },
+            FileOp::Mkdir { path: r"\\.\PhysicalDrive0".into() },
+            FileOp::Delete { paths: vec![r"C:\".into()] },
+            FileOp::Delete { paths: vec![r"C:\Windows".into()] },
+            FileOp::Delete { paths: vec![r"C:\Windows\System32".into()] },
+            FileOp::Delete { paths: vec![r"C:\Program Files".into()] },
+            FileOp::Move { pairs: vec![(r"C:\Windows".into(), r"D:\backup".into())] },
+            FileOp::Delete { paths: vec![] },
+        ];
+        for op in unsafe_ops {
+            assert!(!op.validate(), "must reject {op:?}");
+            assert_eq!(Request::parse(&Request::FileOp(op).line()), None);
+        }
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_args(&s(&["run-op", r"C:\Temp\op.req"])), Some(Command::RunOp { manifest: r"C:\Temp\op.req".into() }));
+        assert_eq!(parse_args(&s(&["run-op", ""])), None);
     }
 
     #[test]

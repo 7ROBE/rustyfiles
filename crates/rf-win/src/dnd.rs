@@ -498,7 +498,7 @@ fn copy_only_at(sources: &[PathBuf], now: Instant) -> bool {
     !sources.is_empty() && sources.iter().all(|s| marks.iter().any(|(m, until)| *until > now && *m == key(s)))
 }
 
-fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DROPEFFECT) -> anyhow::Result<DROPEFFECT> {
+pub(crate) fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DROPEFFECT) -> anyhow::Result<DROPEFFECT> {
     drag_data(owner, ui_thread, data_object(items)?, allowed)
 }
 

@@ -3245,7 +3245,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Köşede, küçük", "Small, in a corner"),
     ("Silinenleri Geri Dönüşüm Kutusu'na taşı", "Move deleted items to the Recycle Bin"),
     ("Kapalıyken Delete de kalıcı olarak siler, Shift+Delete gibi", "When off, Delete also deletes permanently, like Shift+Delete"),
-    ("NTFS sürücülerde silinen öğeler Geri Dönüşüm Kutusu'na tek adımda taşınır (20.000 dosya bir saniyeden kısa). Kapalıyken Windows'un motoru kullanılır.", "On NTFS drives, deleted items go to the Recycle Bin in one step (20,000 files in under a second). When off, Windows' engine does it."),
+    ("NTFS, ReFS, FAT32 ve exFAT sürücülerde silinen öğeler Geri Dönüşüm Kutusu'na tek adımda taşınır (20.000 dosya bir saniyeden kısa). Kapalıyken Windows'un motoru kullanılır.", "On NTFS, ReFS, FAT32, and exFAT drives, deleted items go to the Recycle Bin in one step (20,000 files in under a second). When off, Windows' engine does it."),
     ("Diğer menüsünde Çıkış", "Exit in the More menu"),
     ("Diğer'de başka bir şey kalmayınca düğmesi de gizlenir", "When nothing else is left in More, its button goes too"),
     ("Adres çubuğunun sağında, Ayarlar'ı açan düğme", "The button right of the address bar that opens Settings"),
@@ -4651,6 +4651,13 @@ pub const EN: &[(&str, &str)] = &[
     // Windows Clipboard History backend toggle
     ("Windows pano geçmişi altyapısını kullan", "Use Windows clipboard history backend"),
     ("Pano geçmişini Windows'un kendi pano geçmişi hizmetinden okur ve eşitler; rustyfiles güncellendiğinde veya yeniden başladığında kopyalarınız silinmez. Kapalıyken geçmiş yalnızca rustyfiles belleğinde tutulur.", "Reads and syncs clipboard history with Windows' own Clipboard History service so items are not lost when rustyfiles updates or restarts. When off, history stays in rustyfiles memory only."),
+    // Milestone 3: Zero-Explorer File Operations Engine choices
+    ("Her zaman yerel Rust dosya motorunu kullan", "Prefer pure-Rust file operations engine"),
+    ("Explorer çalışırken bile Geri Dönüşüm Kutusu, kes/sürükle, aynı klasöre kopyalama ve korumalı klasörler için yerel Rust motorunu kullanır. Kapalıyken Explorer varsa Windows motoru kullanılır.", "Uses rustyfiles' native Rust engine for Recycle Bin, cut/drag, same-folder copy, and protected folders even while Windows Explorer is running. When off, uses Windows' engine while Explorer is running."),
+    ("Geri Dönüşüm Kutusu dolunca en eski öğeleri temizle", "Auto-evict oldest Recycle Bin items when full"),
+    ("Geri Dönüşüm Kutusu doluysa ama silinen öğe kota sınırına sığıyorsa en eski öğeler kendiliğinden kaldırılır (Explorer gibi). Kapalıyken eski öğeler sessizce silinmez.", "When deleting an item that fits under the Recycle Bin's quota on a full bin, automatically evict the oldest recycled items first (Windows Explorer style). When off, older items are not silently evicted."),
+    ("Korumalı klasörlerde yönetici oturumunu yeniden kullan", "Reuse administrator helper session for protected folders"),
+    ("Açıkken yönetici yardımcısı açıksa Program Files, Windows ve ProgramData işlemlerinde her seferinde UAC sormadan etkin oturum kullanılır. Kapalıyken Windows Explorer gibi işlem başına UAC sorar.", "When enabled alongside the administrator helper, reuses its active session for Program Files, Windows, and ProgramData operations without repeated UAC prompts. When off, Windows asks UAC per operation like File Explorer."),
 ];
 
 

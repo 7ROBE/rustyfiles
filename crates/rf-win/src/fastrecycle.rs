@@ -18,14 +18,23 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, GetVolumeInformationW,
+    MOVE_FILE_FLAGS, MoveFileExW, SetFileAttributesW,
+};
 use windows::core::PCWSTR;
 
 use crate::fileops::Tracker;
 use crate::wide::{long_path, wide};
+
+/// Mirrors Settings → `recycle_auto_evict` (default `true`):
+/// - `true` (Windows Explorer style): when recycling an item that fits within the drive's Recycle Bin
+///   quota on a full bin, automatically evict the oldest recycled `$I`/`$R` entries to make room.
+/// - `false`: stop and return the unrecycled items rather than silently evicting older entries.
+pub static AUTO_EVICT: AtomicBool = AtomicBool::new(true);
 
 /// The `$I` file's content for an item of `size` bytes that came from `original`, recycled at `deleted` (FILETIME).
 pub fn info_bytes(size: u64, deleted: u64, original: &str) -> Vec<u8> {
@@ -146,19 +155,156 @@ fn drive_root(p: &Path) -> Option<String> {
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then(|| format!("{}:\\", (b[0] as char).to_ascii_uppercase()))
 }
 
-fn is_ntfs(root: &str) -> bool {
+/// How a local fixed volume stores this user's Recycle Bin folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BinKind {
+    /// NTFS and ReFS: `X:\$Recycle.Bin\<user SID>`, protected by NTFS ACLs.
+    SidSubdir,
+    /// FAT32 and exFAT: `X:\$Recycle.Bin` directly (no per-user SID subfolder or NTFS ACLs).
+    FlatDir,
+}
+
+/// Classifies a Windows volume filesystem name (`GetVolumeInformationW`) for direct recycling. Pure.
+pub(crate) fn classify_fs(fs_name: &str) -> Option<BinKind> {
+    if fs_name.eq_ignore_ascii_case("NTFS") || fs_name.eq_ignore_ascii_case("ReFS") {
+        Some(BinKind::SidSubdir)
+    } else if fs_name.eq_ignore_ascii_case("FAT32") || fs_name.eq_ignore_ascii_case("exFAT") || fs_name.eq_ignore_ascii_case("FAT") {
+        Some(BinKind::FlatDir)
+    } else {
+        None
+    }
+}
+
+fn volume_bin_kind(root: &str) -> Option<BinKind> {
     let w = wide(root);
     let mut fs = [0u16; 32];
-    unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), None, None, None, None, Some(&mut fs)) }.is_ok()
-        && String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0).unwrap_or(0)]).eq_ignore_ascii_case("NTFS")
+    unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), None, None, None, None, Some(&mut fs)) }.ok()?;
+    let name = String::from_utf16_lossy(&fs[..fs.iter().position(|&c| c == 0).unwrap_or(0)]);
+    classify_fs(&name)
+}
+
+/// Reads `(size, deleted_filetime)` from an `$I` record (version 1 or 2), or `None` when unreadable.
+fn record_meta(path: &Path) -> Option<(u64, u64)> {
+    use std::io::Read;
+    let mut head = [0u8; 24];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    let size = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    let deleted = u64::from_le_bytes(head[16..24].try_into().unwrap());
+    Some((size, deleted))
 }
 
 /// The size an `$I` record gives at byte 8, or `None` when it can't be read.
 fn record_size(path: &Path) -> Option<u64> {
-    use std::io::Read;
-    let mut head = [0u8; 16];
-    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).ok()?;
-    Some(u64::from_le_bytes(head[8..16].try_into().unwrap()))
+    record_meta(path).map(|(size, _)| size)
+}
+
+/// Marks a `$Recycle.Bin` folder (or its `desktop.ini`) Hidden + System as Windows does.
+fn mark_hidden_system(path: &Path) {
+    let w = long_path(path);
+    unsafe {
+        let _ = SetFileAttributesW(
+            PCWSTR(w.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0),
+        );
+    }
+}
+
+/// Writes Windows' standard Recycle Bin `desktop.ini` inside `bin` when missing.
+fn write_bin_desktop_ini(bin: &Path) {
+    let ini = bin.join("desktop.ini");
+    if ini.exists() {
+        return;
+    }
+    if std::fs::write(&ini, b"[.ShellClassInfo]\r\nCLSID={645FF040-5081-101B-9F08-00AA002F954E}\r\n").is_ok() {
+        mark_hidden_system(&ini);
+    }
+}
+
+/// Ensures the Recycle Bin directory exists on `root` and passes ownership/reparse safety checks.
+fn ensure_bin_dir(root: &str, kind: BinKind, sid: Option<&str>) -> Option<PathBuf> {
+    let top = PathBuf::from(format!(r"{root}$Recycle.Bin"));
+    if !top.is_dir() {
+        if std::fs::create_dir(&top).is_err() {
+            return None;
+        }
+        mark_hidden_system(&top);
+    }
+    if is_reparse(&top) {
+        log::warn!("recycle: {root}$Recycle.Bin is a reparse point; refusing direct recycle");
+        return None;
+    }
+    match kind {
+        BinKind::FlatDir => {
+            write_bin_desktop_ini(&top);
+            Some(top)
+        }
+        BinKind::SidSubdir => {
+            let sid = sid?;
+            let bin = top.join(sid);
+            if !bin.is_dir() {
+                if std::fs::create_dir(&bin).is_err() {
+                    return None;
+                }
+                mark_hidden_system(&bin);
+                write_bin_desktop_ini(&bin);
+            }
+            if is_reparse(&bin) || !owned_by_user_or_system(crate::security::owner_sid(&bin).as_deref(), sid) {
+                log::warn!("recycle: the Recycle Bin folder of {root} is not owned by this user or system; refusing direct recycle");
+                return None;
+            }
+            Some(bin)
+        }
+    }
+}
+
+/// Evicts the oldest `$I`/`$R` entries (lowest `deleted` FILETIME first) from `bin` until
+/// `already - freed + needed <= max_bytes`. Returns the updated `already` byte count.
+fn evict_oldest_to_fit(bin: &Path, mut already: u64, needed: u64, max_bytes: u64) -> u64 {
+    if already.saturating_add(needed) <= max_bytes {
+        return already;
+    }
+    let Ok(rd) = std::fs::read_dir(bin) else { return already };
+    let mut entries: Vec<(u64, u64, PathBuf, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some(rest) = name.strip_prefix("$I") else { continue };
+        let i_path = e.path();
+        let r_path = bin.join(format!("$R{rest}"));
+        let (rec_size, deleted) = record_meta(&i_path).unwrap_or((0, 0));
+        let eff_size = if rec_size > 0 {
+            rec_size
+        } else {
+            std::fs::symlink_metadata(&r_path).map(|m| if m.is_dir() { size_of(&r_path).0 } else { m.len() }).unwrap_or(0)
+        };
+        entries.push((deleted, eff_size, i_path, r_path));
+    }
+    // Oldest deletion timestamp first (ties broken deterministically by path).
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    for (_, size, i_path, r_path) in entries {
+        if already.saturating_add(needed) <= max_bytes {
+            break;
+        }
+        let removed_r = match std::fs::symlink_metadata(&r_path) {
+            Ok(m) if m.file_type().is_symlink() => std::fs::remove_dir(&r_path).or_else(|_| std::fs::remove_file(&r_path)).is_ok(),
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&r_path).is_ok(),
+            Ok(m) => {
+                let mut perms = m.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&r_path, perms);
+                }
+                std::fs::remove_file(&r_path).is_ok()
+            }
+            Err(_) => true,
+        };
+        if removed_r {
+            let _ = std::fs::remove_file(&i_path);
+            already = already.saturating_sub(size);
+        }
+    }
+    already
 }
 
 /// Bytes in the bin folder `bin` (this user's on one drive): each `$R` item's size. A `$R` file is the item itself, so its size
@@ -317,31 +463,69 @@ fn owned_by_user_or_system(owner: Option<&str>, user: &str) -> bool {
     matches!(owner, Some(o) if o.eq_ignore_ascii_case(user) || o == "S-1-5-18" || o == "S-1-5-32-544")
 }
 
-/// Sends what it can of `paths` to the Recycle Bin by renaming (see the module notes) and returns the rest, for the shell's engine.
-/// Each item done is added to `tracker.results` as (original, its `$R` path), as the engine does. Nothing at all is done (all of
-/// `paths` come back) when the drive or the bin is not one this way is sure for.
+/// Sends what it can of `paths` to the Recycle Bin by renaming (NTFS, ReFS, FAT32, exFAT; supports
+/// multi-drive selections, auto-creating missing `$Recycle.Bin` folders, Explorer-style oldest-item
+/// eviction when `AUTO_EVICT` is on, and batched `rf-elevate` moves for protected folders) and
+/// returns the rest (network/removable drives, cloud-only placeholders, items larger than max bin
+/// size, or bin full with `AUTO_EVICT` off). Each recycled item is added to `tracker.results` as
+/// `(original, $R path)`.
 pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
-    let all = || paths.to_vec();
-    let Some(root) = paths.first().and_then(|p| drive_root(p)) else { return all() };
-    if paths.iter().any(|p| drive_root(p).as_deref() != Some(root.as_str())) || !crate::organize::on_fixed_drive(Path::new(&root)) || !is_ntfs(&root) {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    // Group by drive root while preserving drive encounter order so multi-drive selections work.
+    let mut groups: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    let mut rest = Vec::new();
+    for p in paths {
+        let Some(root) = drive_root(p) else {
+            rest.push(p.clone());
+            continue;
+        };
+        if let Some((_, list)) = groups.iter_mut().find(|(r, _)| r == &root) {
+            list.push(p.clone());
+        } else {
+            groups.push((root, vec![p.clone()]));
+        }
+    }
+    let total = paths.len() as u32;
+    let mut done_count = 0u32;
+    let mut any_recycled = false;
+    let sid = crate::dock::startuser::current_sid();
+
+    for (root, group) in groups {
+        if tracker.stopped() {
+            rest.extend(group);
+            continue;
+        }
+        let (group_rest, group_done) = recycle_on_drive(&root, &group, sid.as_deref(), tracker, total, &mut done_count);
+        if group_done > 0 {
+            any_recycled = true;
+        }
+        rest.extend(group_rest);
+    }
+    (tracker.on_progress)(total, total.saturating_sub(rest.len() as u32), None);
+    if any_recycled {
+        notify_bin();
+    }
+    rest
+}
+
+fn recycle_on_drive(
+    root: &str,
+    paths: &[PathBuf],
+    sid: Option<&str>,
+    tracker: &Arc<Tracker>,
+    total: u32,
+    done_count: &mut u32,
+) -> (Vec<PathBuf>, usize) {
+    let all = || (paths.to_vec(), 0);
+    if !crate::organize::on_fixed_drive(Path::new(root)) {
         return all();
     }
-    let Some(sid) = crate::dock::startuser::current_sid() else { return all() };
-    let bin = PathBuf::from(format!(r"{root}$Recycle.Bin\{sid}"));
-    if !bin.is_dir() {
-        // (Windows makes it, with its own permissions, the first time something is recycled: that time the engine does it)
-        return all();
-    }
-    // The bin must be the one Windows made for this user: neither it nor `$Recycle.Bin` a link to elsewhere, and owned by this user
-    // (or the system). A private security report: another local user who made or replaced that folder first
-    // would have had the recycled items renamed into a folder they control. Otherwise everything goes the shell's way.
-    let top = PathBuf::from(format!(r"{root}$Recycle.Bin"));
-    if is_reparse(&top) || is_reparse(&bin) || !owned_by_user_or_system(crate::security::owner_sid(&bin).as_deref(), &sid) {
-        log::warn!("recycle: the Recycle Bin folder of {root} is not the one Windows makes; the shell's engine recycles");
-        return all();
-    }
+    let Some(kind) = volume_bin_kind(root) else { return all() };
+    let Some(bin) = ensure_bin_dir(root, kind, sid) else { return all() };
+
     let bin_lower = PathBuf::from(format!(r"{root}$recycle.bin")).to_string_lossy().to_lowercase();
-    // (the same place, however it is written: `\\?\` in front or `/` between the names)
     let in_bin = |p: &Path| {
         let p = p.to_string_lossy().to_lowercase().replace('/', "\\");
         p.strip_prefix(r"\\?\").unwrap_or(&p).starts_with(&bin_lower)
@@ -349,48 +533,106 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     if paths.iter().any(|p| in_bin(p) || p.parent().is_none()) {
         return all();
     }
-    // The items' sizes (a walk of every file under them, on a few threads) and what the bin already holds, from the bin's own
-    // listing (a bin of tens of thousands of items made Windows' count, SHQueryRecycleBinW, take 96 s here, and every record's
-    // read 54 s: what is remembered from the last time and checked against the bin folder's modified time is read at once)
-    let sizes: Vec<(u64, bool)> = paths.iter().map(|p| size_of_parallel(p)).collect();
-    let settings = crate::organize::bin_settings(Path::new(&root));
-    let Some(already) = bin_held(&bin).or_else(|| bin_size(&root)) else { return all() };
-    if !crate::organize::bin_accepts(settings, already + sizes.iter().filter(|(_, cloud)| !cloud).map(|(size, _)| size).sum::<u64>()) {
+
+    let settings = crate::organize::bin_settings(Path::new(root));
+    if settings.disabled {
         return all();
+    }
+
+    let sizes: Vec<(u64, bool)> = paths.iter().map(|p| size_of_parallel(p)).collect();
+    let mut already = match bin_held(&bin).or_else(|| bin_size(root)) {
+        Some(b) => b,
+        None => return all(),
+    };
+
+    // Only sum items that individually fit within the drive's Recycle Bin cap.
+    let eligible_bytes: u64 = sizes
+        .iter()
+        .filter(|&&(size, cloud)| !cloud && settings.max_bytes.is_none_or(|max| size <= max))
+        .map(|&(size, _)| size)
+        .sum();
+    if let Some(max) = settings.max_bytes
+        && already.saturating_add(eligible_bytes) > max
+    {
+        if AUTO_EVICT.load(Ordering::Relaxed) {
+            already = evict_oldest_to_fit(&bin, already, eligible_bytes, max);
+        }
+        if already.saturating_add(eligible_bytes) > max {
+            return all();
+        }
     }
 
     let mut rest = Vec::new();
     let mut added = 0u64;
+    let mut recycled = 0usize;
     let deleted = now_filetime();
     let mut seed = deleted ^ (std::process::id() as u64).rotate_left(32);
+    // Items that hit `AccessDenied` during `MoveFileExW` are batched into ONE `rf-elevate` move call.
+    let mut denied_batch: Vec<(PathBuf, PathBuf, PathBuf, u64, bool)> = Vec::new();
+
     for (i, (p, &(size, cloud))) in paths.iter().zip(&sizes).enumerate() {
         if tracker.stopped() {
             rest.extend_from_slice(&paths[i..]);
             break;
         }
-        (tracker.on_progress)(paths.len() as u32, i as u32, p.file_name().map(|n| n.to_string_lossy().into_owned()));
-        if cloud {
-            // The Windows engine takes it: renaming it into the bin would fetch its whole content first (issue 2833).
+        (tracker.on_progress)(total, *done_count, p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        if cloud || settings.max_bytes.is_some_and(|max| size > max) {
             rest.push(p.clone());
             continue;
         }
         let original = p.to_string_lossy();
         let original = original.strip_prefix(r"\\?\").unwrap_or(&original).to_string();
         match recycle_one(p, &original, size, deleted, &bin, &mut seed) {
-            Some(r) => {
+            RecycleOne::Moved(r) => {
                 notify_gone(p, r.is_dir);
                 tracker.results.lock().unwrap().push((p.clone(), r.path));
                 added += size;
+                recycled += 1;
+                *done_count += 1;
             }
-            None => rest.push(p.clone()),
+            RecycleOne::NeedElevate { r_path, i_path, is_dir } if crate::engine_guard::use_native_engine() => {
+                denied_batch.push((p.clone(), r_path, i_path, size, is_dir));
+            }
+            RecycleOne::NeedElevate { i_path, .. } => {
+                let _ = std::fs::remove_file(&i_path);
+                rest.push(p.clone());
+            }
+            RecycleOne::Failed => rest.push(p.clone()),
         }
     }
-    (tracker.on_progress)(paths.len() as u32, (paths.len() - rest.len()) as u32, None);
-    if rest.len() < paths.len() {
-        notify_bin();
+
+    if !denied_batch.is_empty() {
+        let pairs: Vec<(PathBuf, PathBuf)> = denied_batch.iter().map(|(src, r, _, _, _)| (src.clone(), r.clone())).collect();
+        match crate::elevate_ops::run(crate::elevate_ops::ElevOp::Move(pairs)) {
+            crate::elevate_ops::ElevOutcome::Done => {
+                for (src, r, _, size, is_dir) in denied_batch {
+                    notify_gone(&src, is_dir);
+                    tracker.results.lock().unwrap().push((src, r));
+                    added += size;
+                    recycled += 1;
+                    *done_count += 1;
+                }
+            }
+            crate::elevate_ops::ElevOutcome::Declined => {
+                for (src, _, i_path, _, _) in denied_batch {
+                    let _ = std::fs::remove_file(&i_path);
+                    rest.push(src);
+                }
+                tracker.cancel.store(true, Ordering::Relaxed);
+            }
+            crate::elevate_ops::ElevOutcome::Failed(_) | crate::elevate_ops::ElevOutcome::Unavailable => {
+                for (src, _, i_path, _, _) in denied_batch {
+                    let _ = std::fs::remove_file(&i_path);
+                    rest.push(src);
+                }
+            }
+        }
+    }
+
+    if recycled > 0 {
         remember_added(&bin, already, added);
     }
-    rest
+    (rest, recycled)
 }
 
 /// Whether Windows is sure not to put an item of `size` bytes in the Recycle Bin, with the drive's bin `settings` and
@@ -419,10 +661,18 @@ struct Done {
     is_dir: bool,
 }
 
-/// One item: its `$I` written first, then the item renamed to its `$R` name; when the rename fails the `$I` goes again and
-/// `None` says the engine is to try.
-fn recycle_one(p: &Path, original: &str, size: u64, deleted: u64, bin: &Path, seed: &mut u64) -> Option<Done> {
-    let is_dir = std::fs::symlink_metadata(p).ok()?.is_dir();
+enum RecycleOne {
+    Moved(Done),
+    /// `$I` was written, but `MoveFileExW` returned `ERROR_ACCESS_DENIED`: caller may elevate in a batch.
+    NeedElevate { r_path: PathBuf, i_path: PathBuf, is_dir: bool },
+    Failed,
+}
+
+/// One item: its `$I` written first, then the item renamed to its `$R` name; on `ERROR_ACCESS_DENIED`
+/// keeps `$I` ready for batched elevation, and on any other failure removes `$I` cleanly.
+fn recycle_one(p: &Path, original: &str, size: u64, deleted: u64, bin: &Path, seed: &mut u64) -> RecycleOne {
+    let Ok(meta) = std::fs::symlink_metadata(p) else { return RecycleOne::Failed };
+    let is_dir = meta.is_dir();
     for _ in 0..20 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let (r, i) = bin_names(p, &six_of(*seed >> 16));
@@ -431,22 +681,30 @@ fn recycle_one(p: &Path, original: &str, size: u64, deleted: u64, bin: &Path, se
             continue;
         }
         // (create_new: never over another item's record)
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&i).ok()?;
+        let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&i) else {
+            return RecycleOne::Failed;
+        };
         if std::io::Write::write_all(&mut f, &info_bytes(size, deleted, original)).is_err() {
             drop(f);
             let _ = std::fs::remove_file(&i);
-            return None;
+            return RecycleOne::Failed;
         }
         drop(f);
         let (from, to) = (long_path(p), long_path(&r));
         // (no flags: a rename on the same drive, never over something, never a copy)
-        if unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }.is_ok() {
-            return Some(Done { path: r, is_dir });
+        match unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) } {
+            Ok(()) => return RecycleOne::Moved(Done { path: r, is_dir }),
+            Err(e) => {
+                let code = (e.code().0 & 0xFFFF) as i32;
+                if matches!(code, 5 | 1314) {
+                    return RecycleOne::NeedElevate { r_path: r, i_path: i, is_dir };
+                }
+                let _ = std::fs::remove_file(&i);
+                return RecycleOne::Failed;
+            }
         }
-        let _ = std::fs::remove_file(&i);
-        return None;
     }
-    None
+    RecycleOne::Failed
 }
 
 /// `SHUpdateRecycleBinIcon`: Windows looks at the bins again and sets the bin's full / empty state, which the desktop's icon and
@@ -647,6 +905,37 @@ mod tests {
         assert_eq!(drive_root(Path::new(r"c:\a")), Some(r"C:\".into()));
         assert_eq!(drive_root(Path::new(r"\\?\D:\a")), Some(r"D:\".into()));
         assert_eq!(drive_root(Path::new(r"\\server\share\a")), None);
+    }
+
+    #[test]
+    fn filesystem_classification_covers_ntfs_refs_fat32_and_exfat() {
+        assert_eq!(classify_fs("NTFS"), Some(BinKind::SidSubdir));
+        assert_eq!(classify_fs("ReFS"), Some(BinKind::SidSubdir));
+        assert_eq!(classify_fs("refs"), Some(BinKind::SidSubdir));
+        assert_eq!(classify_fs("FAT32"), Some(BinKind::FlatDir));
+        assert_eq!(classify_fs("exFAT"), Some(BinKind::FlatDir));
+        assert_eq!(classify_fs("FAT"), Some(BinKind::FlatDir));
+        assert_eq!(classify_fs("UDF"), None);
+        assert_eq!(classify_fs(""), None);
+    }
+
+    #[test]
+    fn oldest_items_are_evicted_first_to_make_room_in_full_bin() {
+        let bin = std::env::temp_dir().join(format!("rf-bin-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        // Write 3 entries with distinct deletion timestamps: oldest (100, 400B), mid (200, 400B), newest (300, 400B).
+        for (tag, ts, sz) in [("OLD001", 100u64, 400usize), ("MID002", 200, 400), ("NEW003", 300, 400)] {
+            std::fs::write(bin.join(format!("$I{tag}.dat")), info_bytes(sz as u64, ts, r"C:\x.dat")).unwrap();
+            std::fs::write(bin.join(format!("$R{tag}.dat")), vec![0u8; sz]).unwrap();
+        }
+        // Currently 1200B, max 1000B, need 500B -> must evict OLD001 (400B) and MID002 (400B), leaving NEW003 (400B).
+        let after = evict_oldest_to_fit(&bin, 1200, 500, 1000);
+        assert_eq!(after, 400);
+        assert!(!bin.join("$ROLD001.dat").exists() && !bin.join("$IOLD001.dat").exists());
+        assert!(!bin.join("$RMID002.dat").exists() && !bin.join("$IMID002.dat").exists());
+        assert!(bin.join("$RNEW003.dat").exists() && bin.join("$INEW003.dat").exists());
+        let _ = std::fs::remove_dir_all(&bin);
     }
 
     /// A folder of files goes to the real bin and comes back with Windows' own restore. Changes the user's Recycle Bin (one

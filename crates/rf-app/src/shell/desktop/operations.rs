@@ -303,6 +303,34 @@ impl DesktopView {
                 return;
             }
             cx.update(|cx| match clip {
+                Some((paths, _)) if paths.iter().any(|p| rf_win::recycle::in_bin(p)) => {
+                    if rf_win::engine_guard::use_native_engine() {
+                        let dest = dir.clone();
+                        let task = cx.background_executor().spawn(async move {
+                            rf_win::recycle::drop_into_native(&dest, &paths)
+                        });
+                        cx.spawn(async move |cx| match task.await {
+                            Ok(arrived) => {
+                                rf_win::sta::run_clipboard(|owner| {
+                                    let _ = rf_win::clipboard::clear(owner);
+                                });
+                                let _ = cx.update(|cx| {
+                                    crate::workspace::reload_bins(cx);
+                                    select_arrived(&this, arrived, at, cx);
+                                });
+                            }
+                            Err(e) => log::warn!("desktop paste from Recycle Bin: {e:#}"),
+                        })
+                        .detach();
+                    } else {
+                        let target = rf_win::ctxmenu::ShellTarget::Background(dir.clone());
+                        rf_win::sta::run(move |owner| {
+                            if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &target, "paste", (0, 0)) {
+                                log::warn!("desktop paste from Recycle Bin: {e:#}");
+                            }
+                        });
+                    }
+                }
                 Some((paths, kind)) => {
                     let cut = paths.clone();
                     crate::status_center::transfer_then(cx, kind, paths, dir, move |arrived, cx| {

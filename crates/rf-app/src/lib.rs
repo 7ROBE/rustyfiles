@@ -1672,6 +1672,11 @@ pub fn main() {
         update_splash::run();
         return;
     }
+    // Register the scoped elevated file-operations handler early so both browser windows and the
+    // shell/desktop host can perform protected-folder ops without Explorer's IFileOperation.
+    #[cfg(windows)]
+    crate::admin_helper::install_fileops_handler();
+
     // The start at sign-in: the dock first, before anything of the app's own is prepared (see `dock::control::start_early`). One
     // line in the log says how long after Explorer this process came, so that a slow sign-in can be read from the log afterwards.
     // Not for a test copy that runs beside the real app.

@@ -25,6 +25,9 @@ impl SettingsExt for Settings {
 
     fn apply_side_effects(&self) {
         rf_core::history::HOME_AS_THIS_PC.store(self.home_as_this_pc, Ordering::Relaxed);
+        rf_win::engine_guard::NATIVE_ENGINE.store(self.fileops_native_engine, Ordering::Relaxed);
+        rf_win::fastrecycle::AUTO_EVICT.store(self.recycle_auto_evict, Ordering::Relaxed);
+        rf_win::elevate_ops::REUSE_SESSION.store(self.fileops_elevate_reuse_session, Ordering::Relaxed);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::layout::set_icon_gap(self.dock_icon_gap as f32);
@@ -635,6 +638,24 @@ mod tests {
         assert!(Settings::parse_lenient("").unwrap().clip_windows_backend, "legacy settings default to Windows backend");
         let custom = Settings { clip_windows_backend: false, ..Default::default() };
         assert!(!Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap().clip_windows_backend);
+    }
+
+    #[test]
+    fn milestone3_fileops_settings_defaults_and_roundtrip() {
+        let def = Settings::default();
+        assert!(def.fileops_native_engine);
+        assert!(def.recycle_auto_evict);
+        assert!(!def.fileops_elevate_reuse_session);
+        let legacy = Settings::parse_lenient("").unwrap();
+        assert!(legacy.fileops_native_engine && legacy.recycle_auto_evict && !legacy.fileops_elevate_reuse_session);
+        let custom = Settings {
+            fileops_native_engine: false,
+            recycle_auto_evict: false,
+            fileops_elevate_reuse_session: true,
+            ..Default::default()
+        };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert!(!back.fileops_native_engine && !back.recycle_auto_evict && back.fileops_elevate_reuse_session);
     }
 
     #[test]

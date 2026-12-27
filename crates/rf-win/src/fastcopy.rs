@@ -842,6 +842,8 @@ pub struct Outcome {
     cancelled: bool,
     /// Windows' ransomware protection kept a new folder from being made (`protected`).
     blocked: bool,
+    /// At least one failed folder or file hit `AccessDenied` / `PermissionDenied` (eligible for `rf-elevate`).
+    need_elevate: bool,
 }
 
 /// Plans, asks about conflicts, journals the plan and runs a transfer with our engine (`rename`
@@ -899,12 +901,14 @@ fn short_of_room(need: u64, sources: &[PathBuf], dir: &Path) -> Option<u64> {
 }
 
 /// Creates the plan's folders parent-first and returns the outermost destination paths that could
-/// not be created, and whether Windows' ransomware protection refused one (`protected`).
-fn make_dirs(dirs: &[PathBuf], mut mkdir: impl FnMut(&Path) -> std::io::Result<()>) -> (Vec<PathBuf>, bool) {
+/// not be created, whether Windows' ransomware protection refused one (`protected`), and whether
+/// any failure was `PermissionDenied`.
+fn make_dirs(dirs: &[PathBuf], mut mkdir: impl FnMut(&Path) -> std::io::Result<()>) -> (Vec<PathBuf>, bool, bool) {
     let mut order: Vec<&PathBuf> = dirs.iter().collect();
     order.sort_by_key(|d| d.components().count());
     let mut failed: Vec<PathBuf> = Vec::new();
     let mut blocked = false;
+    let mut denied = false;
     for d in order {
         if failed.iter().any(|f| d.starts_with(f)) {
             continue;
@@ -915,10 +919,11 @@ fn make_dirs(dirs: &[PathBuf], mut mkdir: impl FnMut(&Path) -> std::io::Result<(
             }
             log::warn!("fastcopy: mkdir {}: {e}", d.display());
             blocked = blocked || d.parent().is_some_and(|parent| crate::protected::refused(parent, &e));
+            denied = denied || crate::elevate_ops::is_permission_denied(&e);
             failed.push(d.clone());
         }
     }
-    (failed, blocked)
+    (failed, blocked, denied)
 }
 
 /// Turns outermost failed destination folders into shell fallbacks and prunes their child jobs,
@@ -978,7 +983,7 @@ fn run_jobs_with_mkdir(
     already: Vec<(PathBuf, PathBuf)>,
     mkdir: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Outcome {
-    let (failed_dir_paths, blocked) = make_dirs(&p.dirs, mkdir);
+    let (failed_dir_paths, blocked, dir_denied) = make_dirs(&p.dirs, mkdir);
     let mut failed_dirs = prune_failed_dirs(&mut p, &failed_dir_paths, &mut journal);
     failed_dirs.append(&mut p.apart);
     let jobs = std::mem::take(&mut p.jobs);
@@ -995,6 +1000,7 @@ fn run_jobs_with_mkdir(
     };
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
+    let file_denied = std::sync::atomic::AtomicBool::new(false);
     let done = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, jobs.len().max(1)) {
@@ -1015,7 +1021,10 @@ fn run_jobs_with_mkdir(
                         }
                         Err(e) => {
                             if !run.cancelled() {
-                                log::info!("fastcopy: {} → shell ({e})", j.src.display());
+                                log::info!("fastcopy: {} → fallback ({e})", j.src.display());
+                                if crate::elevate_ops::is_win_permission_denied(&e) {
+                                    file_denied.store(true, Ordering::Relaxed);
+                                }
                                 failed.lock().unwrap().push(i);
                             }
                         }
@@ -1061,7 +1070,17 @@ fn run_jobs_with_mkdir(
         .collect();
     let mut copied = already;
     copied.extend(done_indices.into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
-    Outcome { undo, failed, failed_dirs, whole: p.whole, copied, src_dirs: p.src_dirs, cancelled, blocked }
+    Outcome {
+        undo,
+        failed,
+        failed_dirs,
+        whole: p.whole,
+        copied,
+        src_dirs: p.src_dirs,
+        cancelled,
+        blocked,
+        need_elevate: dir_denied || file_denied.load(Ordering::Relaxed),
+    }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -1132,7 +1151,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
     if same_dir && kind == Transfer::Move {
         return Ok(true);
     }
-    if same_dir && kind == Transfer::Copy && all_local && !crate::engine_guard::shell_present() {
+    if same_dir && kind == Transfer::Copy && all_local && crate::engine_guard::use_native_engine() {
         assign_same_folder_copy_names(sources, dest_dir, &tracker);
     } else if same_dir || !all_local {
         return crate::fileops::transfer_tracked(kind, sources, dest_dir, tracker);
@@ -1204,6 +1223,40 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     // its last value would read as a speed of 0 with no time left while the percentage moves
     tracker.bytes.set(0, 0);
     let mut ok = true;
+    // When native engine is active and local folders/files failed due to `AccessDenied` (e.g.
+    // `Program Files`, `Windows`, `ProgramData`), batch all denied pairs into ONE `rf-elevate`
+    // operation so pasting a folder + files prompts UAC at most once (or zero times with session reuse).
+    let mut failed_dirs = out.failed_dirs;
+    let mut files = out.failed;
+    if out.need_elevate && crate::engine_guard::use_native_engine() {
+        let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for f in &failed_dirs {
+            if local_fs(&f.src) && local_fs(&f.dst) {
+                pairs.push((f.src.clone(), f.dst.clone()));
+            }
+        }
+        for (s, d) in &files {
+            if local_fs(s) && local_fs(d) {
+                pairs.push((s.clone(), d.clone()));
+            }
+        }
+        if !pairs.is_empty() {
+            let op = match kind {
+                Transfer::Copy => crate::elevate_ops::ElevOp::Copy(pairs.clone()),
+                Transfer::Move => crate::elevate_ops::ElevOp::Move(pairs.clone()),
+            };
+            match crate::elevate_ops::run(op) {
+                crate::elevate_ops::ElevOutcome::Done => {
+                    tracker.results.lock().unwrap().extend(pairs);
+                    failed_dirs.retain(|f| !(local_fs(&f.src) && local_fs(&f.dst)));
+                    files.retain(|(s, d)| !(local_fs(s) && local_fs(d)));
+                }
+                crate::elevate_ops::ElevOutcome::Declined => return Ok(false),
+                crate::elevate_ops::ElevOutcome::Failed(msg) => anyhow::bail!("{msg}"),
+                crate::elevate_ops::ElevOutcome::Unavailable => {}
+            }
+        }
+    }
     // Leftovers go to the shell's engine. With no shell it refuses them, and our engine has ALREADY copied the rest: the refusal is
     // counted and the verification and (for a move) the removal of the verified sources still happen, then the user is told how many
     // items are left (`PartlyDone`), instead of being told nothing changed while the copies sit at the destination.
@@ -1213,13 +1266,12 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     }
     // failed folders (mkdir refused): one shell call per existing destination parent (issue 3637)
     let mut dirs_by_parent: Vec<(PathBuf, Vec<&DirFallback>)> = Vec::new();
-    for f in &out.failed_dirs {
+    for f in &failed_dirs {
         match dirs_by_parent.iter_mut().find(|(p, _)| p == &f.parent) {
             Some((_, v)) => v.push(f),
             None => dirs_by_parent.push((f.parent.clone(), vec![f])),
         }
     }
-    let mut files = out.failed.clone();
     for (parent, group) in dirs_by_parent {
         let t = leftover_tracker(tracker);
         let mut srcs = Vec::with_capacity(group.len());
@@ -1282,7 +1334,7 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
                 walk_dirs(s, &mut dirs);
             }
         }
-        dirs.retain(|d| !out.failed_dirs.iter().any(|f| d.starts_with(&f.src)));
+        dirs.retain(|d| !failed_dirs.iter().any(|f| d.starts_with(&f.src)));
         dirs.sort_by_key(|d| d.components().count());
         dirs.dedup();
         if !crate::fastdelete::remove_verified(&files, &dirs) {
@@ -2686,6 +2738,7 @@ mod tests {
             src_dirs: Vec::new(),
             cancelled: false,
             blocked: false,
+            need_elevate: false,
         };
         (src, dst, out)
     }
@@ -2998,6 +3051,7 @@ mod tests {
             src_dirs: Vec::new(),
             cancelled: false,
             blocked: false,
+            need_elevate: false,
         };
         let t = Arc::new(tracker());
         assert!(finish(Transfer::Copy, &[src.join("a.txt"), src.join("b.txt")], &dst, &t, out).unwrap());

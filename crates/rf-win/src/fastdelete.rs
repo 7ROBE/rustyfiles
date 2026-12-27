@@ -174,6 +174,7 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
         let d = done.load(Ordering::Relaxed).min(total);
         (tracker.on_progress)(1000, (d * 1000 / total) as u32, name);
     };
+    let saw_denied = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, files.len().max(1)) {
             s.spawn(|| {
@@ -182,6 +183,9 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { return };
                     if let Err(e) = remove_file(f) {
+                        if crate::elevate_ops::is_permission_denied(&e) {
+                            saw_denied.store(true, Ordering::Relaxed);
+                        }
                         log::info!("fastdelete: {} ({e})", f.display());
                     }
                     let n = done.fetch_add(1, Ordering::Relaxed);
@@ -200,6 +204,9 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
             return Ok(false);
         }
         if let Err(e) = remove_link_or_dir(l) {
+            if crate::elevate_ops::is_permission_denied(&e) {
+                saw_denied.store(true, Ordering::Relaxed);
+            }
             log::info!("fastdelete: link {} ({e})", l.display());
         }
         done.fetch_add(1, Ordering::Relaxed);
@@ -210,12 +217,15 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
             return Ok(false);
         }
         if let Err(e) = remove_link_or_dir(d) {
+            if crate::elevate_ops::is_permission_denied(&e) {
+                saw_denied.store(true, Ordering::Relaxed);
+            }
             log::info!("fastdelete: dir {} ({e})", d.display());
         }
         done.fetch_add(1, Ordering::Relaxed);
     }
     report(None);
-    // whatever is still there goes to the shell (it shows what is wrong, offers elevation)
+    // whatever is still there goes to rf-elevate (when AccessDenied and native engine active) or the shell
     let left: Vec<PathBuf> = paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok() && !to_shell.contains(p)).cloned().collect();
     to_shell.extend(left);
     let mut ok = true;
@@ -223,11 +233,25 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
         return Ok(to_shell.is_empty());
     }
     #[cfg(test)]
-    if !to_shell.is_empty() {
+    if !to_shell.is_empty() && !saw_denied.load(Ordering::Relaxed) {
         panic!("would hand to the shell: {to_shell:?}");
     }
     if !to_shell.is_empty() {
-        ok = crate::fileops::delete_tracked(&to_shell, true, tracker)?;
+        let mut handled_elevated = false;
+        if saw_denied.load(Ordering::Relaxed) && crate::engine_guard::use_native_engine() {
+            match crate::elevate_ops::run(crate::elevate_ops::ElevOp::Delete(to_shell.clone())) {
+                crate::elevate_ops::ElevOutcome::Done => {
+                    handled_elevated = true;
+                    ok = true;
+                }
+                crate::elevate_ops::ElevOutcome::Declined => return Ok(false),
+                crate::elevate_ops::ElevOutcome::Failed(msg) => anyhow::bail!("{msg}"),
+                crate::elevate_ops::ElevOutcome::Unavailable => {}
+            }
+        }
+        if !handled_elevated {
+            ok = crate::fileops::delete_tracked(&to_shell, true, tracker)?;
+        }
     }
     let mut parents: Vec<&Path> = paths.iter().filter_map(|p| p.parent()).collect();
     parents.dedup();

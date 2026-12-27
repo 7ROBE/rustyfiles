@@ -80,14 +80,26 @@ pub enum Plan {
     Refuse,
 }
 
+/// Mirrors Settings → `fileops_native_engine` (default `true`):
+/// - `true`: prefer our pure-Rust file operations engine (native Recycle Bin, native Bin cut/drag/paste,
+///   same-folder copy, and `rf-elevate` for protected folders) even when Explorer is running.
+/// - `false`: use Windows' `IFileOperation` when Explorer is running, falling back to pure-Rust in Shell mode.
+pub static NATIVE_ENGINE: AtomicBool = AtomicBool::new(true);
+
+/// Whether file operations should prefer our pure-Rust engine right now: always true when Explorer is
+/// absent (Shell mode), and also true whenever `NATIVE_ENGINE` is enabled.
+pub fn use_native_engine() -> bool {
+    !shell_present() || NATIVE_ENGINE.load(Ordering::Relaxed)
+}
+
 /// The decision, pure.
 pub fn plan(op: Op, shell_present: bool) -> Plan {
     if shell_present {
         return Plan::Shell;
     }
     match op {
-        Op::Rename | Op::PermanentDelete | Op::RestoreFromBin | Op::DeleteFromBin => Plan::Own,
-        Op::RecycleDelete | Op::Copy | Op::Move => Plan::Refuse,
+        Op::Rename | Op::PermanentDelete | Op::RecycleDelete | Op::RestoreFromBin | Op::DeleteFromBin => Plan::Own,
+        Op::Copy | Op::Move => Plan::Refuse,
     }
 }
 
@@ -314,12 +326,24 @@ mod tests {
     fn without_a_shell_each_kind_has_its_own_answer() {
         assert_eq!(plan(Op::Rename, false), Plan::Own, "a rename is a plain file call");
         assert_eq!(plan(Op::PermanentDelete, false), Plan::Own, "our parallel delete does it");
+        assert_eq!(plan(Op::RecycleDelete, false), Plan::Own, "native fastrecycle handles all local fixed filesystems without Explorer");
         assert_eq!(plan(Op::RestoreFromBin, false), Plan::Own, "native $I/$R restore works without Explorer");
         assert_eq!(plan(Op::DeleteFromBin, false), Plan::Own, "native $R+$I delete works without Explorer");
-        for op in [Op::RecycleDelete, Op::Copy, Op::Move] {
-            assert_eq!(plan(Op::RecycleDelete, false), Plan::Refuse);
-            assert_eq!(plan(op, false), Plan::Refuse, "{op:?} must be refused, never started");
+        for op in [Op::Copy, Op::Move] {
+            assert_eq!(plan(op, false), Plan::Refuse, "{op:?} shell-only fallback must be refused, never started");
         }
+    }
+
+    #[test]
+    fn native_engine_preference_always_wins_without_shell_and_follows_switch_with_shell() {
+        let prev = NATIVE_ENGINE.load(Ordering::Relaxed);
+        NATIVE_ENGINE.store(true, Ordering::Relaxed);
+        with_forced_shell(true, || assert!(use_native_engine()));
+        with_no_shell(|| assert!(use_native_engine()));
+        NATIVE_ENGINE.store(false, Ordering::Relaxed);
+        with_forced_shell(true, || assert!(!use_native_engine()));
+        with_no_shell(|| assert!(use_native_engine()));
+        NATIVE_ENGINE.store(prev, Ordering::Relaxed);
     }
 
     #[test]

@@ -12,6 +12,8 @@ fn main() {
         Some(rf_elevate::Command::Uninstall { sid }) => rf_elevate::win::uninstall(&sid),
         #[cfg(windows)]
         Some(rf_elevate::Command::Serve) => rf_elevate::win::serve(),
+        #[cfg(windows)]
+        Some(rf_elevate::Command::RunOp { manifest }) => rf_elevate::win::run_op_manifest(&manifest),
         #[cfg(not(windows))]
         Some(_) => rf_elevate::exit::FAILED,
     };

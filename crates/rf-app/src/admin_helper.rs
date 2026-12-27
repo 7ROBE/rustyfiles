@@ -317,6 +317,52 @@ pub fn usb_resume(device_id: &str) -> Result<(), String> {
     }
 }
 
+/// Installs the process-wide `rf_win::elevate_ops` handler backed by `rustyfiles-elevated.exe`
+/// (v11). Must be called early at startup so both main browser windows and the shell/desktop host
+/// can perform protected-folder operations without Windows Explorer's `IFileOperation`.
+pub fn install_fileops_handler() {
+    use rf_win::elevate_ops::{ElevOp, ElevOutcome};
+    rf_win::elevate_ops::set_handler(std::sync::Arc::new(|op, reuse_session| {
+        let req = match op {
+            ElevOp::Mkdir(p) => rf_elevate::FileOp::Mkdir { path: p.to_string_lossy().into_owned() },
+            ElevOp::Mkfile(p) => rf_elevate::FileOp::Mkfile { path: p.to_string_lossy().into_owned() },
+            ElevOp::Rename { from, to } => rf_elevate::FileOp::Rename {
+                from: from.to_string_lossy().into_owned(),
+                to: to.to_string_lossy().into_owned(),
+            },
+            ElevOp::Delete(paths) => rf_elevate::FileOp::Delete {
+                paths: paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+            },
+            ElevOp::Copy(pairs) => rf_elevate::FileOp::Copy {
+                pairs: pairs.into_iter().map(|(s, d)| (s.to_string_lossy().into_owned(), d.to_string_lossy().into_owned())).collect(),
+            },
+            ElevOp::Move(pairs) => rf_elevate::FileOp::Move {
+                pairs: pairs.into_iter().map(|(s, d)| (s.to_string_lossy().into_owned(), d.to_string_lossy().into_owned())).collect(),
+            },
+        };
+        let map_res = |r: rf_elevate::win::FileOpResult| match r {
+            rf_elevate::win::FileOpResult::Ok => ElevOutcome::Done,
+            rf_elevate::win::FileOpResult::Declined => ElevOutcome::Declined,
+            rf_elevate::win::FileOpResult::Unavailable => ElevOutcome::Unavailable,
+            rf_elevate::win::FileOpResult::Failed(m) => ElevOutcome::Failed(m),
+        };
+        if reuse_session && ON.load(Ordering::Relaxed) {
+            match map_res(rf_elevate::win::call_file_op_pipe(&req)) {
+                ElevOutcome::Unavailable => {}
+                other => return other,
+            }
+        }
+        let Some(helper) = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join(rf_elevate::EXE_NAME)))
+            .filter(|p| p.is_file())
+        else {
+            return ElevOutcome::Unavailable;
+        };
+        map_res(rf_elevate::win::run_file_op_uac(&helper, &req))
+    }));
+}
+
 /// Turns the switch: `on` is what the user asked for.
 pub fn toggle(on: bool, cx: &mut App) {
     if BUSY.swap(true, Ordering::Relaxed) {

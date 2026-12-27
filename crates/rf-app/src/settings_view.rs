@@ -9081,6 +9081,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             Some(t!("Kopyalama, başka sürücüye taşıma ve kalıcı silme kendi paralel motorumuzla. Kapalıyken her şey Windows'un motoruyla yapılır.")),
             sw("fast-ops", p, s.fast_file_ops, |s, v| s.fast_file_ops = v),
         ),
+        card(
+            p,
+            L::Cpu,
+            t!("Her zaman yerel Rust dosya motorunu kullan"),
+            Some(t!("Explorer çalışırken bile Geri Dönüşüm Kutusu, kes/sürükle, aynı klasöre kopyalama ve korumalı klasörler için yerel Rust motorunu kullanır. Kapalıyken Explorer varsa Windows motoru kullanılır.")),
+            sw("fileops-native-engine", p, s.fileops_native_engine, |s, v| s.fileops_native_engine = v),
+        ),
         disk_kinds(p, s, cx),
     ]);
     part_at(out.len(), Sub::FilesDelete);
@@ -9089,8 +9096,15 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::Trash,
             t!("Hızlı Geri Dönüşüm Kutusu"),
-            Some(t!("NTFS sürücülerde silinen öğeler Geri Dönüşüm Kutusu'na tek adımda taşınır (20.000 dosya bir saniyeden kısa). Kapalıyken Windows'un motoru kullanılır.")),
+            Some(t!("NTFS, ReFS, FAT32 ve exFAT sürücülerde silinen öğeler Geri Dönüşüm Kutusu'na tek adımda taşınır (20.000 dosya bir saniyeden kısa). Kapalıyken Windows'un motoru kullanılır.")),
             sw("fast-recycle", p, s.fast_recycle, |s, v| s.fast_recycle = v),
+        ),
+        card(
+            p,
+            L::Trash,
+            t!("Geri Dönüşüm Kutusu dolunca en eski öğeleri temizle"),
+            Some(t!("Geri Dönüşüm Kutusu doluysa ama silinen öğe kota sınırına sığıyorsa en eski öğeler kendiliğinden kaldırılır (Explorer gibi). Kapalıyken eski öğeler sessizce silinmez.")),
+            sw("recycle-auto-evict", p, s.recycle_auto_evict, |s, v| s.recycle_auto_evict = v),
         ),
     ]);
     part_at(out.len(), Sub::FilesCopy);
@@ -9317,6 +9331,13 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }
         out.push(row.into_any_element());
     }
+    out.push(card(
+        p,
+        L::ShieldCheck,
+        t!("Korumalı klasörlerde yönetici oturumunu yeniden kullan"),
+        Some(t!("Açıkken yönetici yardımcısı açıksa Program Files, Windows ve ProgramData işlemlerinde her seferinde UAC sormadan etkin oturum kullanılır. Kapalıyken Windows Explorer gibi işlem başına UAC sorar.")),
+        sw("fileops-elevate-reuse", p, s.fileops_elevate_reuse_session, |s, v| s.fileops_elevate_reuse_session = v),
+    ));
     // rustyfiles as the Windows shell from the next sign-in (experimental): the per-user Winlogon Shell value names the guard, which
     // gives Explorer back on its own when the shell cannot run (rf_win::shell_switch). Only an installed copy has the guard.
     part_at(out.len(), Sub::WindowsExplorer);

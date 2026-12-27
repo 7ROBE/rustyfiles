@@ -20,12 +20,12 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetDriveTypeW, GetVolumeInformationW, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    GetDriveTypeW, GetVolumeInformationW, MOVE_FILE_FLAGS, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     WriteFile,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PeekNamedPipe,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PeekNamedPipe,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl};
@@ -243,8 +243,8 @@ impl Drop for Sd {
 
 fn read_line(h: HANDLE) -> Option<String> {
     let mut out = Vec::new();
-    let mut b = [0u8; 512];
-    while out.len() < 65536 {
+    let mut b = [0u8; 4096];
+    while out.len() < (8 << 20) {
         let mut n = 0u32;
         unsafe { ReadFile(h, Some(&mut b), Some(&mut n), None) }.ok()?;
         if n == 0 {
@@ -754,22 +754,339 @@ fn serve_delete_shared(pipe: HANDLE, paths: &[String]) {
     write_line(pipe, &if left == 0 { "ok".to_string() } else { format!("err {left} left") });
 }
 
-/// One item, never following a link: a link is removed as itself, a folder with what is in it, a file with its read-only mark taken off.
+/// One item, never following a link: a link is removed as itself, a folder with what is in it
+/// (clearing read-only flags inside first so protected system/app files remove cleanly), a file with
+/// its read-only mark taken off.
 fn delete_item(p: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(p)?;
     if meta.file_type().is_symlink() {
         return std::fs::remove_dir(p).or_else(|_| std::fs::remove_file(p));
     }
     if meta.is_dir() {
+        clear_readonly_tree(p);
         return std::fs::remove_dir_all(p);
     }
+    clear_readonly(p, &meta);
+    std::fs::remove_file(p)
+}
+
+fn clear_readonly(p: &Path, meta: &std::fs::Metadata) {
     let mut perms = meta.permissions();
     if perms.readonly() {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         let _ = std::fs::set_permissions(p, perms);
     }
-    std::fs::remove_file(p)
+}
+
+fn clear_readonly_tree(dir: &Path) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            clear_readonly(&cur, &meta);
+        }
+        if let Ok(rd) = std::fs::read_dir(&cur) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    clear_readonly(&p, &meta);
+                    if meta.is_dir() {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Copies a single file or directory tree (without following symlinks/junctions into loops).
+fn copy_item(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        // Recreate symlink target if readable, else fall back to plain file copy.
+        if let Ok(target) = std::fs::read_link(src) {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if meta.is_dir() {
+                return std::os::windows::fs::symlink_dir(target, dst);
+            }
+            return std::os::windows::fs::symlink_file(target, dst);
+        }
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_item(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(dm) = std::fs::symlink_metadata(dst) {
+        clear_readonly(dst, &dm);
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
+/// Moves a single file or directory: instant atomic rename on the same volume, or recursive copy +
+/// remove on cross-volume moves (`ERROR_NOT_SAME_DEVICE = 17`).
+fn move_item(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(dm) = std::fs::symlink_metadata(dst) && !dm.is_dir() {
+        clear_readonly(dst, &dm);
+    }
+    let from = wide(src.as_os_str());
+    let to = wide(dst.as_os_str());
+    match unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_REPLACE_EXISTING) } {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let code = (e.code().0 & 0xFFFF) as u32;
+            // ERROR_NOT_SAME_DEVICE (17) or directory-replace across volumes
+            if code == 17 {
+                copy_item(src, dst)?;
+                delete_item(src)?;
+                Ok(())
+            } else {
+                Err(std::io::Error::from_raw_os_error(code as i32))
+            }
+        }
+    }
+}
+
+/// Executes a validated [`crate::FileOp`] in the elevated process.
+pub fn execute_file_op(op: &crate::FileOp) -> Result<(), String> {
+    if !op.validate() {
+        return Err("refused".to_string());
+    }
+    match op {
+        crate::FileOp::Mkdir { path } => {
+            std::fs::create_dir(path).map_err(|e| format!("{e}"))
+        }
+        crate::FileOp::Mkfile { path } => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(|_| ())
+                .map_err(|e| format!("{e}"))
+        }
+        crate::FileOp::Rename { from, to } => {
+            let a = wide(std::ffi::OsStr::new(from));
+            let b = wide(std::ffi::OsStr::new(to));
+            unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }
+                .map_err(|e| format!("{}", std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF)))
+        }
+        crate::FileOp::Delete { paths } => {
+            let mut failed = 0usize;
+            let mut first_err = String::new();
+            for p in paths {
+                if let Err(e) = delete_item(Path::new(p)) {
+                    failed += 1;
+                    if first_err.is_empty() {
+                        first_err = format!("{e}");
+                    }
+                }
+            }
+            if failed == 0 { Ok(()) } else { Err(format!("{failed} left: {first_err}")) }
+        }
+        crate::FileOp::Copy { pairs } => {
+            let mut failed = 0usize;
+            let mut first_err = String::new();
+            for (s, d) in pairs {
+                if let Err(e) = copy_item(Path::new(s), Path::new(d)) {
+                    failed += 1;
+                    if first_err.is_empty() {
+                        first_err = format!("{e}");
+                    }
+                }
+            }
+            if failed == 0 { Ok(()) } else { Err(format!("{failed} left: {first_err}")) }
+        }
+        crate::FileOp::Move { pairs } => {
+            let mut failed = 0usize;
+            let mut first_err = String::new();
+            for (s, d) in pairs {
+                if let Err(e) = move_item(Path::new(s), Path::new(d)) {
+                    failed += 1;
+                    if first_err.is_empty() {
+                        first_err = format!("{e}");
+                    }
+                }
+            }
+            if failed == 0 { Ok(()) } else { Err(format!("{failed} left: {first_err}")) }
+        }
+    }
+}
+
+/// Image path of the client process connected to `pipe`.
+fn client_image(pipe: HANDLE) -> Option<PathBuf> {
+    unsafe {
+        let mut pid = 0u32;
+        GetNamedPipeClientProcessId(pipe, &mut pid).ok()?;
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(p);
+        r.ok()?;
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+}
+
+/// Whether the process at the other end of the pipe is `rustyfiles.exe`.
+fn client_is_rustyfiles(pipe: HANDLE) -> bool {
+    client_image(pipe)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("rustyfiles.exe")))
+        .unwrap_or(false)
+}
+
+/// Elevated confirmation fallback when a non-rustyfiles process connects to the Admin Helper pipe
+/// and requests a `fileop` (defense-in-depth against UIPI-bypassing local callers).
+fn confirm_untrusted_file_op(op: &crate::FileOp) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    };
+    let summary = match op {
+        crate::FileOp::Mkdir { path } => format!("Create folder:\n  {path}"),
+        crate::FileOp::Mkfile { path } => format!("Create file:\n  {path}"),
+        crate::FileOp::Rename { from, to } => format!("Rename:\n  {from}\n-> {to}"),
+        crate::FileOp::Delete { paths } => format!("Permanently delete {} item(s), first:\n  {}", paths.len(), paths.first().map(String::as_str).unwrap_or("")),
+        crate::FileOp::Copy { pairs } => format!("Copy {} item(s), first target:\n  {}", pairs.len(), pairs.first().map(|(_, d)| d.as_str()).unwrap_or("")),
+        crate::FileOp::Move { pairs } => format!("Move {} item(s), first target:\n  {}", pairs.len(), pairs.first().map(|(_, d)| d.as_str()).unwrap_or("")),
+    };
+    let text = format!("Another program requested an elevated file operation through the rustyfiles helper:\n\n{summary}\n\nDid you ask for this? If unsure, choose No.");
+    let answer = unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("rustyfiles administrator helper"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL)
+    };
+    answer == IDYES
+}
+
+fn serve_file_op(pipe: HANDLE, op: &crate::FileOp) {
+    if !op.validate() {
+        write_line(pipe, "err refused");
+        return;
+    }
+    if !client_is_rustyfiles(pipe) && !confirm_untrusted_file_op(op) {
+        write_line(pipe, "declined");
+        return;
+    }
+    match execute_file_op(op) {
+        Ok(()) => {
+            write_line(pipe, "ok");
+        }
+        Err(msg) => {
+            let clean = msg.replace(['\r', '\n'], " ");
+            write_line(pipe, &format!("err {clean}"));
+        }
+    }
+}
+
+/// `run-op <manifest>`: runs one scoped [`crate::FileOp`] via per-operation UAC (`ShellExecuteExW("runas")`).
+/// Reads and deletes `<manifest>`, executes the operation, and writes `"ok\n"` or `"err ...\n"` to `<manifest>.res`.
+pub fn run_op_manifest(manifest: &str) -> u32 {
+    if !is_elevated() {
+        return exit::NOT_ELEVATED;
+    }
+    let path = PathBuf::from(manifest);
+    let res_path = PathBuf::from(format!("{manifest}.res"));
+    let write_res = |line: &str| {
+        let _ = std::fs::write(&res_path, format!("{line}\n"));
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        write_res("err manifest missing");
+        return exit::FAILED;
+    };
+    if meta.len() > (8 << 20) {
+        let _ = std::fs::remove_file(&path);
+        write_res("err manifest too large");
+        return exit::FAILED;
+    }
+    let content = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    let Ok(line) = content else {
+        write_res("err manifest unreadable");
+        return exit::FAILED;
+    };
+    let Some(Request::FileOp(op)) = Request::parse(&line) else {
+        write_res("err refused");
+        return exit::BAD_ARGS;
+    };
+    match execute_file_op(&op) {
+        Ok(()) => {
+            write_res("ok");
+            exit::OK
+        }
+        Err(msg) => {
+            write_res(&format!("err {}", msg.replace(['\r', '\n'], " ")));
+            exit::FAILED
+        }
+    }
+}
+
+/// Result of running a scoped [`crate::FileOp`] through `rustyfiles-elevated.exe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOpResult {
+    Ok,
+    Declined,
+    Unavailable,
+    Failed(String),
+}
+
+/// Runs `op` via a fresh per-operation Windows UAC prompt (`ShellExecuteExW("runas")`) on `helper`.
+/// Works even when the Admin Helper scheduled task is turned off. Blocking — run off the UI thread.
+pub fn run_file_op_uac(helper: &Path, op: &crate::FileOp) -> FileOpResult {
+    if !op.validate() || !helper.is_file() {
+        return FileOpResult::Unavailable;
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!("rf-elevop-{}-{nonce}.req", std::process::id()));
+    let res_path = PathBuf::from(format!("{}.res", base.display()));
+    if std::fs::write(&base, format!("{}\n", Request::FileOp(op.clone()).line())).is_err() {
+        return FileOpResult::Failed("could not write elevated request manifest".into());
+    }
+    let args = format!("run-op \"{}\"", base.display());
+    let prompt = run_elevated(helper, &args);
+    let _ = std::fs::remove_file(&base);
+    let result_text = std::fs::read_to_string(&res_path).ok().map(|s| s.trim().to_string());
+    let _ = std::fs::remove_file(&res_path);
+    match prompt {
+        PromptResult::Declined => FileOpResult::Declined,
+        PromptResult::NotStarted => FileOpResult::Unavailable,
+        PromptResult::Ran(code) if code == exit::OK => FileOpResult::Ok,
+        PromptResult::Ran(code) => {
+            let msg = result_text
+                .and_then(|s| s.strip_prefix("err ").map(str::to_string))
+                .unwrap_or_else(|| format!("elevated helper exited with code {code}"));
+            FileOpResult::Failed(msg)
+        }
+    }
+}
+
+/// Runs `op` over the active Admin Helper scheduled-task pipe (reusing the 60 s idle session with
+/// zero repeated UAC prompts). Returns `FileOpResult::Unavailable` if the task is off or older than v11.
+pub fn call_file_op_pipe(op: &crate::FileOp) -> FileOpResult {
+    if !op.validate() {
+        return FileOpResult::Failed("refused".into());
+    }
+    match call(&Request::FileOp(op.clone())) {
+        Ok(ans) if ans == "ok" => FileOpResult::Ok,
+        Ok(ans) if ans == "declined" => FileOpResult::Declined,
+        // v10 or older helper does not recognize `fileop\t` and answers `"refused"`.
+        Ok(ans) if ans == "refused" => FileOpResult::Unavailable,
+        Ok(ans) => FileOpResult::Failed(ans.strip_prefix("err ").unwrap_or(&ans).to_string()),
+        Err(_) => FileOpResult::Unavailable,
+    }
 }
 
 fn serve_shortcut(pipe: HANDLE, req: &crate::ShortcutSave) {
@@ -1029,6 +1346,11 @@ pub fn serve() -> u32 {
                 serve_delete_shared(pipe, paths);
                 busy.store(false, Ordering::Relaxed);
             }
+            Some(Request::FileOp(ref op)) => {
+                busy.store(true, Ordering::Relaxed);
+                serve_file_op(pipe, op);
+                busy.store(false, Ordering::Relaxed);
+            }
             None => {
                 write_line(pipe, "refused");
             }
@@ -1254,5 +1576,55 @@ mod tests {
             std::env::set_var("ProgramFiles", r"C:\Users\Public");
         }
         assert_eq!(super::installed_exe(), before);
+    }
+
+    #[test]
+    fn execute_file_op_handles_mkdir_mkfile_copy_rename_move_and_readonly_delete() {
+        use crate::FileOp;
+        let root = std::env::temp_dir().join(format!("rf-elevate-fileop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let sub = root.join("sub");
+        super::execute_file_op(&FileOp::Mkdir { path: sub.to_string_lossy().into_owned() }).unwrap();
+        assert!(sub.is_dir());
+
+        let file = sub.join("a.txt");
+        super::execute_file_op(&FileOp::Mkfile { path: file.to_string_lossy().into_owned() }).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+
+        let renamed = sub.join("b.txt");
+        super::execute_file_op(&FileOp::Rename {
+            from: file.to_string_lossy().into_owned(),
+            to: renamed.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        assert!(!file.exists() && std::fs::read(&renamed).unwrap() == b"hello");
+
+        let copy_dir = root.join("copied");
+        super::execute_file_op(&FileOp::Copy {
+            pairs: vec![(sub.to_string_lossy().into_owned(), copy_dir.to_string_lossy().into_owned())],
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(copy_dir.join("b.txt")).unwrap(), b"hello");
+
+        let moved_dir = root.join("moved");
+        super::execute_file_op(&FileOp::Move {
+            pairs: vec![(copy_dir.to_string_lossy().into_owned(), moved_dir.to_string_lossy().into_owned())],
+        })
+        .unwrap();
+        assert!(!copy_dir.exists() && std::fs::read(moved_dir.join("b.txt")).unwrap() == b"hello");
+
+        // Make a file read-only inside `moved_dir` and verify elevated delete still removes the tree.
+        let ro = moved_dir.join("b.txt");
+        let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro, perms).unwrap();
+        super::execute_file_op(&FileOp::Delete {
+            paths: vec![sub.to_string_lossy().into_owned(), moved_dir.to_string_lossy().into_owned()],
+        })
+        .unwrap();
+        assert!(!sub.exists() && !moved_dir.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

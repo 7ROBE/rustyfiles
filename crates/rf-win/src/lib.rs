@@ -54,6 +54,7 @@ pub mod drives;
 pub mod encoding;
 #[cfg(windows)]
 pub mod emoji;
+pub mod elevate_ops;
 pub mod engine_guard;
 pub mod fastcopy;
 pub mod fastdelete;

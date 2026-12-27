@@ -1075,14 +1075,37 @@ impl FolderView {
                     Some((paths, kind)) if paths.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) => {
                         crate::status_center::transfer_paste(cx, origin, kind, paths, dir, select);
                     }
-                    // items cut in the Recycle Bin: the shell restores them here under their own names (`rf_win::recycle::cut`)
+                    // items cut in the Recycle Bin: restore them directly here under their original `$I` names
+                    // without Explorer when native engine is active, else via the shell's "paste" verb.
                     Some((paths, _)) if paths.iter().any(|p| rf_win::recycle::in_bin(p)) => {
-                        let target = rf_win::ctxmenu::ShellTarget::Background(dir.clone());
-                        rf_win::sta::run(move |owner| {
-                            if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &target, "paste", (0, 0)) {
-                                log::warn!("paste from the Recycle Bin: {e:#}");
-                            }
-                        });
+                        if rf_win::engine_guard::use_native_engine() {
+                            let dest = dir.clone();
+                            let task = cx.background_executor().spawn(async move {
+                                rf_win::recycle::drop_into_native(&dest, &paths)
+                            });
+                            cx.spawn(async move |cx| {
+                                match task.await {
+                                    Ok(arrived) => {
+                                        rf_win::sta::run_clipboard(|owner| {
+                                            let _ = rf_win::clipboard::clear(owner);
+                                        });
+                                        let _ = cx.update(|cx| {
+                                            crate::workspace::reload_bins(cx);
+                                            select(arrived, cx);
+                                        });
+                                    }
+                                    Err(e) => log::warn!("paste from the Recycle Bin: {e:#}"),
+                                }
+                            })
+                            .detach();
+                        } else {
+                            let target = rf_win::ctxmenu::ShellTarget::Background(dir.clone());
+                            rf_win::sta::run(move |owner| {
+                                if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &target, "paste", (0, 0)) {
+                                    log::warn!("paste from the Recycle Bin: {e:#}");
+                                }
+                            });
+                        }
                     }
                     // a bare name with no folder (VMware's copy out of a virtual machine puts only "file.txt" on the clipboard and
                     // makes the file when the shell's own paste asks for it, issue 1029: our copy failed with "file not found"):
