@@ -77,6 +77,12 @@ pub fn icon_bgra_chain(srcs: &[IconSource], px: u32) -> anyhow::Result<Bgra> {
                 return Ok(b);
             }
             Err(e) => {
+                if let IconSource::Packaged(id) = src
+                    && let Some((bgra, _)) = super::iconload::aumid_fallback_icon(id, px)
+                {
+                    log::debug!("dock icon: {src:?} gave its AUMID icon in {:?}", t.elapsed());
+                    return Ok(fit_square(&bgra, px));
+                }
                 log::debug!("dock icon: {src:?} failed in {:?}: {e:#}", t.elapsed());
                 first_error.get_or_insert(e);
             }

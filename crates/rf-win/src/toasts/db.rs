@@ -384,11 +384,13 @@ pub fn resolve_app_name(primary_id: &str, header_title: Option<&str>) -> String 
 }
 
 fn registry_aumid_display_name(app_id: &str) -> Option<String> {
-    if app_id.is_empty() || app_id.contains(['\\', '\0']) {
+    let trimmed = app_id.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
+    let subkey = trimmed.replace('\\', "/");
     let read_from = |root: &windows_registry::Key, prefix: &str| -> Option<String> {
-        let key = root.open(&format!(r"{prefix}\{app_id}")).ok()?;
+        let key = root.open(&format!(r"{prefix}\{subkey}")).ok()?;
         let raw = key.get_string("DisplayName").ok()?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {

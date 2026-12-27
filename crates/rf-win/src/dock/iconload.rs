@@ -230,7 +230,10 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
     match src {
         IconSource::Packaged(id) => match package_logo(id, need) {
             Some(logo) => Ok((logo.bgra, Used::PackageAsset)),
-            None => shell(Used::Shell),
+            None => match shell(Used::Shell) {
+                Ok(r) => Ok(r),
+                Err(e) => aumid_fallback_icon(id, need).ok_or(e),
+            },
         },
         IconSource::File(p) if need > SHELL_OK_PX => match from_file(p, 0, need) {
             Some(r) => Ok(r),
@@ -251,7 +254,9 @@ pub fn fetch(src: &IconSource, need: u32) -> anyhow::Result<(Bgra, Used)> {
 /// shell route needs the shell thread's window and is not worth starting to count. The size is the picture's own side.
 pub fn fetch_without_shell(src: &IconSource, need: u32) -> Option<(Used, u32)> {
     match src {
-        IconSource::Packaged(id) => package_logo(id, need).map(|l| (Used::PackageAsset, l.bgra.width)),
+        IconSource::Packaged(id) => package_logo(id, need)
+            .map(|l| (Used::PackageAsset, l.bgra.width))
+            .or_else(|| aumid_fallback_icon(id, need).map(|(b, u)| (u, b.width.max(b.height)))),
         IconSource::File(p) if need > SHELL_OK_PX => from_file(p, 0, need).map(|(b, u)| (u, b.width.max(b.height))),
         IconSource::Resource { file, index } if need > SHELL_OK_PX => from_file(file, *index, need).map(|(b, u)| (u, b.width.max(b.height))),
         IconSource::Window(_) => super::icons::raw_icon(src, need).ok().map(|b| (Used::WindowIcon, b.width.max(b.height))),
@@ -631,6 +636,173 @@ pub fn package_unplated_file(family: &str, relative: &str, px: u32) -> Option<Bg
     Some(super::resample::square(&rgba_to_bgra(img.to_rgba8()), px))
 }
 
+// ---- unpackaged Win32 AppUserModelId icons (registry IconUri & KnownFolder / exe AUMIDs)
+
+const MAX_AUMID_ICON_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Resolves an icon for an unpackaged Win32 AppUserModelId when neither MSIX `package_logo` nor
+/// `shell:AppsFolder\<id>` can supply one:
+/// 1. `HKCU` / `HKLM\Software\Classes\AppUserModelId\<id>\IconUri` (used by HyperSnip, FanControl,
+///    Proton VPN, OpenCode, PowerToys, `ToastNotificationManagerCompat`, and Windows system toasts),
+/// 2. Known-folder GUID or direct local executable AUMID (`{GUID}/App/App.exe` or `C:/.../App.exe`).
+pub(crate) fn aumid_fallback_icon(aumid: &str, need: u32) -> Option<(Bgra, Used)> {
+    if let Some(uri) = read_aumid_icon_uri(aumid)
+        && let Some((path, index)) = resolve_icon_uri_spec(&uri)
+        && let Some(loaded) = decode_local_icon_spec(&path, index, need)
+    {
+        return Some(loaded);
+    }
+    if let Some(exe) = resolve_aumid_exe_path(aumid)
+        && let Some(bgra) = extract_icon_file(&exe, 0, need)
+    {
+        return Some((bgra, Used::ProgramFrame));
+    }
+    None
+}
+
+/// Registry subkey name for `aumid` under `Software\Classes\AppUserModelId`: Windows Registry uses
+/// `\` as a path separator, so path-shaped AUMIDs are stored with `/` under `AppUserModelId`.
+fn aumid_registry_subkey(aumid: &str) -> Option<String> {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    Some(trimmed.replace('\\', "/"))
+}
+
+fn read_aumid_icon_uri(aumid: &str) -> Option<String> {
+    let subkey = aumid_registry_subkey(aumid)?;
+    let read_from = |root: &windows_registry::Key, prefix: &str| -> Option<String> {
+        let key = root.open(&format!(r"{prefix}\{subkey}")).ok()?;
+        let raw = key.get_string("IconUri").ok()?;
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    read_from(windows_registry::CURRENT_USER, r"Software\Classes\AppUserModelId")
+        .or_else(|| read_from(windows_registry::LOCAL_MACHINE, r"SOFTWARE\Classes\AppUserModelId"))
+}
+
+fn expand_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let wide = wide_nul(input);
+    let need = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), None) };
+    if need == 0 || need > 32_768 {
+        return input.to_string();
+    }
+    let mut buf = vec![0u16; need as usize];
+    let wrote = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+    if wrote == 0 || wrote as usize > buf.len() {
+        return input.to_string();
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(wrote.saturating_sub(1) as usize);
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// Parses a normalized local Windows path with an optional trailing `,index` icon resource suffix
+/// (e.g., `C:\Windows\System32\imageres.dll,-102` or `C:\App\icon.png`). Rejects UNC/remote paths.
+fn parse_local_path_and_index(spec: &str) -> Option<(PathBuf, i32)> {
+    let s = spec.trim().trim_matches('"').trim();
+    if s.is_empty() || s.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(p) = crate::toasts::db::parse_local_image_src(s) {
+        let p_str = p.to_string_lossy();
+        if let Some((left, right)) = p_str.rsplit_once(',')
+            && let Ok(idx) = right.trim().parse::<i32>()
+            && left.len() >= 4
+        {
+            return Some((PathBuf::from(left.trim()), idx));
+        }
+        return Some((p, 0));
+    }
+    None
+}
+
+fn resolve_icon_uri_spec(raw: &str) -> Option<(PathBuf, i32)> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Only leading `@` marks an indirect resource/PRI string (`@{...\resources.pri?ms-resource://...}`);
+    // local files like `C:\WINDOWS\system32\@WindowsUpdateToastIcon.png` are ordinary paths.
+    let resolved = if trimmed.starts_with('@') {
+        crate::pkgverbs::load_indirect_string(trimmed)?
+    } else {
+        trimmed.to_string()
+    };
+    let expanded = expand_env_vars(&resolved);
+    let (path, idx) = parse_local_path_and_index(&expanded)?;
+    if crate::folder_custom::icon_on_another_computer(&path, None) {
+        return None;
+    }
+    Some((path, idx))
+}
+
+fn decode_local_icon_spec(path: &Path, index: i32, need: u32) -> Option<(Bgra, Used)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_AUMID_ICON_BYTES {
+        return None;
+    }
+    if index == 0 && is_picture_file(path) {
+        let bgra = ico_file(path)?;
+        return (bgra.width > 0 && bgra.height > 0 && visible(&bgra)).then_some((bgra, Used::IconFile));
+    }
+    extract_icon_file(path, index, need).map(|bgra| (bgra, Used::ProgramFrame))
+}
+
+/// Parses a `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` GUID prefix and trailing relative path from
+/// an executable AUMID (e.g., `{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}/FanControl/FanControl.exe`).
+fn split_known_folder_aumid(aumid: &str) -> Option<(windows::core::GUID, String)> {
+    let trimmed = aumid.trim();
+    let rest = trimmed.strip_prefix('{')?;
+    let (guid_str, tail) = rest.split_once('}')?;
+    let rel = tail.strip_prefix('\\').or_else(|| tail.strip_prefix('/'))?;
+    if rel.is_empty() || rel.split(['\\', '/']).any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    let parts: Vec<&str> = guid_str.split('-').collect();
+    if parts.len() != 5
+        || parts[0].len() != 8
+        || parts[1].len() != 4
+        || parts[2].len() != 4
+        || parts[3].len() != 4
+        || parts[4].len() != 12
+    {
+        return None;
+    }
+    let d1 = u32::from_str_radix(parts[0], 16).ok()?;
+    let d2 = u16::from_str_radix(parts[1], 16).ok()?;
+    let d3 = u16::from_str_radix(parts[2], 16).ok()?;
+    let mut d4 = [0u8; 8];
+    let hex4 = format!("{}{}", parts[3], parts[4]);
+    for i in 0..8 {
+        d4[i] = u8::from_str_radix(&hex4[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    let guid = windows::core::GUID::from_values(d1, d2, d3, d4);
+    Some((guid, rel.replace('/', "\\")))
+}
+
+fn resolve_aumid_exe_path(aumid: &str) -> Option<PathBuf> {
+    if let Some((guid, rel)) = split_known_folder_aumid(aumid) {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+        let ptr = unsafe { SHGetKnownFolderPath(&guid, KF_FLAG_DEFAULT, None) }.ok()?;
+        let base = unsafe { ptr.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(ptr.0 as *const _)) };
+        let path = PathBuf::from(base?).join(rel);
+        return path.is_file().then_some(path);
+    }
+    if let Some((path, 0)) = parse_local_path_and_index(aumid)
+        && path.is_file()
+    {
+        return Some(path);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,5 +1080,65 @@ mod tests {
         assert!(package_dir("No.Such.Package_0000000000000").is_none());
         assert!(package_logo("No.Such.Package_0000000000000!App", 69).is_none());
         assert!(package_assets("not a package id").is_none());
+    }
+
+    #[test]
+    fn aumid_icon_uri_and_known_folder_parsers_handle_real_windows_formats() {
+        assert_eq!(
+            aumid_registry_subkey(r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\FanControl\FanControl.exe").as_deref(),
+            Some("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}/FanControl/FanControl.exe")
+        );
+        assert_eq!(aumid_registry_subkey("HyperSnip").as_deref(), Some("HyperSnip"));
+        assert_eq!(aumid_registry_subkey("   "), None);
+
+        assert_eq!(
+            parse_local_path_and_index(r"C:\WINDOWS\system32\@WindowsUpdateToastIcon.png"),
+            Some((PathBuf::from(r"C:\WINDOWS\system32\@WindowsUpdateToastIcon.png"), 0))
+        );
+        assert_eq!(
+            parse_local_path_and_index("file:///C:/Users/Test%20User/icon.png"),
+            Some((PathBuf::from(r"C:\Users\Test User\icon.png"), 0))
+        );
+        assert_eq!(
+            parse_local_path_and_index(r"C:\Windows\System32\imageres.dll,-102"),
+            Some((PathBuf::from(r"C:\Windows\System32\imageres.dll"), -102))
+        );
+        assert_eq!(parse_local_path_and_index(r"\\server\share\icon.png"), None);
+        assert_eq!(parse_local_path_and_index("https://example.com/icon.png"), None);
+
+        let (guid, rel) = split_known_folder_aumid("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}/FanControl/FanControl.exe").unwrap();
+        assert_eq!(guid.data1, 0x7C5A40EF);
+        assert_eq!(rel, r"FanControl\FanControl.exe");
+        assert!(split_known_folder_aumid("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}/../evil.exe").is_none());
+    }
+
+    #[test]
+    #[ignore = "probes real active notification AUMIDs on this machine without printing user text; run by hand"]
+    fn live_probe_active_notification_icons() {
+        for id in [
+            "HyperSnip",
+            "Proton.VPN",
+            "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}/FanControl/FanControl.exe",
+            "ai.opencode.desktop",
+            "Windows.Defender.SecurityCenter",
+            "CNEventWindowClass",
+            "Windows PowerShell",
+        ] {
+            let res = load_one(&[IconSource::Packaged(id.into())], 32);
+            println!("KNOWN_AUMID {id:?} => {:?}", res.as_ref().map(|b| (b.width, b.height)));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _w = crate::toasts::listener::watch(std::time::Duration::from_secs(60), move |s| {
+            let _ = tx.send(s.clone());
+        });
+        if let Ok(snap) = rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            let mut seen = std::collections::BTreeSet::new();
+            for t in snap.toasts {
+                if seen.insert(t.app_id.clone()) {
+                    let res = load_one(&[IconSource::Packaged(t.app_id.clone())], 32);
+                    println!("LIVE_LISTENER app_id={:?} app={:?} => {:?}", t.app_id, t.app, res.as_ref().map(|b| (b.width, b.height)));
+                }
+            }
+        }
     }
 }
