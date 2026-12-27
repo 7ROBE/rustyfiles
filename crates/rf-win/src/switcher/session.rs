@@ -151,6 +151,7 @@ mod tests {
             minimized: false,
             suspended: false,
             other_desktop: false,
+            monitor: 0,
         }
     }
 

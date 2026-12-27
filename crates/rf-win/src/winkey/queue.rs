@@ -241,6 +241,11 @@ const CODE_COMBO_SCREENSHOT: u32 = 0x79;
 const CODE_COMBO_VOLUME_MIXER: u32 = 0x7A;
 const CODE_COMBO_CALENDAR: u32 = 0x7B;
 const CODE_COMBO_CAST: u32 = 0x7C;
+const CODE_COMBO_DESKTOP_NEW: u32 = 0x7D;
+const CODE_COMBO_DESKTOP_PREV: u32 = 0x7E;
+const CODE_COMBO_DESKTOP_NEXT: u32 = 0x7F;
+const CODE_COMBO_DESKTOP_CLOSE: u32 = 0x80;
+const CODE_COMBO_WIN_ALT_TAB: u32 = 0x81;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -305,6 +310,11 @@ impl Posted {
             Posted::WinCombo(Combo::VolumeMixer) => CODE_COMBO_VOLUME_MIXER,
             Posted::WinCombo(Combo::Calendar) => CODE_COMBO_CALENDAR,
             Posted::WinCombo(Combo::Cast) => CODE_COMBO_CAST,
+            Posted::WinCombo(Combo::DesktopNew) => CODE_COMBO_DESKTOP_NEW,
+            Posted::WinCombo(Combo::DesktopPrev) => CODE_COMBO_DESKTOP_PREV,
+            Posted::WinCombo(Combo::DesktopNext) => CODE_COMBO_DESKTOP_NEXT,
+            Posted::WinCombo(Combo::DesktopClose) => CODE_COMBO_DESKTOP_CLOSE,
+            Posted::WinCombo(Combo::WinAltTab) => CODE_COMBO_WIN_ALT_TAB,
             Posted::ClipKey(k) => CODE_CLIP + k.index() as u32,
             Posted::EmojiKey { key, session } => {
                 let tag = u64::from(session) << 16;
@@ -362,6 +372,11 @@ impl Posted {
             CODE_COMBO_VOLUME_MIXER => Some(Posted::WinCombo(Combo::VolumeMixer)),
             CODE_COMBO_CALENDAR => Some(Posted::WinCombo(Combo::Calendar)),
             CODE_COMBO_CAST => Some(Posted::WinCombo(Combo::Cast)),
+            CODE_COMBO_DESKTOP_NEW => Some(Posted::WinCombo(Combo::DesktopNew)),
+            CODE_COMBO_DESKTOP_PREV => Some(Posted::WinCombo(Combo::DesktopPrev)),
+            CODE_COMBO_DESKTOP_NEXT => Some(Posted::WinCombo(Combo::DesktopNext)),
+            CODE_COMBO_DESKTOP_CLOSE => Some(Posted::WinCombo(Combo::DesktopClose)),
+            CODE_COMBO_WIN_ALT_TAB => Some(Posted::WinCombo(Combo::WinAltTab)),
             CODE_TASK_MANAGER => Some(Posted::TaskManager),
             CODE_VOLUME_MUTE => Some(Posted::Volume(VolumeAction::ToggleMute)),
             CODE_VOLUME_DOWN => Some(Posted::Volume(VolumeAction::Down)),

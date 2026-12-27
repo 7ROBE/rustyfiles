@@ -60,17 +60,21 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 - [x] **Editable Sharing Tab:** Create/remove/configure SMB folder shares (`NetShareAdd` / `NetShareDel` + `rf-elevate` v12) with Read-only vs Read & Write choice and copyable UNC paths.
 - [x] **Native HyperGlass Icon Picker Dialog:** Built-in `.exe`/`.dll`/`.ico` resource icon browser (`icon_picker.rs`) for Shortcut, Web Shortcut, and Folder Customize tabs, with Settings switch `native_icon_picker` to revert to Windows `PickIconDlg` anytime.
 
-### Milestone 5 — Virtual Desktops, True Task View (`Win+Tab`) & Hybrid Window Tiling Manager *(Shell +6%)*
-- [ ] **Virtual Desktops (`Win+Ctrl+D`, `Win+Ctrl+Left/Right`, `Win+Ctrl+F4`):**
-  - Integrate with `IVirtualDesktopManager` when available, plus a native Explorer-free workspace manager (window cloaking / per-desktop z-order & focus restoration) so virtual desktops work reliably even with `explorer.exe` completely absent.
-  - Add a **Desktop Strip** to `Win+Tab` Task View (create, rename, close, switch, drag windows between desktops) and an optional compact desktop pill on the Dock.
-- [ ] **Hybrid Native Rust Window Tiling Manager (`rf-core/src/tiling`, `rf-win/src/tiling`, `rf-app/src/tiling`):**
+### Milestone 5 — Virtual Desktops, True Task View (`Win+Tab`), Windhawk Shell Enhancements & Hybrid Window Tiling Manager *(In Progress · Drop 5A Complete, Drop 5B Next · Shell +6%)*
+- [x] **Virtual Desktops (`Win+Ctrl+D`, `Win+Ctrl+Left/Right`, `Win+Ctrl+F4`) & True Task View (`Win+Tab` Desktop Strip + Dock Pill):** *(Drop 5A)*
+  - Pure-Rust Explorer-free Virtual Desktops engine (`rf-core/src/vdesktop.rs`, `rf-win/src/vdesktop.rs`) with per-desktop focus restoration, window pinning, safe neighbor window migration on close, and crash-safe hidden-HWND recovery journal.
+  - Interactive HyperGlass **Desktop Strip** inside `Win+Tab` Task View (switch, `+ New desktop`, close desktop, right-click `Move to desktop` & `Show on all desktops`) plus a clickable/scrollable **Dock Virtual Desktop pill** (`dock_vdesktop_pill`, `shell_virtual_desktops`).
+- [x] **Alt+Tab Per-Monitor (`alt-tab-per-monitor` parity):** *(Drop 5A)* Independent display location (`Cursor` / `Primary` / `Active`) and window scope (`Cursor monitor` / `Cursor except primary` / `All monitors`) preferences for both `Alt+Tab` and sticky `Win+Alt+Tab`.
+- [x] **Invisible Window Borders (`invisible-borders` parity):** *(Drop 5A)* Pure-Rust zero-injection `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE` service (`rf-win/src/winborders.rs`) driven by `SetWinEventHook` preserving Windows 11 rounded corners, with customizable app exclusions (`devenv.exe` default), active-window border override hook for tiling, and clean restore on disable/exit.
+- [ ] **Hybrid Native Rust Window Tiling Manager (`rf-core/src/tiling`, `rf-win/src/tiling`, `rf-app/src/tiling`):** *(Drop 5B)*
   - **Dynamic Auto-Tiling Mode (toggleable per workspace/monitor):** Automatic BSP, Columns, and Master-Stack tiling via `SetWinEventHook` (window create/destroy/focus/minimize/move) with DWM border compensation — zero polling, zero idle CPU.
   - **Manual Snap Layouts & FancyZones-Style Zones:** Fluent/HyperGlass `Win+Z` Snap Layout picker (Halves, 70/30, 3-Column Ultrawide, 2×2 Quarters), optional **Snap Assist** after `Win+Left/Right`, and **Shift-drag** visual drop-zone overlays.
   - **Keyboard-Driven Control:** Focus, swap, and resize splits (`Win+Alt+Arrows` / optional `HJKL`), toggle split orientation, toggle floating for the active window, and Monocle / focus-zoom mode.
-  - **Gaps, Active Border & Floating Rules:** Configurable inner/outer gaps, crisp native DWM / overlay active-window accent border highlight, and automatic + custom per-app floating/ignore rules (dialogs, popups, Splash screens, fullscreen games).
+  - **Gaps, Active Border & Floating Rules:** Configurable inner/outer gaps, crisp native DWM active-window accent border highlight (coordinated with `winborders.rs`), and automatic + custom per-app floating/ignore rules (dialogs, popups, Splash screens, fullscreen games).
   - **Per-Monitor & Per-Desktop Persistence:** Each monitor and Virtual Desktop remembers its own tiling mode, layout preset, and split ratios independently.
   - **Visual Zone & Layout Editor + Dock Indicator:** Interactive on-screen drag-to-split layout editor and a compact clickable Dock pill showing/toggling the current tiling mode (Floating / BSP / Master-Stack / Zones).
+- [ ] **GPU Window Animations Engine (`windows-animations` parity, pure Rust, zero DLL injection):** *(Drop 5B)*
+  - Hardware-accelerated transparent click-through overlay transitions for Minimize/Restore (macOS Genie to Dock, Scale, Slide, Swell), Open/Launch (Scale/Fade/Slide), Close & Hide-to-Tray (Scale/Fade, Square Shatter, Thanos Dust Dissolve, Retro TV Off, Cyber Glitch, Pixel Melt), and Workspace Slide — with Settings dropdowns per action, animation speed, hide-to-tray toggle, and fullscreen game auto-pause.
 
 ### Milestone 6 — Direct MTP/Network Browsing, Desktop Polish & Full Tray/AppBar Parity *(Explorer +2%, Shell +3%)*
 - [ ] **Explorer-Free MTP (Android/iPhone) & Network Browsing:** Direct Windows Portable Devices (`IPortableDeviceManager`) file browsing/copy/move for phones/cameras, plus native SMB neighbor discovery (`WNetOpenEnumW` / mDNS) independent of Explorer's `IShellFolder`.

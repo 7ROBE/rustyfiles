@@ -101,10 +101,12 @@ pub fn catch_all_line(written: bool) -> Option<String> {
 /// Called when the application loop has returned in the host's process (`lib.rs`): says why when nothing else did. Other processes
 /// (the main app) end as they always did.
 pub fn after_run() {
-    if crate::background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed)
-        && let Some(l) = catch_all_line(WRITTEN.load(std::sync::atomic::Ordering::Relaxed))
-    {
-        log::warn!("{l}");
+    if crate::background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        rf_win::vdesktop::shutdown();
+        rf_win::winborders::shutdown();
+        if let Some(l) = catch_all_line(WRITTEN.load(std::sync::atomic::Ordering::Relaxed)) {
+            log::warn!("{l}");
+        }
     }
 }
 
@@ -112,6 +114,8 @@ pub fn after_run() {
 /// `crash.log` as before.
 pub fn on_panic(info: &std::panic::PanicHookInfo<'_>) {
     if crate::background::DOCK_PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
+        rf_win::vdesktop::shutdown();
+        rf_win::winborders::shutdown();
         log_exit(Exit::Panic, &info.to_string());
     }
 }

@@ -39,6 +39,15 @@ pub use view::{SwitcherView, forget_icons};
 /// The command-line argument that shows the switcher once.
 pub const ARG: &str = "--switcher-preview";
 
+/// What opened the switcher (decides which per-monitor preference and Task View UI apply).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwitcherTrigger {
+    #[default]
+    AltTab,
+    WinAltTab,
+    TaskView,
+}
+
 /// What the switcher is asked to open with.
 #[derive(Clone)]
 pub struct OpenRequest {
@@ -49,6 +58,8 @@ pub struct OpenRequest {
     /// front: only a click outside puts it away on its own (the host ends it on Alt's release, Escape and so on). False for a
     /// switcher opened by a command, which also goes when the foreground stays somebody else's.
     pub hooked: bool,
+    /// Which shortcut or UI opened the switcher.
+    pub trigger: SwitcherTrigger,
     /// Called once, after the switcher has closed for ANY reason (a card chosen, Escape, a click, the foreground lost), so that a
     /// host can tell its chord (`Chord::closed_elsewhere`): otherwise its chord would stay open and go on swallowing Tab, the
     /// arrows, Enter and Escape for a switcher that is gone.
@@ -57,7 +68,13 @@ pub struct OpenRequest {
 
 impl Default for OpenRequest {
     fn default() -> Self {
-        OpenRequest { scope: Scope::AllWindows, backwards: false, hooked: false, on_closed: None }
+        OpenRequest {
+            scope: Scope::AllWindows,
+            backwards: false,
+            hooked: false,
+            trigger: SwitcherTrigger::AltTab,
+            on_closed: None,
+        }
     }
 }
 
@@ -89,35 +106,83 @@ pub fn open_preview(cx: &mut App) -> bool {
     open(OpenRequest::default(), cx)
 }
 
-/// Win+Tab with no Explorer (issue 4366): the first press opens the switcher to stay and every later press while it is open
-/// steps the selection forward. The keyboard layer takes each Win+Tab press before the switcher window can see the Tab key
-/// so a later press that only asked to open again left the selection where it was.
+/// Win+Tab Task View: opens the sticky switcher with the HyperGlass Virtual Desktops strip and
+/// all monitors' windows on the current desktop. Later presses while open step the selection forward.
 pub fn open_task_view(cx: &mut App) -> bool {
     if is_open(cx) {
         apply_effect(Effect::Step { backwards: false }, cx);
         return true;
     }
-    open(OpenRequest::default(), cx)
+    open(OpenRequest { trigger: SwitcherTrigger::TaskView, ..Default::default() }, cx)
 }
 
-/// Opens the switcher (does nothing when it is open). The windows are listed now, the panel is made on the monitor under the
-/// pointer and shown, and the pictures are registered once it is on the screen. False when it could not be opened (no monitor
-/// under the pointer, the window could not be made); true when it is open, already or now.
+/// Win+Alt+Tab: opens the sticky switcher using `dock_switcher_win_alt_tab_*` preferences
+/// (`alt-tab-per-monitor` parity — default primary monitor, all monitors' windows).
+pub fn open_win_alt_tab(cx: &mut App) -> bool {
+    if is_open(cx) {
+        apply_effect(Effect::Step { backwards: false }, cx);
+        return true;
+    }
+    open(OpenRequest { trigger: SwitcherTrigger::WinAltTab, ..Default::default() }, cx)
+}
+
+fn resolve_monitor(pref: crate::settings::SwitcherMonitorPref, previous: isize) -> Option<rf_win::dock::system::MonitorInfo> {
+    use crate::settings::SwitcherMonitorPref as P;
+    match pref {
+        P::Cursor => rf_win::switcher::monitor_at_cursor(),
+        P::Primary => rf_win::switcher::monitor_primary().or_else(rf_win::switcher::monitor_at_cursor),
+        P::Active => rf_win::switcher::monitor_of_window(previous).or_else(rf_win::switcher::monitor_at_cursor),
+    }
+}
+
+fn to_monitor_filter(pref: crate::settings::SwitcherScopePref) -> rf_win::switcher::MonitorFilter {
+    use crate::settings::SwitcherScopePref as S;
+    use rf_win::switcher::MonitorFilter as F;
+    match pref {
+        S::CursorMonitor => F::TargetMonitor,
+        S::CursorExceptPrimary => F::TargetExceptPrimary,
+        S::AllMonitors => F::AllMonitors,
+    }
+}
+
+/// Opens the switcher (does nothing when it is open). The windows are listed now, the panel is made on the target monitor
+/// and shown, and the pictures are registered once it is on the screen. False when it could not be opened (no monitor
+/// found, the window could not be made); true when it is open, already or now.
 pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     if is_open(cx) {
         return true;
     }
     let started = Instant::now();
-    let Some(mon) = rf_win::switcher::monitor_at_cursor() else {
-        log::warn!("switcher: no monitor under the pointer");
+    let previous = rf_win::dock::foreground_root();
+    let (loc_pref, scope_pref, vdesktop_on) = cx
+        .try_global::<crate::settings::Settings>()
+        .map_or(
+            (crate::settings::SwitcherMonitorPref::Cursor, crate::settings::SwitcherScopePref::CursorMonitor, true),
+            |s| match req.trigger {
+                SwitcherTrigger::AltTab => (s.dock_switcher_alt_tab_location, s.dock_switcher_alt_tab_windows, s.shell_virtual_desktops),
+                SwitcherTrigger::WinAltTab => (s.dock_switcher_win_alt_tab_location, s.dock_switcher_win_alt_tab_windows, s.shell_virtual_desktops),
+                SwitcherTrigger::TaskView => (crate::settings::SwitcherMonitorPref::Cursor, crate::settings::SwitcherScopePref::AllMonitors, s.shell_virtual_desktops),
+            },
+        );
+    let Some(mon) = resolve_monitor(loc_pref, previous) else {
+        log::warn!("switcher: no monitor found");
         return false;
     };
+    let filter = to_monitor_filter(scope_pref);
+    let mon_is_primary = rf_win::switcher::is_primary_monitor(mon.handle);
     let listing = rf_win::switcher::list(ComRoute::OwnThread, Options::default());
     let listed_at = started.elapsed();
-    let previous = rf_win::dock::foreground_root();
-    let mut session = Session::open_from(listing.items, req.scope, req.backwards, listing.front_listed);
-    let plan = layout::plan(session.items().len(), mon.work, mon.scale());
+    let filtered_items = rf_win::switcher::filter_for_monitor(listing.items, mon.handle, mon_is_primary, filter);
+    let filtered_monitor = filter != rf_win::switcher::MonitorFilter::AllMonitors
+        && !(filter == rf_win::switcher::MonitorFilter::TargetExceptPrimary && mon_is_primary);
+    let front_listed = listing.front_listed && filtered_items.first().is_some_and(|it| it.hwnd == previous);
+    let mut session = Session::open_from(filtered_items, req.scope, req.backwards, front_listed);
+    let mut plan = layout::plan(session.items().len(), mon.work, mon.scale());
     session.fit(&plan);
+    let show_desktop_strip = req.trigger == SwitcherTrigger::TaskView && vdesktop_on && rf_win::vdesktop::is_enabled();
+    if show_desktop_strip {
+        view::extend_window_for_strip(&mut plan, mon.work);
+    }
     let dark = rf_win::accent::system_is_dark();
 
     let display = DisplayId::new(mon.handle as u64);
@@ -141,7 +206,9 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     let hooked = req.hooked;
     // (read before the switcher's own window is there)
     let take_front = !hooked || rf_win::switcher::pointer_is_held();
-    let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx)));
+    let opened = cx.open_window_sync(opts, move |window, cx| {
+        cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, show_desktop_strip, filtered_monitor, window, cx))
+    });
     let handle = match opened {
         Ok(h) => h,
         Err(e) => {

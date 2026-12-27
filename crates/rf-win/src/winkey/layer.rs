@@ -92,7 +92,7 @@ pub struct KeyLayer {
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
     remote_keys: [Option<bool>; 5],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 31],
+    combo_down: [bool; 32],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
@@ -125,7 +125,7 @@ impl KeyLayer {
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
             remote_win: [false; 2],
             remote_keys: [None; 5],
-            combo_down: [false; 31],
+            combo_down: [false; 32],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
             clip_once: [false; ClipKey::ALL.len()],
@@ -305,7 +305,7 @@ impl KeyLayer {
             if !self.win.any_down() {
                 self.combo_masked = false;
             }
-        } else if (win_key || self.shared.win_e_on() || self.shared.win_r_on() || self.shared.emoji_on() || self.shared.history_on()) && !stale && !self.shared.remote_in_front() {
+        } else if (win_key || self.shared.win_e_on() || self.shared.win_r_on() || self.shared.emoji_on() || self.shared.history_on() || self.shared.vdesktop_on() || self.shared.alt_on()) && !stale && !self.shared.remote_in_front() {
             let shell_combos = win_key && self.shared.combos_on();
             let alt = k.flags & LLKHF_ALTDOWN != 0;
             let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
@@ -355,13 +355,26 @@ impl KeyLayer {
                                     | super::machine::Combo::Notifications
                                     | super::machine::Combo::VolumeMixer
                                     | super::machine::Combo::Calendar
+                                    | super::machine::Combo::DesktopNew
+                                    | super::machine::Combo::DesktopPrev
+                                    | super::machine::Combo::DesktopNext
+                                    | super::machine::Combo::DesktopClose
+                                    | super::machine::Combo::WinAltTab
                             )
 )
                         || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
                         || (c == super::machine::Combo::Run && self.shared.win_r_on())
                         || (matches!(c, super::machine::Combo::App(_)) && win_key && self.shared.digits_on())
                         || (c == super::machine::Combo::Search && win_key && self.shared.search_on())
-                        || (win_key && self.shared.panel_on(c)) =>
+                        || (win_key && self.shared.panel_on(c))
+                        || (matches!(
+                            c,
+                            super::machine::Combo::DesktopNew
+                                | super::machine::Combo::DesktopPrev
+                                | super::machine::Combo::DesktopNext
+                                | super::machine::Combo::DesktopClose
+                        ) && self.shared.vdesktop_on())
+                        || (c == super::machine::Combo::WinAltTab && self.shared.alt_on()) =>
                 {
                     // A failed post must leave both halves of the shortcut to Windows.
                     let panel = matches!(c, super::machine::Combo::InputPanel(_));
@@ -733,6 +746,7 @@ fn combo_slot(vk: u32) -> Option<usize> {
         super::machine::VK_P => Some(28),
         super::machine::VK_SNAPSHOT => Some(29),
         super::machine::VK_K => Some(30),
+        super::machine::VK_F4 => Some(31),
         _ => None,
     }
 }

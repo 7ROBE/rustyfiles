@@ -198,34 +198,82 @@ pub fn desktops(hwnds: Vec<isize>, route: ComRoute) -> HashMap<isize, Desktop> {
 
 // ---------------------------------------------------------------- the monitor
 
-/// The monitor the pointer is on (the nearest one when it is between monitors), as the dock describes a monitor: its rectangle, its
-/// work area and its DPI, all in device px. The switcher opens on this monitor.
-pub fn monitor_at_cursor() -> Option<crate::dock::system::MonitorInfo> {
+fn monitor_info_of(mon: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<crate::dock::system::MonitorInfo> {
     use crate::dock::layout::Rect;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    if mon.is_invalid() {
+        return None;
+    }
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        return None;
+    }
+    let (mut dx, mut dy) = (0u32, 0u32);
+    let dpi = if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok() && dx > 0 { dx } else { 96 };
+    let r = |r: RECT| Rect::new(r.left, r.top, r.right, r.bottom);
+    Some(crate::dock::system::MonitorInfo { handle: mon.0 as isize, rect: r(mi.rcMonitor), work: r(mi.rcWork), dpi })
+}
+
+/// The monitor the pointer is on (the nearest one when it is between monitors), as the dock describes a monitor: its rectangle, its
+/// work area and its DPI, all in device px.
+pub fn monitor_at_cursor() -> Option<crate::dock::system::MonitorInfo> {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
-    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext};
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    // rectangles in device px whatever the process was started as, for as long as this call lasts
     let before = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let found = (|| {
         let mut p = POINT::default();
         unsafe { GetCursorPos(&mut p).ok()? };
-        let mon = unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) };
-        if mon.is_invalid() {
-            return None;
-        }
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-            return None;
-        }
-        let (mut dx, mut dy) = (0u32, 0u32);
-        let dpi = if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok() && dx > 0 { dx } else { 96 };
-        let r = |r: RECT| Rect::new(r.left, r.top, r.right, r.bottom);
-        Some(crate::dock::system::MonitorInfo { handle: mon.0 as isize, rect: r(mi.rcMonitor), work: r(mi.rcWork), dpi })
+        monitor_info_of(unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) })
     })();
     unsafe { SetThreadDpiAwarenessContext(before) };
     found
+}
+
+/// The primary monitor, in device px.
+pub fn monitor_primary() -> Option<crate::dock::system::MonitorInfo> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+    let before = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let found = monitor_info_of(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) });
+    unsafe { SetThreadDpiAwarenessContext(before) };
+    found
+}
+
+/// The monitor hosting `h` (nearest if off-screen), in device px.
+pub fn monitor_of_window(h: isize) -> Option<crate::dock::system::MonitorInfo> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+    if h == 0 {
+        return None;
+    }
+    let before = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let found = monitor_info_of(unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST) });
+    unsafe { SetThreadDpiAwarenessContext(before) };
+    found
+}
+
+/// Raw `HMONITOR` handle of `h` (0 if unknown). Fast, allocation-free.
+pub fn monitor_handle_of_window(h: isize) -> isize {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    if h == 0 {
+        return 0;
+    }
+    unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST) }.0 as isize
+}
+
+/// Whether `handle` is the primary display (`MONITORINFOF_PRIMARY`).
+pub fn is_primary_monitor(handle: isize) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+    if handle == 0 {
+        return false;
+    }
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(HMONITOR(handle as *mut _), &mut mi) }.as_bool() && (mi.dwFlags & MONITORINFOF_PRIMARY) != 0
 }
 
 // ---------------------------------------------------------------- whose window

@@ -677,6 +677,41 @@ mod tests {
     }
 
     #[test]
+    fn milestone5a_vdesktop_borders_and_per_monitor_alttab_defaults_and_roundtrip() {
+        use rf_settings::{SwitcherMonitorPref, SwitcherScopePref};
+        let def = Settings::default();
+        assert_eq!(def.dock_switcher_alt_tab_location, SwitcherMonitorPref::Cursor);
+        assert_eq!(def.dock_switcher_alt_tab_windows, SwitcherScopePref::CursorMonitor);
+        assert_eq!(def.dock_switcher_win_alt_tab_location, SwitcherMonitorPref::Primary);
+        assert_eq!(def.dock_switcher_win_alt_tab_windows, SwitcherScopePref::AllMonitors);
+        assert!(def.shell_virtual_desktops);
+        assert!(def.dock_vdesktop_pill);
+        assert!(def.shell_invisible_borders);
+        assert_eq!(def.shell_invisible_borders_exclude, "devenv.exe");
+        let legacy = Settings::parse_lenient("").unwrap();
+        assert_eq!(legacy.dock_switcher_alt_tab_windows, SwitcherScopePref::CursorMonitor);
+        assert!(legacy.shell_virtual_desktops && legacy.shell_invisible_borders);
+        let custom = Settings {
+            dock_switcher_alt_tab_location: SwitcherMonitorPref::Active,
+            dock_switcher_alt_tab_windows: SwitcherScopePref::AllMonitors,
+            dock_switcher_win_alt_tab_location: SwitcherMonitorPref::Cursor,
+            dock_switcher_win_alt_tab_windows: SwitcherScopePref::CursorExceptPrimary,
+            shell_virtual_desktops: false,
+            dock_vdesktop_pill: false,
+            shell_invisible_borders: false,
+            shell_invisible_borders_exclude: "devenv.exe, obs64.exe".into(),
+            ..Default::default()
+        };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert_eq!(back.dock_switcher_alt_tab_location, SwitcherMonitorPref::Active);
+        assert_eq!(back.dock_switcher_alt_tab_windows, SwitcherScopePref::AllMonitors);
+        assert_eq!(back.dock_switcher_win_alt_tab_location, SwitcherMonitorPref::Cursor);
+        assert_eq!(back.dock_switcher_win_alt_tab_windows, SwitcherScopePref::CursorExceptPrimary);
+        assert!(!back.shell_virtual_desktops && !back.dock_vdesktop_pill && !back.shell_invisible_borders);
+        assert_eq!(back.shell_invisible_borders_exclude, "devenv.exe, obs64.exe");
+    }
+
+    #[test]
     fn shell_clip_panel_is_off_by_default() {
         assert!(!Settings::default().shell_clip_panel);
         assert!(!Settings::parse_lenient("").unwrap().shell_clip_panel, "a file from before the switch reads it as off");

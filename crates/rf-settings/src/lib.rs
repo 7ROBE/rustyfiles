@@ -547,6 +547,32 @@ pub enum DockAppsWhere {
     Main,
 }
 
+/// Which monitor hosts the Alt+Tab / Win+Alt+Tab window switcher (`alt-tab-per-monitor` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitcherMonitorPref {
+    /// Monitor under the mouse cursor.
+    #[default]
+    Cursor,
+    /// Primary monitor.
+    Primary,
+    /// Monitor of the currently active window.
+    Active,
+}
+
+/// Which monitors' windows appear inside Alt+Tab / Win+Alt+Tab (`alt-tab-per-monitor` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitcherScopePref {
+    /// Windows on the target monitor only.
+    #[default]
+    CursorMonitor,
+    /// Windows on the target monitor, or all monitors when on the primary monitor.
+    CursorExceptPrimary,
+    /// Windows across all monitors.
+    AllMonitors,
+}
+
 impl DockAppsWhere {
     /// The rule `rf_win::dock::monitors` works with, on the main screen's dock (`home`) or another's.
     pub fn rule_on(self, home: bool) -> rf_win::dock::monitors::AppsWhere {
@@ -2588,6 +2614,22 @@ pub struct Settings {
     /// panel instead: no glass engine, no transparency, whatever the main window's backdrop and Windows' own transparency say.
     #[serde(skip_serializing_if = "is_true")]
     pub dock_switcher_glass: bool,
+    /// Which monitor opens the Alt+Tab switcher (`alt-tab-per-monitor` parity; default: cursor monitor).
+    pub dock_switcher_alt_tab_location: SwitcherMonitorPref,
+    /// Which windows Alt+Tab lists (`alt-tab-per-monitor` parity; default: cursor monitor only).
+    pub dock_switcher_alt_tab_windows: SwitcherScopePref,
+    /// Which monitor opens the sticky Win+Alt+Tab switcher (default: primary monitor).
+    pub dock_switcher_win_alt_tab_location: SwitcherMonitorPref,
+    /// Which windows Win+Alt+Tab lists (default: all monitors).
+    pub dock_switcher_win_alt_tab_windows: SwitcherScopePref,
+    /// Explorer-free pure-Rust Virtual Desktops (`Win+Ctrl+D/Left/Right/F4` + `Win+Tab` Task View Desktop Strip). On by default.
+    pub shell_virtual_desktops: bool,
+    /// Compact clickable Virtual Desktop pill on the Dock (scroll wheel switches desktops, click opens Task View). On by default.
+    pub dock_vdesktop_pill: bool,
+    /// Remove visible 1px DWM borders globally while preserving Windows 11 rounded corners (`invisible-borders` parity). On by default.
+    pub shell_invisible_borders: bool,
+    /// Comma-separated process names excluded from Invisible Window Borders (default: `"devenv.exe"`).
+    pub shell_invisible_borders_exclude: String,
     /// The badges programs put on their taskbar buttons (a chat's unread count) are shown on their icons in the dock (off; issue 705).
     /// They come through the tray host (`rf_win::dock::badges`), so only while it runs.
     pub dock_app_badges: bool,
@@ -3504,6 +3546,14 @@ impl Default for Settings {
             dock_leave_win_v: false,
             dock_leave_digits: false,
             dock_switcher_glass: true,
+            dock_switcher_alt_tab_location: SwitcherMonitorPref::Cursor,
+            dock_switcher_alt_tab_windows: SwitcherScopePref::CursorMonitor,
+            dock_switcher_win_alt_tab_location: SwitcherMonitorPref::Primary,
+            dock_switcher_win_alt_tab_windows: SwitcherScopePref::AllMonitors,
+            shell_virtual_desktops: true,
+            dock_vdesktop_pill: true,
+            shell_invisible_borders: true,
+            shell_invisible_borders_exclude: "devenv.exe".to_string(),
             dock_app_badges: false,
             dock_attention_bounce: false,
             dock_ignore_attention: false,

@@ -64,6 +64,22 @@ fn to_image(b: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+/// Logical height reserved below the cards for the Task View Virtual Desktops strip.
+pub(super) const DESKTOP_STRIP_H: f32 = 58.0;
+const DESKTOP_STRIP_MIN_W: f32 = 420.0;
+
+/// Extends `plan.window` vertically (and widens if empty) to host the Task View Desktop Strip
+/// without altering any card or DWM thumbnail rectangle. Pure.
+pub(super) fn extend_window_for_strip(plan: &mut Layout, work: rf_win::dock::Rect) {
+    let strip_px = (DESKTOP_STRIP_H * plan.scale).round() as i32;
+    let min_w = (DESKTOP_STRIP_MIN_W * plan.scale).round() as i32;
+    let target_w = plan.window.width().max(min_w).min(work.width());
+    let target_h = (plan.window.height() + strip_px).min(work.height());
+    let left = work.left + (work.width() - target_w) / 2;
+    let top = work.top + (work.height() - target_h) / 2;
+    plan.window = rf_win::dock::Rect::new(left, top, left + target_w, top + target_h);
+}
+
 /// How often an open switcher looks at the foreground and the mouse (the same as the dock's panels).
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -118,6 +134,12 @@ pub struct SwitcherView {
     opened: Instant,
     /// Closing has been asked for; further keys and clicks do nothing.
     closing: bool,
+    /// Task View mode: displays the interactive Virtual Desktops strip along the bottom.
+    show_desktop_strip: bool,
+    /// True when per-monitor filtering hid windows on other monitors.
+    filtered_monitor: bool,
+    /// Snapshot of virtual desktops for the Task View strip.
+    desktops: Vec<rf_core::vdesktop::DesktopSummary>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -172,7 +194,18 @@ fn should_dismiss_on_deactivation(hooked: bool, been_active: bool, held_open: bo
 
 impl SwitcherView {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(session: Session, layout: Layout, work: rf_win::dock::Rect, previous: isize, dark: bool, hooked: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Session,
+        layout: Layout,
+        work: rf_win::dock::Rect,
+        previous: isize,
+        dark: bool,
+        hooked: bool,
+        show_desktop_strip: bool,
+        filtered_monitor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut chord = Chord::new();
         chord.open_by_command();
         // losing the activation (the user clicked another window, an app took the foreground) puts the switcher away, once it has
@@ -223,8 +256,120 @@ impl SwitcherView {
             lens_placed: false,
             ring: (0, Instant::now()),
             opened: Instant::now(),
+            show_desktop_strip,
+            filtered_monitor,
+            desktops: if show_desktop_strip { rf_win::vdesktop::summaries(count) } else { Vec::new() },
             _subs: vec![sub],
         }
+    }
+
+    /// Reloads the window list and desktop strip after switching, creating, closing a desktop,
+    /// or moving a window to another desktop from Task View.
+    fn reload_after_desktop_change(&mut self, cx: &mut Context<Self>) {
+        let listing = rf_win::switcher::list(rf_win::switcher::ComRoute::OwnThread, rf_win::switcher::Options::default());
+        let mut session = Session::open_from(listing.items, rf_win::switcher::chord::Scope::AllWindows, false, false);
+        let mut plan = rf_win::switcher::layout::plan(session.items().len(), self.work, self.layout.scale);
+        session.fit(&plan);
+        if self.show_desktop_strip {
+            extend_window_for_strip(&mut plan, self.work);
+            self.desktops = rf_win::vdesktop::summaries(session.items().len());
+        }
+        self.session = session;
+        self.layout = plan;
+        self.show_pictures();
+        self.load_icons(cx);
+        let me = self.hwnd;
+        cx.spawn(async move |_, _| {
+            geo::show_at(me, plan.window);
+            rf_win::window::bring_to_front_quietly(me);
+        })
+        .detach();
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    fn switch_desktop(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.moving_until = Some(Instant::now() + Duration::from_millis(800));
+        let task = cx.spawn(async move |this, cx| {
+            let switched = cx.background_executor().spawn(async move { rf_win::vdesktop::switch_to(index) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if switched {
+                    v.reload_after_desktop_change(cx);
+                } else {
+                    v.desktops = rf_win::vdesktop::summaries(v.session.items().len());
+                    cx.notify();
+                }
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn create_desktop(&mut self, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.moving_until = Some(Instant::now() + Duration::from_millis(800));
+        let prefix = t!("Masaüstü").to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let created = cx.background_executor().spawn(async move { rf_win::vdesktop::create_and_switch(&prefix).is_some() }).await;
+            let _ = this.update(cx, |v, cx| {
+                if created {
+                    v.reload_after_desktop_change(cx);
+                }
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn close_desktop_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.moving_until = Some(Instant::now() + Duration::from_millis(800));
+        let task = cx.spawn(async move |this, cx| {
+            let closed = cx.background_executor().spawn(async move { rf_win::vdesktop::close_desktop(index) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if closed {
+                    v.reload_after_desktop_change(cx);
+                }
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn move_window_to_desktop(&mut self, hwnd: isize, target: usize, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.moving_until = Some(Instant::now() + Duration::from_millis(600));
+        let task = cx.spawn(async move |this, cx| {
+            let moved = cx.background_executor().spawn(async move { rf_win::vdesktop::move_window(hwnd, target) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if moved {
+                    v.reload_after_desktop_change(cx);
+                }
+            });
+        });
+        self._tasks.push(task);
+    }
+
+    fn toggle_window_pin(&mut self, hwnd: isize, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().spawn(async move { rf_win::vdesktop::toggle_pin(hwnd); }).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.show_desktop_strip {
+                    v.desktops = rf_win::vdesktop::summaries(v.session.items().len());
+                }
+                cx.notify();
+            });
+        });
+        self._tasks.push(task);
     }
 
     fn hold_open(&self, cx: &App) -> bool {
@@ -450,7 +595,7 @@ impl SwitcherView {
         let screens = rf_win::dock::winmove::screens();
         let current = rf_win::dock::monitors::monitor_of_window(hwnd);
         let me = cx.entity().downgrade();
-        let items: Vec<Item> = card_menu_plan(&screens, current)
+        let mut items: Vec<Item> = card_menu_plan(&screens, current)
             .into_iter()
             .map(|row| match row {
                 CardMenuRow::MoveToMonitor { number, primary, current } => {
@@ -472,6 +617,36 @@ impl SwitcherView {
                 }
             })
             .collect();
+        if rf_win::vdesktop::is_enabled() {
+            let desktops = rf_win::vdesktop::summaries(self.session.items().len());
+            let pinned = rf_win::vdesktop::is_pinned(hwnd);
+            let mut vdesk_rows: Vec<Item> = Vec::new();
+            if desktops.len() >= 2 {
+                let sub_rows: Vec<Item> = desktops
+                    .into_iter()
+                    .map(|d| {
+                        let me2 = me.clone();
+                        let idx = d.index;
+                        Item::action(d.name, MenuIcon::Lucide(L::LayoutGrid), move |_, cx| {
+                            let _ = me2.update(cx, |this, cx| this.move_window_to_desktop(hwnd, idx, cx));
+                        })
+                        .checked(d.active)
+                        .enabled(!d.active)
+                    })
+                    .collect();
+                vdesk_rows.push(Item::sub(t!("Masaüstüne taşı"), MenuIcon::Lucide(L::Layers), sub_rows));
+            }
+            let me_pin = me.clone();
+            vdesk_rows.push(
+                Item::action(t!("Tüm masaüstlerinde göster"), MenuIcon::Lucide(L::Pin), move |_, cx| {
+                    let _ = me_pin.update(cx, |this, cx| this.toggle_window_pin(hwnd, cx));
+                })
+                .checked(pinned),
+            );
+            // Insert before CloseWindow (the last item) with a separator.
+            let insert_at = items.len().saturating_sub(1);
+            items.splice(insert_at..insert_at, vdesk_rows.into_iter().chain(std::iter::once(Item::Separator)));
+        }
         // While Alt is held the switcher never takes the foreground (the keys come from the
         // hook); a focused menu would take it instead, and a full-screen program behind would
         // lose focus and leave full screen just to show the menu. Once Alt is released
@@ -499,11 +674,15 @@ impl SwitcherView {
         if std::env::var_os("RUSTYFILES_SWITCHER_DRY_CLOSE").is_none() {
             rf_win::dock::winops::close_window(rf_win::dock::winops::WinRef { hwnd, pid });
         }
-        if self.session.is_empty() {
+        if self.session.is_empty() && !self.show_desktop_strip {
             return self.finish(Closing::Cancelled, cx);
         }
-        let plan = rf_win::switcher::layout::plan(self.session.items().len(), self.work, self.layout.scale);
+        let mut plan = rf_win::switcher::layout::plan(self.session.items().len(), self.work, self.layout.scale);
         self.session.fit(&plan);
+        if self.show_desktop_strip {
+            extend_window_for_strip(&mut plan, self.work);
+            self.desktops = rf_win::vdesktop::summaries(self.session.items().len());
+        }
         self.layout = plan;
         self.show_pictures();
         // (moving a window sends it messages: from a task, with nothing borrowed, as at the opening)
@@ -641,12 +820,120 @@ impl Render for SwitcherView {
             .key_context("Switcher")
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_down(ev, cx)));
 
-        if self.session.is_empty() {
-            return root
+        let desktop_strip: Option<AnyElement> = self.show_desktop_strip.then(|| {
+            let can_close = self.desktops.len() > 1;
+            let border = if self.dark { with_alpha(rgb(0xFFFFFF).into(), 0.14) } else { with_alpha(rgb(0x000000).into(), 0.12) };
+            div()
+                .id("switcher-vdesk-strip")
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(DESKTOP_STRIP_H))
+                .px_4()
+                .border_t_1()
+                .border_color(border)
                 .flex()
                 .items_center()
-                .justify_center()
-                .child(div().text_color(theme.text_secondary).child(t!("Açık pencere yok")))
+                .gap_2()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(self.desktops.iter().map(|d| {
+                    let idx = d.index;
+                    let active = d.active;
+                    let label = format!("{} ({})", d.name, d.window_count);
+                    div()
+                        .id(("vdesk-pill", idx))
+                        .h(px(34.))
+                        .px_3()
+                        .rounded(px(8.))
+                        .border_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(active, |el| {
+                            el.bg(with_alpha(theme.accent, 0.22))
+                                .border_color(theme.accent)
+                                .text_color(theme.text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!active, |el| {
+                            el.bg(wash)
+                                .border_color(border)
+                                .text_color(theme.text_secondary)
+                                .hover(|s| s.text_color(theme.text).border_color(theme.accent))
+                        })
+                        .child(label)
+                        .when(can_close, |el| {
+                            el.child(
+                                div()
+                                    .id(("vdesk-close", idx))
+                                    .size(px(18.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(theme.text_secondary)
+                                    .hover(|s| s.bg(theme.danger).text_color(gpui::white()))
+                                    .child(rf_ui::Icon::new(L::X).size(px(11.)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_desktop_at(idx, cx);
+                                    })),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.switch_desktop(idx, cx);
+                        }))
+                }))
+                .child(
+                    div()
+                        .id("vdesk-add")
+                        .h(px(34.))
+                        .px_3()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(wash)
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.text).border_color(theme.accent))
+                        .child(rf_ui::Icon::new(L::Plus).size(px(13.)))
+                        .child(t!("Yeni masaüstü"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.create_desktop(cx);
+                        })),
+                )
+                .into_any_element()
+        });
+
+        if self.session.is_empty() {
+            let empty_msg = if self.filtered_monitor { t!("Bu ekranda açık pencere yok") } else { t!("Açık pencere yok") };
+            return root
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(self.show_desktop_strip, |d| d.bottom(px(DESKTOP_STRIP_H)))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .child(div().text_color(theme.text_secondary).child(empty_msg))
+                        .when(self.filtered_monitor, |d| {
+                            d.child(div().text_xs().text_color(theme.text_secondary).opacity(0.75).child(t!("Win+Alt+Tab tüm ekranları gösterir")))
+                        }),
+                )
+                .children(desktop_strip)
                 .into_any_element();
         }
 
@@ -755,7 +1042,7 @@ impl Render for SwitcherView {
                     }),
             );
         }
-        root.into_any_element()
+        root.children(desktop_strip).into_any_element()
     }
 }
 

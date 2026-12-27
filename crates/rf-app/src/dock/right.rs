@@ -596,11 +596,11 @@ impl RightIsland {
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
             let clock = plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H);
-            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
+            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(clock_w, self.content.bell)
         }
@@ -778,11 +778,22 @@ impl RightIsland {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         if self.mon.is_home() {
             let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
-            // the "Show desktop" strip after the bell (the last box), the island's full height
-            if show_desktop_on(cx)
+            // the virtual desktop pill (if shown) sits right after the bell
+            let pill_extra = if vdesktop_pill_on(cx)
                 && let Some(bell) = c.last().copied()
             {
-                c.push([bell[0] + bell[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
+                let top = (rf_win::dock::layout::SIDE_HEIGHT - plan::BUTTON) / 2.0;
+                c.push([bell[0] + bell[2] + plan::RIGHT_GAP, top, plan::VDESKTOP_PILL_W, plan::BUTTON]);
+                plan::VDESKTOP_PILL_EXTRA
+            } else {
+                0.0
+            };
+            // the "Show desktop" strip after the bell (and optional virtual desktop pill), the island's full height
+            if show_desktop_on(cx)
+                && let Some(last) = c.last().copied()
+            {
+                let _ = pill_extra;
+                c.push([last[0] + last[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
             }
             c
         } else {
@@ -873,10 +884,11 @@ impl RightIsland {
         };
         let b = match (which, controls.get(ix).copied()) {
             (_, Some(b)) => b,
-            // (the "Show desktop" strip is not among the controls: it stands after the bell, the island's full height)
+            // (the "Show desktop" strip is not among the controls: it stands after the bell + optional virtual desktop pill, the island's full height)
             (OwnTip::ShowDesktop, None) => {
                 let bell = controls.last().copied()?;
-                [bell[0] + bell[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]
+                let pill_extra = if vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 };
+                [bell[0] + bell[2] + pill_extra + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]
             }
             _ => return None,
         };
@@ -1264,6 +1276,64 @@ fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
 /// The setting "Masaüstünü göster şeridi" (issue 127).
 pub(super) fn show_desktop_on(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_show_desktop)
+}
+
+/// Compact Virtual Desktop indicator pill beside the bell button on the primary dock.
+pub(super) fn vdesktop_pill_on(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>()
+        .is_some_and(|s| s.dock_vdesktop_pill && s.shell_virtual_desktops)
+}
+
+fn vdesktop_pill(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
+    let idx = rf_win::vdesktop::active_index() + 1;
+    let total = rf_win::vdesktop::count();
+    let label = if total > 1 { format!("{idx}/{total}") } else { idx.to_string() };
+    let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
+    div()
+        .id("dock-vdesktop-pill")
+        .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k)).w(px(plan::VDESKTOP_PILL_W * k)).h(px(plan::BUTTON * k)))
+        .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)).h(px(plan::VDESKTOP_PILL_W * k)).w(px(plan::BUTTON * k)))
+        .flex_shrink_0()
+        .rounded(px(8. * k))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11. * k))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(pal.text().hsla())
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .child(label)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            super::tray_tip::press(cx);
+            cx.stop_propagation();
+        })
+        .on_click(|_, _, cx| {
+            crate::shell::switcher::open_task_view(cx);
+        })
+        .on_scroll(|ev: &ScrollEvent, _, cx| {
+            let dy = match ev.delta {
+                ScrollDelta::Lines(p) => p.y,
+                ScrollDelta::Pixels(p) => f32::from(p.y),
+            };
+            if dy.abs() < 0.01 {
+                return;
+            }
+            let next = dy < 0.0;
+            cx.spawn(async move |cx| {
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if next { rf_win::vdesktop::switch_next() } else { rf_win::vdesktop::switch_prev() }
+                    })
+                    .await;
+                if changed {
+                    cx.update(|cx| cx.refresh_windows());
+                }
+            })
+            .detach();
+        })
 }
 
 /// The "Show desktop" strip: a thin bar with a hairline on its left, as at the end of Windows' taskbar. A click minimizes every window
@@ -1703,6 +1773,7 @@ impl Render for RightIsland {
                             .child(bell_button(pal, badge, k, move |cx| open_notifications(mon, cx))),
                     )
                 })
+                .when(home && vdesktop_pill_on(cx), |d| d.child(vdesktop_pill(pal, k, vertical)))
                 .when(home && show_desktop_on(cx), |d| {
                     d.child(
                         div()

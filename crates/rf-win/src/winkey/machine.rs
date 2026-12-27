@@ -79,6 +79,16 @@ pub enum Combo {
     Calendar,
     /// Win+K: Cast / Wireless Display discovery in Shell mode.
     Cast,
+    /// Win+Ctrl+D: create a new Virtual Desktop and switch to it.
+    DesktopNew,
+    /// Win+Ctrl+Left: switch to the previous Virtual Desktop.
+    DesktopPrev,
+    /// Win+Ctrl+Right: switch to the next Virtual Desktop.
+    DesktopNext,
+    /// Win+Ctrl+F4: close the current Virtual Desktop.
+    DesktopClose,
+    /// Win+Alt+Tab: sticky all-monitors window switcher (`alt-tab-per-monitor` parity).
+    WinAltTab,
 }
 
 pub const VK_E: u32 = 0x45;
@@ -102,6 +112,7 @@ pub const VK_UP: u32 = 0x26;
 pub const VK_RIGHT: u32 = 0x27;
 pub const VK_DOWN: u32 = 0x28;
 pub const VK_TAB: u32 = 0x09;
+pub const VK_F4: u32 = 0x73;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_LSHIFT: u32 = 0xA0;
 pub const VK_RSHIFT: u32 = 0xA1;
@@ -329,6 +340,10 @@ impl WinMachine {
                     if ctrl_only {
                         let ctrled = match vk {
                             VK_V => Some(Combo::VolumeMixer),
+                            VK_D => Some(Combo::DesktopNew),
+                            VK_LEFT => Some(Combo::DesktopPrev),
+                            VK_RIGHT => Some(Combo::DesktopNext),
+                            VK_F4 => Some(Combo::DesktopClose),
                             _ => None,
                         };
                         if let Some(c) = ctrled {
@@ -347,6 +362,7 @@ impl WinMachine {
                     if alt_only {
                         let alted = match vk {
                             VK_D => Some(Combo::Calendar),
+                            VK_TAB => Some(Combo::WinAltTab),
                             _ => None,
                         };
                         if let Some(c) = alted {
@@ -911,5 +927,24 @@ mod tests {
         mixed.feed_mods(VK_LWIN, true, false, false, false, false, false, false);
         mixed.feed_mods(VK_LCONTROL, true, false, false, false, false, false, false);
         assert_eq!(mixed.feed_mods(VK_V, true, false, true, false, false, false, false), WinOutcome::Nothing);
+    }
+
+    #[test]
+    fn win_ctrl_virtual_desktop_and_win_alt_tab_chords_match() {
+        for (vk, expected) in [
+            (VK_D, Combo::DesktopNew),
+            (VK_LEFT, Combo::DesktopPrev),
+            (VK_RIGHT, Combo::DesktopNext),
+            (VK_F4, Combo::DesktopClose),
+        ] {
+            let mut m = WinMachine::new();
+            m.feed_mods(VK_LWIN, true, false, false, false, false, false, false);
+            m.feed_mods(VK_LCONTROL, true, false, false, false, false, false, false);
+            assert_eq!(m.feed_mods(vk, true, false, true, false, true, false, false), WinOutcome::Combo(expected));
+        }
+        let mut wat = WinMachine::new();
+        wat.feed_mods(VK_LWIN, true, false, false, false, false, false, false);
+        wat.feed_mods(VK_LMENU, true, false, false, false, false, false, false);
+        assert_eq!(wat.feed_mods(VK_TAB, true, false, true, false, false, true, false), WinOutcome::Combo(Combo::WinAltTab));
     }
 }

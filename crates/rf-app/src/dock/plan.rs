@@ -436,6 +436,10 @@ pub fn network_speed_button(widest: &str) -> f32 {
 pub const SHOW_DESKTOP_W: f32 = 2.0;
 pub const SHOW_DESKTOP_EXTRA: f32 = RIGHT_GAP + SHOW_DESKTOP_W;
 
+/// Compact clickable Virtual Desktop badge beside the bell button on the primary monitor's right island.
+pub const VDESKTOP_PILL_W: f32 = 30.0;
+pub const VDESKTOP_PILL_EXTRA: f32 = RIGHT_GAP + VDESKTOP_PILL_W;
+
 /// What `buttons` of the island's own buttons take, with the separator and its gaps after them. Nothing for none.
 pub fn status_block(buttons: usize) -> f32 {
     status_block_of(&vec![BUTTON; buttons])

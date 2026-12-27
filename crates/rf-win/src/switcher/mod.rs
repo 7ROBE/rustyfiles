@@ -40,7 +40,40 @@ use std::time::{Duration, Instant};
 use crate::dock::model::{IconSource, looks_packaged};
 
 pub use rules::{Counts, Desktop, Options};
-pub use source::{ComRoute, is_shell_window, mark_shell_window, monitor_at_cursor, unmark_shell_window};
+pub use source::{
+    ComRoute, is_primary_monitor, is_shell_window, mark_shell_window, monitor_at_cursor, monitor_handle_of_window,
+    monitor_of_window, monitor_primary, unmark_shell_window,
+};
+
+/// Which monitors' windows the switcher displays (`alt-tab-per-monitor` parity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorFilter {
+    /// Windows on all monitors.
+    AllMonitors,
+    /// Only windows on the target monitor.
+    TargetMonitor,
+    /// Windows on the target monitor, or all monitors when the target monitor is primary.
+    TargetExceptPrimary,
+}
+
+/// Filters `items` according to `filter` for `target_mon`. Pure.
+pub fn filter_for_monitor(
+    items: Vec<SwitchItem>,
+    target_mon: isize,
+    target_is_primary: bool,
+    filter: MonitorFilter,
+) -> Vec<SwitchItem> {
+    match filter {
+        MonitorFilter::AllMonitors => items,
+        MonitorFilter::TargetExceptPrimary if target_is_primary => items,
+        MonitorFilter::TargetMonitor | MonitorFilter::TargetExceptPrimary => {
+            if target_mon == 0 {
+                return items;
+            }
+            items.into_iter().filter(|it| it.monitor == target_mon).collect()
+        }
+    }
+}
 
 /// One window of the switcher's list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +92,8 @@ pub struct SwitchItem {
     pub suspended: bool,
     /// On another virtual desktop (only listed when asked for).
     pub other_desktop: bool,
+    /// `HMONITOR` handle of the monitor hosting this window (for per-monitor Alt+Tab filtering).
+    pub monitor: isize,
 }
 
 impl SwitchItem {
@@ -171,6 +206,7 @@ pub fn list(route: ComRoute, opts: Options) -> Listing {
                 minimized: f.minimized,
                 suspended: c.suspended,
                 other_desktop: c.other_desktop,
+                monitor: source::monitor_handle_of_window(f.hwnd),
             }
         })
         .collect();
@@ -217,7 +253,29 @@ mod tests {
             minimized: false,
             suspended: false,
             other_desktop: false,
+            monitor: 1,
         }
+    }
+
+    #[test]
+    fn per_monitor_filter_respects_all_three_modes() {
+        let mut a = item(None, Some("a.exe"));
+        a.hwnd = 1;
+        a.monitor = 10;
+        let mut b = item(None, Some("b.exe"));
+        b.hwnd = 2;
+        b.monitor = 20;
+        let all = vec![a.clone(), b.clone()];
+
+        assert_eq!(filter_for_monitor(all.clone(), 10, true, MonitorFilter::AllMonitors).len(), 2);
+        let mon10 = filter_for_monitor(all.clone(), 10, true, MonitorFilter::TargetMonitor);
+        assert_eq!(mon10.len(), 1);
+        assert_eq!(mon10[0].hwnd, 1);
+        // TargetExceptPrimary returns all on primary, filtered on secondary.
+        assert_eq!(filter_for_monitor(all.clone(), 10, true, MonitorFilter::TargetExceptPrimary).len(), 2);
+        let mon20 = filter_for_monitor(all, 20, false, MonitorFilter::TargetExceptPrimary);
+        assert_eq!(mon20.len(), 1);
+        assert_eq!(mon20[0].hwnd, 2);
     }
 
     #[test]

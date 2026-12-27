@@ -28,6 +28,7 @@ pub mod launchguard;
 pub mod propcols;
 pub mod rename;
 pub mod rundlg;
+pub mod vdesktop;
 pub mod winsnap;
 pub mod shelf;
 pub mod sort;

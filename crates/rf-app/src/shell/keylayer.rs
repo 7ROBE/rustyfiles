@@ -221,6 +221,16 @@ pub trait Actions {
     /// Win+Tab with no Explorer: our window switcher, open until a window is chosen (Explorer's Task View is not there). False when
     /// it could not be opened.
     fn open_task_view(&mut self) -> bool;
+    /// Win+Alt+Tab: sticky switcher using `dock_switcher_win_alt_tab_*` location & window scope prefs.
+    fn open_win_alt_tab(&mut self) -> bool;
+    /// Win+Ctrl+D: create a new virtual desktop and switch to it.
+    fn vdesktop_new(&mut self);
+    /// Win+Ctrl+Left: switch to the previous virtual desktop.
+    fn vdesktop_prev(&mut self);
+    /// Win+Ctrl+Right: switch to the next virtual desktop.
+    fn vdesktop_next(&mut self);
+    /// Win+Ctrl+F4: close the current virtual desktop.
+    fn vdesktop_close(&mut self);
     /// Win+Shift+S: our screen snip.
     fn start_snip(&mut self);
     /// Win+Arrows / Win+Shift+Left/Right: Aero Snap & cross-monitor window movement.
@@ -420,6 +430,47 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
             } else {
                 a.open_cast();
                 a.log("win+k: opened Cast / wireless display");
+            }
+        }
+        Posted::WinCombo(Combo::WinAltTab) => {
+            if log_only {
+                a.log("win+alt+tab: would open sticky window switcher (log only)");
+            } else if a.open_win_alt_tab() {
+                a.log("win+alt+tab: opened sticky window switcher");
+            } else {
+                a.log("win+alt+tab: sticky window switcher could not be opened");
+            }
+        }
+        Posted::WinCombo(Combo::DesktopNew) => {
+            if log_only {
+                a.log("win+ctrl+d: would create virtual desktop (log only)");
+            } else {
+                a.vdesktop_new();
+                a.log("win+ctrl+d: created virtual desktop");
+            }
+        }
+        Posted::WinCombo(Combo::DesktopPrev) => {
+            if log_only {
+                a.log("win+ctrl+left: would switch to previous virtual desktop (log only)");
+            } else {
+                a.vdesktop_prev();
+                a.log("win+ctrl+left: switched to previous virtual desktop");
+            }
+        }
+        Posted::WinCombo(Combo::DesktopNext) => {
+            if log_only {
+                a.log("win+ctrl+right: would switch to next virtual desktop (log only)");
+            } else {
+                a.vdesktop_next();
+                a.log("win+ctrl+right: switched to next virtual desktop");
+            }
+        }
+        Posted::WinCombo(Combo::DesktopClose) => {
+            if log_only {
+                a.log("win+ctrl+f4: would close current virtual desktop (log only)");
+            } else {
+                a.vdesktop_close();
+                a.log("win+ctrl+f4: closed current virtual desktop");
             }
         }
         Posted::WinCombo(Combo::Snip) => {
@@ -627,6 +678,7 @@ impl Actions for GpuiActions<'_> {
             scope,
             backwards,
             hooked: true,
+            trigger: switcher::SwitcherTrigger::AltTab,
             // (however the switcher closes, the chord of this opening is over: without this it would go on swallowing Tab, the arrows,
             // Enter and Escape for a switcher that is gone)
             on_closed: Some(Rc::new(move |_how: Closing, _cx: &mut App| shared.chord_closed(seq))),
@@ -683,6 +735,53 @@ impl Actions for GpuiActions<'_> {
 
     fn open_task_view(&mut self) -> bool {
         crate::shell::switcher::open_task_view(self.cx)
+    }
+
+    fn open_win_alt_tab(&mut self) -> bool {
+        crate::shell::switcher::open_win_alt_tab(self.cx)
+    }
+
+    fn vdesktop_new(&mut self) {
+        let prefix = crate::t!("Masaüstü").to_string();
+        self.cx
+            .spawn(async move |cx| {
+                cx.background_executor().spawn(async move { rf_win::vdesktop::create_and_switch(&prefix); }).await;
+                cx.update(|cx| cx.refresh_windows());
+            })
+            .detach();
+    }
+
+    fn vdesktop_prev(&mut self) {
+        self.cx
+            .spawn(async move |cx| {
+                let switched = cx.background_executor().spawn(async move { rf_win::vdesktop::switch_prev() }).await;
+                if switched {
+                    cx.update(|cx| cx.refresh_windows());
+                }
+            })
+            .detach();
+    }
+
+    fn vdesktop_next(&mut self) {
+        self.cx
+            .spawn(async move |cx| {
+                let switched = cx.background_executor().spawn(async move { rf_win::vdesktop::switch_next() }).await;
+                if switched {
+                    cx.update(|cx| cx.refresh_windows());
+                }
+            })
+            .detach();
+    }
+
+    fn vdesktop_close(&mut self) {
+        self.cx
+            .spawn(async move |cx| {
+                let closed = cx.background_executor().spawn(async move { rf_win::vdesktop::close_current() }).await;
+                if closed {
+                    cx.update(|cx| cx.refresh_windows());
+                }
+            })
+            .detach();
     }
 
     fn open_windows_settings(&mut self) {
@@ -1145,7 +1244,29 @@ fn apply(cx: &mut App, role: Role) {
     crate::snip::set_backup_hotkey(snip_backup, cx);
     // (Alt+` left to the program in front: issue 4712)
     let grave_left = cx.try_global::<Settings>().is_some_and(|s| s.dock_switcher_leave_grave);
-    let (own_cc, own_notes, own_cal) = cx.try_global::<Settings>().map_or((false, false, false), |s| (s.dock_own_control_centre, s.dock_own_notifications, s.dock_own_calendar));
+    let (own_cc, own_notes, own_cal, vdesktop_on, inv_borders, inv_borders_excl) = cx
+        .try_global::<Settings>()
+        .map_or((false, false, false, true, true, String::new()), |s| {
+            (
+                s.dock_own_control_centre,
+                s.dock_own_notifications,
+                s.dock_own_calendar,
+                s.shell_virtual_desktops,
+                s.shell_invisible_borders,
+                s.shell_invisible_borders_exclude.clone(),
+            )
+        });
+    if role == Role::Dock {
+        static VDESK_INIT: std::sync::Once = std::sync::Once::new();
+        VDESK_INIT.call_once(|| {
+            if let Some(dir) = crate::settings::local_data_dir() {
+                let journal = dir.join("vdesktop-hidden.txt");
+                std::thread::spawn(move || rf_win::vdesktop::init(journal));
+            }
+        });
+        rf_win::vdesktop::set_enabled(vdesktop_on);
+        rf_win::winborders::sync(inv_borders, &inv_borders_excl);
+    }
     // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
     let answers = cx.global::<KeysHost>().shared.is_some() && !cx.global::<KeysHost>().log_only;
@@ -1168,6 +1289,7 @@ fn apply(cx: &mut App, role: Role) {
     shared.set_search(dock_keys && win_search);
     shared.set_panels(dock_keys && own_cc, dock_keys && own_notes);
     shared.set_calendar_panel(dock_keys && own_cal);
+    shared.set_vdesktop(role == Role::Dock && vdesktop_on && host.installed);
     // (the chords above each have a switch of their own: only the tap comes with `search_tap`)
     shared.set_wanted((win || search_tap) && host.installed, alt && host.installed);
     if host.installed {
@@ -1450,6 +1572,11 @@ mod tests {
         run_works: bool,
         quick_searches: u32,
         task_views: u32,
+        win_alt_tabs: u32,
+        vdesk_new: u32,
+        vdesk_prev: u32,
+        vdesk_next: u32,
+        vdesk_close: u32,
         snips: u32,
         snaps: Vec<rf_core::winsnap::SnapCommand>,
         minimize_alls: u32,
@@ -1500,6 +1627,22 @@ mod tests {
         fn open_task_view(&mut self) -> bool {
             self.task_views += 1;
             true
+        }
+        fn open_win_alt_tab(&mut self) -> bool {
+            self.win_alt_tabs += 1;
+            true
+        }
+        fn vdesktop_new(&mut self) {
+            self.vdesk_new += 1;
+        }
+        fn vdesktop_prev(&mut self) {
+            self.vdesk_prev += 1;
+        }
+        fn vdesktop_next(&mut self) {
+            self.vdesk_next += 1;
+        }
+        fn vdesktop_close(&mut self) {
+            self.vdesk_close += 1;
         }
 
         fn open_windows_settings(&mut self) {
@@ -1939,15 +2082,22 @@ mod tests {
         handle(Posted::WinCombo(Combo::VolumeMixer), false, &s, &mut f);
         handle(Posted::WinCombo(Combo::Calendar), false, &s, &mut f);
         handle(Posted::WinCombo(Combo::Cast), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::WinAltTab), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::DesktopNew), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::DesktopPrev), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::DesktopNext), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::DesktopClose), false, &s, &mut f);
         assert_eq!((f.minimize_alls, f.restore_mins, f.projects, f.screenshots, f.mixers, f.calendars, f.casts), (1, 1, 1, 1, 1, 1, 1));
+        assert_eq!((f.win_alt_tabs, f.vdesk_new, f.vdesk_prev, f.vdesk_next, f.vdesk_close), (1, 1, 1, 1, 1));
 
         // Log-only must dispatch nothing.
         let mut lo = Fake::default();
-        for combo in [Combo::SnapLeft, Combo::MoveMonitorRight, Combo::MinimizeAll, Combo::RestoreMinimized, Combo::Project, Combo::Screenshot, Combo::VolumeMixer, Combo::Calendar, Combo::Cast] {
+        for combo in [Combo::SnapLeft, Combo::MoveMonitorRight, Combo::MinimizeAll, Combo::RestoreMinimized, Combo::Project, Combo::Screenshot, Combo::VolumeMixer, Combo::Calendar, Combo::Cast, Combo::WinAltTab, Combo::DesktopNew, Combo::DesktopPrev, Combo::DesktopNext, Combo::DesktopClose] {
             handle(Posted::WinCombo(combo), true, &s, &mut lo);
         }
         assert!(lo.snaps.is_empty());
         assert_eq!((lo.minimize_alls, lo.restore_mins, lo.projects, lo.screenshots, lo.mixers, lo.calendars, lo.casts), (0, 0, 0, 0, 0, 0, 0));
+        assert_eq!((lo.win_alt_tabs, lo.vdesk_new, lo.vdesk_prev, lo.vdesk_next, lo.vdesk_close), (0, 0, 0, 0, 0));
         assert!(lo.lines.iter().all(|l| l.contains("would")));
     }
 

@@ -25,6 +25,8 @@ pub mod clipboard;
 pub mod cliphist;
 pub mod collate;
 pub mod vfiles;
+pub mod vdesktop;
+pub mod winborders;
 pub mod complete;
 pub mod ctxmenu;
 pub mod cursor_blur;

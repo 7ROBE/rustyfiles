@@ -17,7 +17,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::dock::{parts, parts_status};
 use crate::dock::size_pref::DockSizePref;
-use crate::settings::{self, DockAppsWhere, DockMagnify, DockMaximizedBackdrop, Settings};
+use crate::settings::{self, DockAppsWhere, DockMagnify, DockMaximizedBackdrop, Settings, SwitcherMonitorPref, SwitcherScopePref};
 use crate::settings_spec::{Changes, Needs, RowMenu, RowState, card_for, dimmed, inert_switch, inert_value, note_line, reason_line};
 use crate::settings_view::{SliderSpec, button, card_body, dropdown, dropdown_with_disabled, hg_focus, section, shell, slider_dragged, slider_for, sw};
 use crate::t;
@@ -107,6 +107,10 @@ pub(crate) enum Control {
     MaximizedBackdrop(fn(&Settings) -> DockMaximizedBackdrop, #[cfg_attr(not(test), allow(dead_code))] fn(&mut Settings, DockMaximizedBackdrop)),
     /// Which dock shows which running app (a dropdown).
     AppsWhere(fn(&Settings) -> DockAppsWhere, fn(&mut Settings, DockAppsWhere)),
+    /// Which monitor hosts the Alt+Tab / Win+Alt+Tab switcher (a dropdown).
+    SwitcherMonitor(fn(&Settings) -> SwitcherMonitorPref, fn(&mut Settings, SwitcherMonitorPref)),
+    /// Which monitors' windows appear inside Alt+Tab / Win+Alt+Tab (a dropdown).
+    SwitcherScope(fn(&Settings) -> SwitcherScopePref, fn(&mut Settings, SwitcherScopePref)),
     /// The left island's search (a dropdown).
     Search(fn(&Settings) -> crate::settings::DockSearch, fn(&mut Settings, crate::settings::DockSearch)),
     City(fn(&Settings) -> &str, fn(&mut Settings, String)),
@@ -684,6 +688,26 @@ fn look_rows() -> Vec<Entry> {
             t!("Orta ada yan adalar kadar alçak olsun"),
             Some(t!("Orta ada her zaman sol ve sağ ada kadar alçak çizilir ve fare üzerine gelince büyümez; Dock'un ayırdığı yer de incelir. Simge büyütme ayarı etkilenmez.")),
             Control::Switch(|s| s.dock_middle_low, |s, v| s.dock_middle_low = v),
+        ),
+        e(
+            "shell-invisible-borders",
+            "shell_invisible_borders",
+            Look,
+            dock,
+            L::Square,
+            t!("Görünmez pencere kenarlıkları"),
+            Some(t!("Uygulama pencerelerindeki 1 piksellik DWM kenarlık çizgisini gizler, Windows 11 yuvarlatılmış köşelerini korur. Kapalıyken pencereler Windows'un varsayılan kenarlıklarına döner.")),
+            Control::Switch(|s| s.shell_invisible_borders, |s, v| s.shell_invisible_borders = v),
+        ),
+        e(
+            "shell-invisible-borders-exclude",
+            "shell_invisible_borders_exclude",
+            Look,
+            dock,
+            L::ShieldAlert,
+            t!("Görünmez kenarlık dışında kalan uygulamalar"),
+            None,
+            Control::Apps(|s| &s.shell_invisible_borders_exclude, |s, v| s.shell_invisible_borders_exclude = v),
         ),
     ]
 }
@@ -1462,6 +1486,82 @@ fn alt_tab_rows() -> Vec<Entry> {
             Some(t!("Açıkken Alt+` (Tab'ın üstündeki tuş) yalnızca öndeki uygulamanın pencerelerini gösteren değiştiriciyi açmaz: tuş öndeki programa ve diğer kısayollara gider. Alt+Tab değişmez.")),
             Control::Switch(|s| s.dock_switcher_leave_grave, |s, v| s.dock_switcher_leave_grave = v),
         ),
+        e(
+            "dock-switcher-alt-tab-location",
+            "dock_switcher_alt_tab_location",
+            AltTab,
+            Needs::Switcher,
+            L::Monitor,
+            t!("Alt+Tab hangi ekranda açılsın"),
+            Some(t!("Alt+Tab pencere değiştiricisinin hangi ekranda görüntüleneceğini seçin.")),
+            Control::SwitcherMonitor(|s| s.dock_switcher_alt_tab_location, |s, v| s.dock_switcher_alt_tab_location = v),
+        ),
+        e(
+            "dock-switcher-alt-tab-windows",
+            "dock_switcher_alt_tab_windows",
+            AltTab,
+            Needs::Switcher,
+            L::LayoutGrid,
+            t!("Alt+Tab hangi pencereleri göstersin"),
+            Some(t!("Yalnızca seçili ekrandaki pencereleri ya da tüm ekranlardaki pencereleri listeleyin.")),
+            Control::SwitcherScope(|s| s.dock_switcher_alt_tab_windows, |s, v| s.dock_switcher_alt_tab_windows = v),
+        ),
+        e(
+            "dock-switcher-win-alt-tab-location",
+            "dock_switcher_win_alt_tab_location",
+            AltTab,
+            Needs::Switcher,
+            L::Monitor,
+            t!("Win+Alt+Tab hangi ekranda açılsın"),
+            Some(t!("Yapışkan Win+Alt+Tab pencere değiştiricisinin açılacağı ekranı seçin.")),
+            Control::SwitcherMonitor(|s| s.dock_switcher_win_alt_tab_location, |s, v| s.dock_switcher_win_alt_tab_location = v),
+        ),
+        e(
+            "dock-switcher-win-alt-tab-windows",
+            "dock_switcher_win_alt_tab_windows",
+            AltTab,
+            Needs::Switcher,
+            L::LayoutGrid,
+            t!("Win+Alt+Tab hangi pencereleri göstersin"),
+            Some(t!("Win+Alt+Tab açıkken tüm ekranlardaki pencereleri veya yalnızca o ekranın pencerelerini listeleyin.")),
+            Control::SwitcherScope(|s| s.dock_switcher_win_alt_tab_windows, |s, v| s.dock_switcher_win_alt_tab_windows = v),
+        ),
+        e(
+            "shell-virtual-desktops",
+            "shell_virtual_desktops",
+            AltTab,
+            Needs::Switcher,
+            L::Layers,
+            t!("Sanal masaüstleri (Win+Ctrl+D/Yön/F4)"),
+            Some(t!("Explorer olmadan çalışan saf Rust sanal masaüstleri ve Win+Tab Görev Görünümü masaüstü şeridi. Kapalıyken kısayollar Windows'a bırakılır.")),
+            Control::Switch(|s| s.shell_virtual_desktops, |s, v| s.shell_virtual_desktops = v),
+        ),
+        e(
+            "dock-vdesktop-pill",
+            "dock_vdesktop_pill",
+            AltTab,
+            Needs::Switcher,
+            L::AppWindow,
+            t!("Dock'ta sanal masaüstü rozeti"),
+            Some(t!("Sağ adada geçerli masaüstü numarasını gösterir; tıklayınca Görev Görünümü açılır, fare tekerleği masaüstleri arasında geçer.")),
+            Control::Switch(|s| s.dock_vdesktop_pill, |s, v| s.dock_vdesktop_pill = v),
+        ),
+    ]
+}
+
+fn switcher_monitor_choices() -> Vec<(SwitcherMonitorPref, String)> {
+    vec![
+        (SwitcherMonitorPref::Cursor, t!("İmlecin olduğu ekran").into()),
+        (SwitcherMonitorPref::Primary, t!("Ana ekran").into()),
+        (SwitcherMonitorPref::Active, t!("Etkin pencerenin ekranı").into()),
+    ]
+}
+
+fn switcher_scope_choices() -> Vec<(SwitcherScopePref, String)> {
+    vec![
+        (SwitcherScopePref::CursorMonitor, t!("Yalnızca o ekrandaki pencereler").into()),
+        (SwitcherScopePref::CursorExceptPrimary, t!("O ekran (ana ekranda tümü)").into()),
+        (SwitcherScopePref::AllMonitors, t!("Tüm ekranlardaki pencereler").into()),
     ]
 }
 
@@ -1943,6 +2043,8 @@ fn value_words(e: &Entry, s: &Settings) -> Option<String> {
         Control::Pick(get, _, choices) => label_of(choices(), get(s)),
         Control::PickU16(get, _, choices) => label_of(choices(), get(s)),
         Control::AppsWhere(get, _) => label_of(apps_where_choices(), get(s)),
+        Control::SwitcherMonitor(get, _) => label_of(switcher_monitor_choices(), get(s)),
+        Control::SwitcherScope(get, _) => label_of(switcher_scope_choices(), get(s)),
         Control::Search(get, _) => label_of(search_choices(), get(s)),
         Control::Color(get, _) => Some(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
         Control::LeftWidth(get, _) => Some(left_width_label(get(s))),
@@ -1980,6 +2082,8 @@ fn reset_entry(e: &Entry, s: &mut Settings) {
         Control::Pick(get, set, _) => set(s, get(&d)),
         Control::PickU16(get, set, _) => set(s, get(&d)),
         Control::AppsWhere(get, set) => set(s, get(&d)),
+        Control::SwitcherMonitor(get, set) => set(s, get(&d)),
+        Control::SwitcherScope(get, set) => set(s, get(&d)),
         Control::Search(get, set) => set(s, get(&d)),
         Control::City(get, set) | Control::Apps(get, set) | Control::Calendar(get, set) | Control::Color(get, set) | Control::StartIcon(get, set) | Control::Program(get, set) => {
             set(s, get(&d).to_string())
@@ -2347,6 +2451,8 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
             dropdown(e.id, p, get(s), choices(), set)
         }
         Control::AppsWhere(get, set) => dropdown(e.id, p, get(s), apps_where_choices(), set),
+        Control::SwitcherMonitor(get, set) => dropdown(e.id, p, get(s), switcher_monitor_choices(), set),
+        Control::SwitcherScope(get, set) => dropdown(e.id, p, get(s), switcher_scope_choices(), set),
         Control::Search(get, set) => dropdown(e.id, p, get(s), search_choices(), set),
         Control::Color(get, set) => color_picker(p, get(s), set),
         Control::City(get, set) => text_editor(
@@ -2362,8 +2468,12 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         ),
         // (the window is titled with the row's own title, which holds the example: the list needs no text of its own)
         Control::Apps(get, set) => {
-            // (two rows use this control: each has a clear button and an example of its own)
-            let (clear_id, example) = if e.id == "dock-fullscreen-ignored-apps" { ("dock-fullscreen-ignored-apps-clear", "FL64.exe, Lightshot.exe") } else { ("dock-ignored-apps-clear", "chrome.exe, Spotify") };
+            // (three rows use this control: each has a clear button and an example of its own)
+            let (clear_id, example) = match e.id {
+                "dock-fullscreen-ignored-apps" => ("dock-fullscreen-ignored-apps-clear", "FL64.exe, Lightshot.exe"),
+                "shell-invisible-borders-exclude" => ("shell-invisible-borders-exclude-clear", "devenv.exe, obs64.exe"),
+                _ => ("dock-ignored-apps-clear", "chrome.exe, Spotify"),
+            };
             text_editor(e.id, p, get(s), set, clear_id, e.title, None, example.to_string(), false)
         }
         Control::Calendar(get, set) => text_editor(
@@ -2552,6 +2662,8 @@ fn inert_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::Pick(get, _, choices) => label(choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_else(|| get(s).to_string())),
         Control::PickU16(get, _, choices) => label(choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_else(|| get(s).to_string())),
         Control::AppsWhere(get, _) => label(apps_where_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
+        Control::SwitcherMonitor(get, _) => label(switcher_monitor_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
+        Control::SwitcherScope(get, _) => label(switcher_scope_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Search(get, _) => label(search_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Color(get, _) => label(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
         Control::LeftWidth(get, _) => label(left_width_label(get(s))),
@@ -2811,11 +2923,11 @@ mod tests {
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
-        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
+        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low", "shell_invisible_borders", "shell_invisible_borders_exclude"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
         assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
-        assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave"]);
+        assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave", "dock_switcher_alt_tab_location", "dock_switcher_alt_tab_windows", "dock_switcher_win_alt_tab_location", "dock_switcher_win_alt_tab_windows", "shell_virtual_desktops", "dock_vdesktop_pill"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
         assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "dock_language_hint"]);
@@ -2967,6 +3079,8 @@ mod tests {
             Control::Pick(get, set, choices) => set(s, choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::PickU16(get, set, choices) => set(s, choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::AppsWhere(get, set) => set(s, apps_where_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::SwitcherMonitor(get, set) => set(s, super::switcher_monitor_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::SwitcherScope(get, set) => set(s, super::switcher_scope_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Search(get, set) => set(s, search_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Color(get, set) => {
                 assert_ne!(get(s), "#FFFFFF");
