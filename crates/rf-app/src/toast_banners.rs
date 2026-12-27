@@ -1,12 +1,16 @@
-//! Native Fluent / HyperGlass toast notification banner stack for Shell mode (when Explorer is
+//! Native Windows 11 + HyperGlass toast notification banners for Shell mode (when Explorer is
 //! replaced and rustyfiles suppresses Windows' `ShellExperienceHost` grey banners). Renders rich
-//! WinRT notifications (with inline/hero preview images, custom app logos, action buttons, and
-//! Windows' notification chime) plus legacy System Tray `NIF_INFO` balloons through one stack.
+//! WinRT notifications (inline/hero preview images, custom app logos, action buttons, quick `···`
+//! options, and Windows' notification chime) plus legacy System Tray `NIF_INFO` balloons.
 //!
-//! ZERO-IDLE OVERHEAD: No window, timer, icon cache, or notification text exists in memory while
-//! the queue is empty. The popup window is created lazily on the first banner and destroyed as
-//! soon as the last banner expires or is dismissed. Never steals keyboard focus (`WS_EX_NOACTIVATE`
-//! + `MA_NOACTIVATE` via `rf_win::snip::place`).
+//! PER-CARD HYPERGLASS: Each visible toast card (at most `MAX_VISIBLE = 3`) lives in its own
+//! lightweight borderless popup window (`rf_win::dock::island::make_popup` +
+//! `PopupGlass::start_dock_panel_thin_rim`), so every card gets real live frosted blur & thin-rim
+//! refraction with genuine empty desktop space between stacked cards.
+//!
+//! ZERO-IDLE OVERHEAD: No window, glass attachment, timer, or image texture exists while the
+//! queue is empty. Every window and GPU texture (`cx.drop_image`) is torn down immediately when
+//! its card expires or is dismissed. Never steals keyboard focus (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE`).
 
 #[cfg(windows)]
 mod win {
@@ -16,84 +20,106 @@ mod win {
     use std::time::{Duration, Instant};
 
     use gpui::*;
-    use rf_core::desktop::geom::Rect;
     use rf_core::toast_banner::{
         BANNER_WIDTH, BannerAction, BannerActionKind, BannerItem, BannerQueue, BannerSeverity, BannerSource,
-        CARD_GAP, EDGE_MARGIN, should_show_banner, stack_origin,
+        CARD_GAP, EDGE_MARGIN, should_show_banner,
     };
     use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
+    use rf_win::dock::layout::Rect as DockRect;
     use rf_win::shellhost::ShellMode;
     use rf_win::toasts::activate::ActivationType;
     use rf_win::toasts::db::RichToast;
     use rf_win::tray_wire::notify::BalloonKind;
 
     use crate::dock::tray_feed::TrayBalloon;
+    use crate::glass_watch::{self, PopupGlass};
     use crate::t;
-    use crate::theme::{self, Palette};
+    use crate::theme::Palette;
 
-    /// CLI argument (`rustyfiles.exe --toast-preview`) to preview the native toast banner stack.
+    /// CLI argument (`rustyfiles.exe --toast-preview`) to preview the native HyperGlass toast banners.
     pub const LAUNCH_ARG: &str = "--toast-preview";
 
     const TICK_MS: u64 = 50;
-    const OVERFLOW_H: f32 = 30.0;
-    const HERO_H: f32 = 136.0;
-    const HERO_BLOCK_H: f32 = 144.0;
-    const ACTIONS_BLOCK_H: f32 = 38.0;
+    const OVERFLOW_H: f32 = 34.0;
+    const HERO_H: f32 = 142.0;
+    const HERO_BLOCK_H: f32 = 152.0;
+    const ACTIONS_BLOCK_H: f32 = 44.0;
+    const OPTIONS_BLOCK_H: f32 = 40.0;
+    const RIM_CAP: f32 = 8.0;
+    const ENTER_MS: f32 = 170.0;
     const MAX_LOCAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
-    struct Host {
-        window: Option<WindowHandle<ToastStackView>>,
+    struct CardSlot {
+        window: WindowHandle<ToastCardView>,
         hwnd: isize,
+        height: f32,
+        placed: bool,
+    }
+
+    struct OverflowSlot {
+        window: WindowHandle<OverflowPillView>,
+        hwnd: isize,
+    }
+
+    struct Host {
+        queue: BannerQueue,
+        cards: HashMap<String, CardSlot>,
+        overflow: Option<OverflowSlot>,
+        hovered_keys: Vec<String>,
+        last_tick: Instant,
+        tick_task: Option<Task<()>>,
         preview_standalone: bool,
     }
     impl Global for Host {}
 
     fn host(cx: &mut App) -> &mut Host {
         if !cx.has_global::<Host>() {
-            cx.set_global(Host { window: None, hwnd: 0, preview_standalone: false });
+            cx.set_global(Host {
+                queue: BannerQueue::new(),
+                cards: HashMap::new(),
+                overflow: None,
+                hovered_keys: Vec::new(),
+                last_tick: Instant::now(),
+                tick_task: None,
+                preview_standalone: false,
+            });
         }
         cx.global_mut::<Host>()
     }
 
-    /// Estimates the deterministic logical height of one banner card so the transparent host
-    /// window fits snugly around the stack with zero clipping or dead hit space.
-    fn card_height(item: &BannerItem) -> f32 {
-        let base = if item.body.trim().is_empty() {
-            74.0
+    /// Computes deterministic logical height for one Windows 11 HyperGlass toast card so the
+    /// DWM-rounded HyperGlass frame fits content cleanly with zero clipping.
+    fn card_height(item: &BannerItem, options_open: bool) -> f32 {
+        // Header (24) + top/bottom padding (12 + 14) + header->title gap (8) + breathing (2) = 60
+        let header_pad = 60.0;
+        let title_lines = item.title.chars().count().div_ceil(34).clamp(1, 2);
+        let title_h = (title_lines as f32) * 20.0;
+        let body_h = if item.body.trim().is_empty() {
+            0.0
         } else {
-            let explicit_lines = item.body.lines().filter(|l| !l.trim().is_empty()).count();
-            let approx_wrapped: usize = item
+            let explicit = item.body.lines().filter(|l| !l.trim().is_empty()).count();
+            let wrapped: usize = item
                 .body
                 .lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| l.chars().count().div_ceil(42).max(1))
                 .sum();
-            let lines = explicit_lines.max(approx_wrapped).clamp(1, 3);
-            match lines {
-                1 => 92.0,
-                2 => 108.0,
-                _ => 124.0,
-            }
+            let lines = explicit.max(wrapped).clamp(1, 3);
+            4.0 + (lines as f32) * 18.5
         };
-        let hero = if item.has_hero_image { HERO_BLOCK_H } else { 0.0 };
-        let actions = if !item.actions.is_empty() { ACTIONS_BLOCK_H } else { 0.0 };
-        base + hero + actions
+        let hero_h = if item.has_hero_image { HERO_BLOCK_H } else { 0.0 };
+        let actions_h = if !item.actions.is_empty() { ACTIONS_BLOCK_H } else { 0.0 };
+        let options_h = if options_open { OPTIONS_BLOCK_H } else { 0.0 };
+        (header_pad + title_h + body_h + hero_h + actions_h + options_h).ceil()
     }
 
-    fn stack_height(queue: &BannerQueue) -> f32 {
-        let items = queue.items();
-        if items.is_empty() {
-            return 0.0;
-        }
-        let mut h: f32 = items.iter().map(card_height).sum();
-        h += CARD_GAP * (items.len().saturating_sub(1) as f32);
-        if queue.overflow() > 0 {
-            h += CARD_GAP + OVERFLOW_H;
-        }
-        h.ceil()
+    struct MonitorBasis {
+        work_logical: [f32; 4],
+        scale: f32,
+        display_id: Option<DisplayId>,
     }
 
-    fn primary_monitor_geometry(height_logical: f32, rtl: bool) -> (Rect, f32, Option<rf_win::desktop::monitors::MonitorInfo>) {
+    fn primary_monitor_basis(cx: &App) -> MonitorBasis {
         let infos = rf_win::desktop::monitors::list();
         let mon = infos.iter().find(|m| m.primary).or_else(|| infos.first()).cloned();
         let scale = mon.as_ref().map_or(1.0, |m| (m.scale_percent as f32 / 100.0).max(0.5));
@@ -106,14 +132,59 @@ mod win {
             ],
             None => rf_win::look::win::work_area_at_cursor(),
         };
-        let (lx, ly) = stack_origin(work_logical, BANNER_WIDTH, height_logical, EDGE_MARGIN, rtl);
-        let phys = Rect::new(
-            (lx * scale).round() as i32,
-            (ly * scale).round() as i32,
-            ((lx + BANNER_WIDTH) * scale).round() as i32,
-            ((ly + height_logical) * scale).round() as i32,
-        );
-        (phys, scale, mon)
+        let display_id = mon.and_then(|info| {
+            cx.displays()
+                .into_iter()
+                .find(|d| {
+                    let b = d.bounds();
+                    crate::shell::cover::is_same_display(
+                        (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)),
+                        &info,
+                    )
+                })
+                .map(|d| d.id())
+        });
+        MonitorBasis { work_logical, scale, display_id }
+    }
+
+    /// Computes bottom-up physical `DockRect` placements for each visible card (`items` oldest -> newest,
+    /// newest anchored closest to bottom-right / bottom-left in RTL) plus an optional overflow pill above the top card.
+    fn compute_card_rects(
+        work_logical: [f32; 4],
+        scale: f32,
+        heights: &[f32],
+        has_overflow: bool,
+        rtl: bool,
+    ) -> (Vec<(DockRect, f32, f32)>, Option<(DockRect, f32, f32)>) {
+        let [wx, wy, ww, wh] = work_logical;
+        let lx = if rtl {
+            wx + EDGE_MARGIN
+        } else {
+            (wx + ww - BANNER_WIDTH - EDGE_MARGIN).max(wx + EDGE_MARGIN)
+        }
+        .round();
+        let to_phys = |x: f32, y: f32, w: f32, h: f32| {
+            DockRect::new(
+                (x * scale).round() as i32,
+                (y * scale).round() as i32,
+                ((x + w) * scale).round() as i32,
+                ((y + h) * scale).round() as i32,
+            )
+        };
+        // Lay out from bottom (newest = last index) upward to top (oldest = index 0).
+        let mut out = vec![(DockRect::default(), 0.0f32, 0.0f32); heights.len()];
+        let mut cursor_bottom = (wy + wh - EDGE_MARGIN).round();
+        for i in (0..heights.len()).rev() {
+            let h = heights[i].ceil();
+            let ly = (cursor_bottom - h).max(wy + EDGE_MARGIN).round();
+            out[i] = (to_phys(lx, ly, BANNER_WIDTH, h), lx, ly);
+            cursor_bottom = ly - CARD_GAP;
+        }
+        let overflow_rect = has_overflow.then(|| {
+            let ly = (cursor_bottom - OVERFLOW_H).max(wy + EDGE_MARGIN).round();
+            (to_phys(lx, ly, BANNER_WIDTH, OVERFLOW_H), lx, ly)
+        });
+        (out, overflow_rect)
     }
 
     /// Converts straight RGBA bytes into a GPUI `RenderImage` (which expects BGRA byte order on Windows).
@@ -149,7 +220,7 @@ mod win {
             return None;
         }
         let srcs = [rf_win::dock::IconSource::Packaged(app_id.to_string())];
-        let bgra = crate::dock::icons::load_bgra(&srcs, 48)?;
+        let bgra = crate::dock::icons::load_bgra(&srcs, 32)?;
         crate::dock::icons::to_image(bgra)
     }
 
@@ -177,13 +248,7 @@ mod win {
         crate::shell::live::current() == Some(ShellMode::Shell)
     }
 
-    #[derive(Default)]
-    struct MediaAssets {
-        icon: Option<Arc<RenderImage>>,
-        hero: Option<Arc<RenderImage>>,
-    }
-
-    /// Pushes newly arrived rich WinRT notifications onto the native banner stack (Shell mode only,
+    /// Pushes newly arrived rich WinRT notifications onto the native HyperGlass banner stack (Shell mode only,
     /// respecting rustyfiles Do Not Disturb, open Notification panel, and fullscreen games).
     pub fn push_winrt(toasts: Vec<RichToast>, cx: &mut App) {
         if toasts.is_empty() || !in_shell_mode() || crate::dock::notif_state::is_panel_open(cx) {
@@ -241,7 +306,7 @@ mod win {
                     prepared.push((item, logo_path, hero_path));
                 }
                 for (item, logo_path, hero_path) in prepared {
-                    push_item(item, MediaAssets::default(), logo_path, hero_path, cx);
+                    push_item(item, None, logo_path, hero_path, cx);
                     shown_any = true;
                 }
             });
@@ -256,7 +321,7 @@ mod win {
         .detach();
     }
 
-    /// Pushes a legacy System Tray `NIF_INFO` balloon onto the native banner stack (Shell mode only).
+    /// Pushes a legacy System Tray `NIF_INFO` balloon onto the native HyperGlass banner stack (Shell mode only).
     pub fn push_tray_balloon(balloon: TrayBalloon, cx: &mut App) {
         if !in_shell_mode() || crate::dock::notif_state::is_panel_open(cx) {
             return;
@@ -305,7 +370,7 @@ mod win {
                     BannerSource::TrayBalloon { owner_hwnd: balloon.owner_hwnd, icon_id: balloon.icon_id },
                     respect_quiet,
                 );
-                push_item(item, MediaAssets { icon, hero: None }, None, None, cx);
+                push_item(item, icon, None, None, cx);
                 shown = true;
             });
             if shown && play_sound {
@@ -319,25 +384,22 @@ mod win {
         .detach();
     }
 
-    /// Opens a standalone visual QA preview (`rustyfiles.exe --toast-preview`) with sample
-    /// rich Fluent + Tray Balloon banners so users/agents can inspect the native banner stack directly.
+    /// Opens a standalone visual QA preview (`rustyfiles.exe --toast-preview`) showcasing two
+    /// stacked Windows 11 HyperGlass toast cards with genuine desktop gap between them.
     pub fn open_preview(cx: &mut App) {
         host(cx).preview_standalone = true;
         push_item(
             BannerItem::new(
                 "preview:1",
-                "rustyfiles",
-                "Native Fluent Toast Banners Active",
-                "Windows notifications and legacy tray balloons now replace Windows' old grey banners natively.",
-                BannerSeverity::Normal,
+                "Notifications Visualizer",
+                "Adaptive Tiles Meeting",
+                "Conf Room 2001 / Building 135\n10:00 AM - 10:30 AM",
+                BannerSeverity::Error,
                 BannerSource::Preview,
                 false,
             )
-            .with_actions(vec![
-                BannerAction { label: "Open".into(), arguments: String::new(), kind: BannerActionKind::Foreground },
-                BannerAction { label: "Settings".into(), arguments: String::new(), kind: BannerActionKind::Foreground },
-            ]),
-            MediaAssets::default(),
+            .with_long_duration(true),
+            None,
             None,
             None,
             cx,
@@ -345,30 +407,50 @@ mod win {
         push_item(
             BannerItem::new(
                 "preview:2",
-                "System Monitor",
-                "Low Disk Space Warning",
-                "Drive D: has less than 10% free space remaining. Click to open storage cleanup.",
-                BannerSeverity::Warning,
+                "Important Notification Request",
+                "Allow important notifications from Notifications Visualizer ?",
+                "You will get important notifications from Notifications Visualizer when do not disturb is on. To change this later, select this app in notification settings.",
+                BannerSeverity::Error,
                 BannerSource::Preview,
                 false,
-            ),
-            MediaAssets::default(),
+            )
+            .with_actions(vec![
+                BannerAction { label: "Allow".into(), arguments: String::new(), kind: BannerActionKind::Foreground },
+                BannerAction { label: "Not Now".into(), arguments: String::new(), kind: BannerActionKind::Foreground },
+            ])
+            .with_long_duration(true),
+            None,
             None,
             None,
             cx,
         );
     }
 
-    /// Immediately dismisses all visible banners and tears down the popup window.
+    /// Immediately dismisses all visible banners and tears down all popup windows and glass attachments.
     pub fn dismiss_all(cx: &mut App) {
         if !cx.has_global::<Host>() {
             return;
         }
-        let standalone = host(cx).preview_standalone;
-        let window = host(cx).window.take();
-        host(cx).hwnd = 0;
-        if let Some(w) = window {
-            let _ = w.update(cx, |_, window, _| window.remove_window());
+        let (windows, overflow_win, standalone) = {
+            let h = host(cx);
+            h.queue.clear();
+            h.hovered_keys.clear();
+            h.tick_task = None;
+            let wins: Vec<_> = h.cards.drain().map(|(_, s)| s.window).collect();
+            let ov = h.overflow.take().map(|o| o.window);
+            (wins, ov, h.preview_standalone)
+        };
+        for w in windows {
+            let _ = w.update(cx, |v, window, cx| {
+                v.cleanup(cx);
+                window.remove_window();
+            });
+        }
+        if let Some(ov) = overflow_win {
+            let _ = ov.update(cx, |v, window, _| {
+                v.glass = None;
+                window.remove_window();
+            });
         }
         if standalone {
             cx.quit();
@@ -383,46 +465,110 @@ mod win {
         dismiss_all(cx);
     }
 
+    fn ensure_tick_task(cx: &mut App) {
+        if host(cx).tick_task.is_some() {
+            return;
+        }
+        host(cx).last_tick = Instant::now();
+        let task = cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(TICK_MS)).await;
+                let keep = cx
+                    .update(|cx| {
+                        if !cx.has_global::<Host>() {
+                            return false;
+                        }
+                        let (expired, progresses) = {
+                            let h = host(cx);
+                            if h.queue.is_empty() {
+                                h.tick_task = None;
+                                return false;
+                            }
+                            let now = Instant::now();
+                            let dt = now.duration_since(h.last_tick).as_millis() as u64;
+                            h.last_tick = now;
+                            let hovered = !h.hovered_keys.is_empty();
+                            let expired = h.queue.tick(dt, hovered);
+                            let progresses: Vec<(String, f32, bool)> = h
+                                .queue
+                                .items()
+                                .iter()
+                                .map(|i| (i.key.clone(), i.progress(), hovered))
+                                .collect();
+                            (expired, progresses)
+                        };
+                        if !expired.is_empty() {
+                            remove_card_windows(&expired, cx);
+                            if host(cx).queue.is_empty() {
+                                cx.defer(dismiss_all);
+                                return false;
+                            }
+                            relayout_all(cx);
+                        }
+                        for (key, progress, hovered) in progresses {
+                            if let Some(win) = host(cx).cards.get(&key).map(|s| s.window) {
+                                let _ = win.update(cx, |v, _, cx| v.set_progress(progress, hovered, cx));
+                            }
+                        }
+                        true
+                    });
+                if !keep {
+                    break;
+                }
+            }
+        });
+        host(cx).tick_task = Some(task);
+    }
+
     fn push_item(
         item: BannerItem,
-        media: MediaAssets,
+        icon: Option<Arc<RenderImage>>,
         logo_path: Option<PathBuf>,
         hero_path: Option<PathBuf>,
         cx: &mut App,
     ) {
-        if let Some(w) = host(cx).window {
-            let ok = w.update(cx, |view, window, cx| {
-                view.push(item.clone(), media.icon.clone(), media.hero.clone(), logo_path.clone(), hero_path.clone(), window, cx);
-            });
-            if ok.is_ok() {
-                return;
-            }
-            host(cx).window = None;
-            host(cx).hwnd = 0;
+        let key = item.key.clone();
+        let added = host(cx).queue.push(item.clone());
+        if !added {
+            return;
         }
 
-        let mut initial_queue = BannerQueue::new();
-        initial_queue.push(item.clone());
-        let init_h = stack_height(&initial_queue).max(74.0);
+        // Tear down any card window evicted by MAX_VISIBLE = 3.
+        let evicted: Vec<String> = {
+            let h = host(cx);
+            h.cards
+                .keys()
+                .filter(|k| !h.queue.items().iter().any(|i| &i.key == *k))
+                .cloned()
+                .collect()
+        };
+        if !evicted.is_empty() {
+            remove_card_windows(&evicted, cx);
+        }
+
+        let init_h = card_height(&item, false);
+        let basis = primary_monitor_basis(cx);
+        let standalone = host(cx).preview_standalone;
         let rtl = crate::i18n::active().is_rtl();
-        let (phys, scale, mon) = primary_monitor_geometry(init_h, rtl);
-        let (lx, ly, lw, lh) = crate::shell::cover::logical_bounds(phys, scale);
-        let display_id = mon.and_then(|info| {
-            cx.displays()
-                .into_iter()
-                .find(|d| {
-                    let b = d.bounds();
-                    crate::shell::cover::is_same_display(
-                        (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)),
-                        &info,
-                    )
-                })
-                .map(|d| d.id())
-        });
+        let (heights, has_overflow) = {
+            let h = host(cx);
+            let heights: Vec<f32> = h
+                .queue
+                .items()
+                .iter()
+                .map(|i| h.cards.get(&i.key).map_or_else(|| card_height(i, false), |s| s.height))
+                .collect();
+            (heights, h.queue.overflow() > 0)
+        };
+        let (rects, _) = compute_card_rects(basis.work_logical, basis.scale, &heights, has_overflow, rtl);
+        let (_, init_lx, init_ly) = rects.last().copied().unwrap_or((DockRect::default(), 0.0, 0.0));
 
         let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(lx), px(ly)), size(px(lw), px(lh))))),
-            display_id,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(init_lx), px(init_ly)),
+                size(px(BANNER_WIDTH), px(init_h)),
+            ))),
+            display_id: basis.display_id,
             titlebar: None,
             focus: false,
             show: false,
@@ -431,236 +577,374 @@ mod win {
             is_resizable: false,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
+            inactive_frame_interval: None,
             ..Default::default()
         };
 
-        let first_item = item;
-        let first_icon = media.icon;
-        let first_hero = media.hero;
+        let key_close = key.clone();
         let opened = cx.open_window_sync(opts, move |window, cx| {
+            let dark = Palette::for_window(window).dark;
             let hwnd = crate::look::window::hwnd_of(window);
-            cx.new(|cx| ToastStackView::new(hwnd, first_item, first_icon, first_hero, logo_path, hero_path, cx))
+            rf_win::window::set_dark_mode(hwnd, dark);
+            cx.new(|cx| ToastCardView::new(hwnd, item, icon, logo_path, hero_path, standalone, dark, cx))
         });
 
         match opened {
             Ok(w) => {
                 let hwnd = w.read_with(cx, |v, _| v.hwnd).unwrap_or(0);
                 let _ = w.update(cx, |_, window, cx| {
-                    window.on_window_should_close(cx, |_, cx| {
-                        cx.defer(dismiss_all);
+                    let kc = key_close.clone();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        let k = kc.clone();
+                        cx.defer(move |cx| dismiss_key(&k, cx));
                         false
                     });
                 });
-                let h = host(cx);
-                h.window = Some(w);
-                h.hwnd = hwnd;
-                cx.spawn(async move |_| {
-                    rf_win::snip::place::prepare_small(hwnd);
-                    rf_win::snip::place::place_small(hwnd, phys);
-                })
-                .detach();
+                host(cx).cards.insert(key, CardSlot { window: w, hwnd, height: init_h, placed: false });
+                relayout_all(cx);
+                ensure_tick_task(cx);
             }
-            Err(e) => log::warn!("toast_banners: could not open window: {e:#}"),
+            Err(e) => {
+                log::warn!("toast_banners: could not open card window: {e:#}");
+                host(cx).queue.dismiss(&key);
+            }
         }
     }
 
-    struct ToastStackView {
-        hwnd: isize,
-        queue: BannerQueue,
-        icons: HashMap<String, Arc<RenderImage>>,
-        heroes: HashMap<String, Arc<RenderImage>>,
-        hovered: bool,
-        last_tick: Instant,
-        _tick_task: Task<()>,
+    fn remove_card_windows(keys: &[String], cx: &mut App) {
+        let mut removed = Vec::new();
+        {
+            let h = host(cx);
+            h.hovered_keys.retain(|k| !keys.contains(k));
+            for k in keys {
+                if let Some(slot) = h.cards.remove(k) {
+                    removed.push(slot.window);
+                }
+            }
+        }
+        for w in removed {
+            let _ = w.update(cx, |v, window, cx| {
+                v.cleanup(cx);
+                window.remove_window();
+            });
+        }
     }
 
-    impl ToastStackView {
+    fn dismiss_key(key: &str, cx: &mut App) {
+        if !cx.has_global::<Host>() {
+            return;
+        }
+        host(cx).queue.dismiss(key);
+        remove_card_windows(&[key.to_string()], cx);
+        if host(cx).queue.is_empty() {
+            cx.defer(dismiss_all);
+            return;
+        }
+        relayout_all(cx);
+    }
+
+    fn set_card_hovered(key: &str, hovered: bool, cx: &mut App) {
+        if !cx.has_global::<Host>() {
+            return;
+        }
+        let h = host(cx);
+        if hovered {
+            if !h.hovered_keys.iter().any(|k| k == key) {
+                h.hovered_keys.push(key.to_string());
+            }
+        } else {
+            h.hovered_keys.retain(|k| k != key);
+        }
+        h.last_tick = Instant::now();
+    }
+
+    fn update_card_height(key: &str, height: f32, cx: &mut App) {
+        if !cx.has_global::<Host>() {
+            return;
+        }
+        if let Some(slot) = host(cx).cards.get_mut(key) {
+            if (slot.height - height).abs() > 0.5 {
+                slot.height = height;
+                relayout_all(cx);
+            }
+        }
+    }
+
+    fn relayout_all(cx: &mut App) {
+        if !cx.has_global::<Host>() {
+            return;
+        }
+        let basis = primary_monitor_basis(cx);
+        let rtl = crate::i18n::active().is_rtl();
+        let (keys_and_heights, overflow_count, standalone) = {
+            let h = host(cx);
+            let list: Vec<(String, f32)> = h
+                .queue
+                .items()
+                .iter()
+                .map(|i| (i.key.clone(), h.cards.get(&i.key).map_or_else(|| card_height(i, false), |s| s.height)))
+                .collect();
+            (list, h.queue.overflow(), h.preview_standalone)
+        };
+        let heights: Vec<f32> = keys_and_heights.iter().map(|(_, h)| *h).collect();
+        let (rects, overflow_rect) = compute_card_rects(basis.work_logical, basis.scale, &heights, overflow_count > 0, rtl);
+
+        // Place or smoothly reposition every visible card window.
+        let mut jobs: Vec<(isize, DockRect, bool, WindowHandle<ToastCardView>)> = Vec::new();
+        for ((key, _), (phys, _, _)) in keys_and_heights.into_iter().zip(rects.into_iter()) {
+            if let Some(slot) = host(cx).cards.get_mut(&key) {
+                let first_show = !slot.placed;
+                slot.placed = true;
+                jobs.push((slot.hwnd, phys, first_show, slot.window));
+            }
+        }
+        for (hwnd, phys, first_show, win) in jobs {
+            cx.spawn(async move |cx| {
+                if first_show {
+                    let _ = rf_win::dock::island::make_popup(hwnd);
+                    rf_win::dock::panel::show_at(hwnd, phys);
+                    let _ = cx.update(|cx| {
+                        let _ = win.update(cx, |v, window, cx| v.on_shown(window, cx));
+                    });
+                } else {
+                    rf_win::dock::panel::reposition(hwnd, phys);
+                }
+            })
+            .detach();
+        }
+
+        // Manage the optional overflow pill window (`+N more`) above the top card.
+        if let Some((ov_phys, ov_lx, ov_ly)) = overflow_rect {
+            if let Some(ov) = host(cx).overflow.as_mut() {
+                let win = ov.window;
+                let hwnd = ov.hwnd;
+                let _ = win.update(cx, |v, _, cx| v.set_count(overflow_count, cx));
+                cx.spawn(async move |_| {
+                    rf_win::dock::panel::reposition(hwnd, ov_phys);
+                })
+                .detach();
+            } else {
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(ov_lx), px(ov_ly)),
+                        size(px(BANNER_WIDTH), px(OVERFLOW_H)),
+                    ))),
+                    display_id: basis.display_id,
+                    titlebar: None,
+                    focus: false,
+                    show: false,
+                    kind: WindowKind::PopUp,
+                    is_movable: false,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    inactive_frame_interval: None,
+                    ..Default::default()
+                };
+                if let Ok(w) = cx.open_window_sync(opts, move |window, cx| {
+                    let dark = Palette::for_window(window).dark;
+                    let hwnd = crate::look::window::hwnd_of(window);
+                    rf_win::window::set_dark_mode(hwnd, dark);
+                    cx.new(|_| OverflowPillView {
+                        hwnd,
+                        count: overflow_count,
+                        standalone,
+                        glass: None,
+                        _watch: None,
+                    })
+                }) {
+                    let hwnd = w.read_with(cx, |v, _| v.hwnd).unwrap_or(0);
+                    host(cx).overflow = Some(OverflowSlot { window: w, hwnd });
+                    cx.spawn(async move |cx| {
+                        let _ = rf_win::dock::island::make_popup(hwnd);
+                        rf_win::dock::panel::show_at(hwnd, ov_phys);
+                        let _ = cx.update(|cx| {
+                            let _ = w.update(cx, |v, window, cx| v.on_shown(window, cx));
+                        });
+                    })
+                    .detach();
+                }
+            }
+        } else if let Some(old_ov) = host(cx).overflow.take() {
+            let _ = old_ov.window.update(cx, |v, window, _| {
+                v.glass = None;
+                window.remove_window();
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------ Per-Card HyperGlass View
+
+    struct ToastCardView {
+        hwnd: isize,
+        item: BannerItem,
+        icon: Option<Arc<RenderImage>>,
+        hero: Option<Arc<RenderImage>>,
+        standalone: bool,
+        dark: bool,
+        glass: Option<PopupGlass>,
+        _watch: Option<Task<()>>,
+        progress: f32,
+        paused: bool,
+        options_open: bool,
+        opened_at: Instant,
+    }
+
+    impl ToastCardView {
+        #[allow(clippy::too_many_arguments)]
         fn new(
             hwnd: isize,
-            first: BannerItem,
+            item: BannerItem,
             icon: Option<Arc<RenderImage>>,
-            hero: Option<Arc<RenderImage>>,
             logo_path: Option<PathBuf>,
             hero_path: Option<PathBuf>,
+            standalone: bool,
+            dark: bool,
             cx: &mut Context<Self>,
         ) -> Self {
-            let mut queue = BannerQueue::new();
-            let mut icons = HashMap::new();
-            let mut heroes = HashMap::new();
-            let key = first.key.clone();
-            if let Some(img) = icon {
-                icons.insert(key.clone(), img);
-            }
-            if let Some(img) = hero {
-                heroes.insert(key.clone(), img);
-            }
-            let app_id_for_icon = match &first.source {
+            let app_id = match &item.source {
                 BannerSource::WinRt { app_id, .. } if !app_id.is_empty() => Some(app_id.clone()),
                 _ => None,
             };
-            let need_icon = !icons.contains_key(&key);
-            let need_hero = !heroes.contains_key(&key) && hero_path.is_some();
-            queue.push(first);
-
-            let tick_task = cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(TICK_MS)).await;
-                    let keep = this
-                        .update(cx, |v, cx| {
-                            let now = Instant::now();
-                            let dt = now.duration_since(v.last_tick).as_millis() as u64;
-                            v.last_tick = now;
-                            let expired = v.queue.tick(dt, v.hovered);
-                            if !expired.is_empty() {
-                                for k in &expired {
-                                    v.icons.remove(k);
-                                    v.heroes.remove(k);
-                                }
-                                if v.queue.is_empty() {
-                                    cx.defer(dismiss_all);
-                                    return false;
-                                }
-                                v.relayout(cx);
-                            }
-                            cx.notify();
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !keep {
-                        break;
-                    }
-                }
-            });
-
+            let need_icon = icon.is_none();
             let this = Self {
                 hwnd,
-                queue,
-                icons,
-                heroes,
-                hovered: false,
-                last_tick: Instant::now(),
-                _tick_task: tick_task,
+                item,
+                icon,
+                hero: None,
+                standalone,
+                dark,
+                glass: None,
+                _watch: None,
+                progress: 1.0,
+                paused: false,
+                options_open: false,
+                opened_at: Instant::now(),
             };
             if need_icon {
                 if let Some(lp) = logo_path {
-                    this.fetch_local_logo(key.clone(), lp, app_id_for_icon, cx);
-                } else if let Some(aid) = app_id_for_icon {
-                    this.fetch_app_icon(key.clone(), aid, cx);
+                    this.fetch_local_logo(lp, app_id, cx);
+                } else if let Some(aid) = app_id {
+                    this.fetch_app_icon(aid, cx);
                 }
             }
-            if need_hero && let Some(hp) = hero_path {
-                this.fetch_hero_image(key, hp, cx);
+            if let Some(hp) = hero_path {
+                this.fetch_hero_image(hp, cx);
             }
             this
         }
 
-        fn fetch_app_icon(&self, key: String, app_id: String, cx: &mut Context<Self>) {
+        fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            self.opened_at = Instant::now();
+            self.dark = Palette::for_window(window).dark;
+            if self.glass.is_none() && self.hwnd != 0 {
+                let g = if self.standalone {
+                    PopupGlass::start_panel_thin_rim(self.hwnd, self.dark, RIM_CAP)
+                } else {
+                    PopupGlass::start_dock_panel_thin_rim(self.hwnd, self.dark, RIM_CAP)
+                };
+                self.glass = Some(g);
+                self._watch = Some(glass_watch::watch(cx, |v: &mut Self| v.glass.as_mut()));
+            }
+            cx.notify();
+        }
+
+        fn cleanup(&mut self, cx: &mut Context<Self>) {
+            self.glass = None;
+            self._watch = None;
+            let imgs: Vec<Arc<RenderImage>> = [self.icon.take(), self.hero.take()].into_iter().flatten().collect();
+            if !imgs.is_empty() {
+                cx.defer(move |cx| {
+                    for im in imgs {
+                        cx.drop_image(im, None);
+                    }
+                });
+            }
+        }
+
+        fn set_progress(&mut self, progress: f32, paused: bool, cx: &mut Context<Self>) {
+            if (self.progress - progress).abs() > 0.004 || self.paused != paused {
+                self.progress = progress;
+                self.paused = paused;
+                cx.notify();
+            }
+        }
+
+        fn fetch_app_icon(&self, app_id: String, cx: &mut Context<Self>) {
             cx.spawn(async move |this, cx| {
                 let loaded = cx.background_executor().spawn(async move { load_winrt_app_icon(&app_id) }).await;
                 if let Some(img) = loaded {
                     let _ = this.update(cx, |v, cx| {
-                        if v.queue.items().iter().any(|i| i.key == key) {
-                            v.icons.insert(key, img);
-                            cx.notify();
-                        }
+                        v.icon = Some(img);
+                        cx.notify();
                     });
                 }
             })
             .detach();
         }
 
-        fn fetch_local_logo(&self, key: String, path: PathBuf, fallback_app_id: Option<String>, cx: &mut Context<Self>) {
+        fn fetch_local_logo(&self, path: PathBuf, fallback_app_id: Option<String>, cx: &mut Context<Self>) {
             cx.spawn(async move |this, cx| {
                 let loaded = cx
                     .background_executor()
                     .spawn(async move {
-                        load_local_image(&path, 96, 96)
+                        load_local_image(&path, 64, 64)
                             .or_else(|| fallback_app_id.as_deref().and_then(load_winrt_app_icon))
                     })
                     .await;
                 if let Some(img) = loaded {
                     let _ = this.update(cx, |v, cx| {
-                        if v.queue.items().iter().any(|i| i.key == key) {
-                            v.icons.insert(key, img);
-                            cx.notify();
-                        }
+                        v.icon = Some(img);
+                        cx.notify();
                     });
                 }
             })
             .detach();
         }
 
-        fn fetch_hero_image(&self, key: String, path: PathBuf, cx: &mut Context<Self>) {
+        fn fetch_hero_image(&self, path: PathBuf, cx: &mut Context<Self>) {
             cx.spawn(async move |this, cx| {
                 let loaded = cx.background_executor().spawn(async move { load_local_image(&path, 680, 320) }).await;
                 if let Some(img) = loaded {
                     let _ = this.update(cx, |v, cx| {
-                        if v.queue.items().iter().any(|i| i.key == key) {
-                            v.heroes.insert(key, img);
-                            cx.notify();
-                        }
+                        v.hero = Some(img);
+                        cx.notify();
                     });
                 }
             })
             .detach();
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn push(
-            &mut self,
-            item: BannerItem,
-            icon: Option<Arc<RenderImage>>,
-            hero: Option<Arc<RenderImage>>,
-            logo_path: Option<PathBuf>,
-            hero_path: Option<PathBuf>,
-            window: &mut Window,
-            cx: &mut Context<Self>,
-        ) {
-            let key = item.key.clone();
-            let app_id = match &item.source {
-                BannerSource::WinRt { app_id, .. } if !app_id.is_empty() => Some(app_id.clone()),
-                _ => None,
-            };
-            if !self.queue.push(item) {
-                return;
-            }
-            if let Some(img) = icon {
-                self.icons.insert(key.clone(), img);
-            } else if let Some(lp) = logo_path {
-                self.fetch_local_logo(key.clone(), lp, app_id, cx);
-            } else if let Some(aid) = app_id {
-                self.fetch_app_icon(key.clone(), aid, cx);
-            }
-            if let Some(img) = hero {
-                self.heroes.insert(key.clone(), img);
-            } else if let Some(hp) = hero_path {
-                self.fetch_hero_image(key, hp, cx);
-            }
-            // Drop cached images for banners evicted by the 3-card cap.
-            self.icons.retain(|k, _| self.queue.items().iter().any(|i| i.key == *k));
-            self.heroes.retain(|k, _| self.queue.items().iter().any(|i| i.key == *k));
-            let h = stack_height(&self.queue).max(74.0);
-            window.resize(size(px(BANNER_WIDTH), px(h)));
-            self.relayout(cx);
+        fn toggle_options(&mut self, cx: &mut Context<Self>) {
+            self.options_open = !self.options_open;
+            let key = self.item.key.clone();
+            let h = card_height(&self.item, self.options_open);
+            cx.defer(move |cx| update_card_height(&key, h, cx));
             cx.notify();
         }
 
-        fn dismiss_one(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-            self.queue.dismiss(key);
-            self.icons.remove(key);
-            self.heroes.remove(key);
-            if self.queue.is_empty() {
-                cx.defer(dismiss_all);
-                return;
-            }
-            let h = stack_height(&self.queue).max(74.0);
-            window.resize(size(px(BANNER_WIDTH), px(h)));
-            self.relayout(cx);
-            cx.notify();
+        fn enable_dnd(&mut self, cx: &mut Context<Self>) {
+            cx.background_executor()
+                .spawn(async {
+                    let _ = rf_win::toasts::mute::set_effective_muted(true);
+                })
+                .detach();
+            cx.defer(dismiss_all);
         }
 
-        fn activate_item(&mut self, key: &str, source: BannerSource, window: &mut Window, cx: &mut Context<Self>) {
-            match source {
+        fn open_settings(&mut self, cx: &mut Context<Self>) {
+            let key = self.item.key.clone();
+            crate::dock::panel_parts::open_uri("ms-settings:notifications");
+            cx.defer(move |cx| dismiss_key(&key, cx));
+        }
+
+        fn dismiss_self(&self, cx: &mut Context<Self>) {
+            let key = self.item.key.clone();
+            cx.defer(move |cx| dismiss_key(&key, cx));
+        }
+
+        fn activate_self(&self, cx: &mut Context<Self>) {
+            match self.item.source.clone() {
                 BannerSource::WinRt { toast_id, app_id } => {
                     cx.background_executor()
                         .spawn(async move {
@@ -684,18 +968,11 @@ mod win {
                 }
                 BannerSource::Preview => {}
             }
-            self.dismiss_one(key, window, cx);
+            self.dismiss_self(cx);
         }
 
-        fn invoke_action(
-            &mut self,
-            key: &str,
-            source: BannerSource,
-            action: BannerAction,
-            window: &mut Window,
-            cx: &mut Context<Self>,
-        ) {
-            if let BannerSource::WinRt { toast_id, app_id } = source {
+        fn invoke_action(&self, action: BannerAction, cx: &mut Context<Self>) {
+            if let BannerSource::WinRt { toast_id, app_id } = self.item.source.clone() {
                 let act_type = from_banner_action_kind(action.kind);
                 let args = action.arguments;
                 cx.background_executor()
@@ -708,364 +985,468 @@ mod win {
                     })
                     .detach();
             }
-            self.dismiss_one(key, window, cx);
-        }
-
-        fn relayout(&self, cx: &mut Context<Self>) {
-            let h = stack_height(&self.queue).max(74.0);
-            let rtl = crate::i18n::active().is_rtl();
-            let (phys, _, _) = primary_monitor_geometry(h, rtl);
-            let hwnd = self.hwnd;
-            cx.spawn(async move |_, _| {
-                rf_win::snip::place::place_small(hwnd, phys);
-            })
-            .detach();
+            self.dismiss_self(cx);
         }
     }
 
-    fn severity_style(sev: BannerSeverity, p: &Palette) -> (Hsla, L) {
+    fn severity_badge_color(sev: BannerSeverity) -> Option<Hsla> {
         match sev {
-            BannerSeverity::Normal => (p.accent, L::Bell),
-            BannerSeverity::Info => (p.accent, L::Info),
-            BannerSeverity::Warning => (hsla(0.10, 0.92, 0.56, 1.0), L::TriangleAlert),
-            BannerSeverity::Error => (p.danger, L::CircleAlert),
+            BannerSeverity::Warning => Some(hsla(0.11, 0.92, 0.58, 1.0)),
+            BannerSeverity::Error => Some(hsla(0.98, 0.86, 0.68, 1.0)),
+            BannerSeverity::Normal | BannerSeverity::Info => None,
         }
     }
 
-    impl Render for ToastStackView {
+    impl Render for ToastCardView {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let p = Palette::for_window(window);
             let dark = p.dark;
-            let black = theme::black_popups();
-
-            let card_bg = if black {
-                hsla(0.0, 0.0, 0.06, 0.98)
-            } else if dark {
-                hsla(0.0, 0.0, 0.11, 0.94)
+            let fallback = self.glass.as_ref().is_none_or(|g| g.fallback());
+            let fill = if self.standalone {
+                glass_watch::panel_fill(dark, fallback)
             } else {
-                hsla(0.0, 0.0, 0.98, 0.95)
+                glass_watch::dock_panel_fill(dark, fallback)
             };
-            let card_border = if dark { hsla(0.0, 0.0, 1.0, 0.15) } else { hsla(0.0, 0.0, 0.0, 0.12) };
-            let card_hover = if dark { hsla(0.0, 0.0, 0.15, 0.96) } else { hsla(0.0, 0.0, 1.0, 0.98) };
-            let icon_well = if dark { hsla(0.0, 0.0, 1.0, 0.08) } else { hsla(0.0, 0.0, 0.0, 0.06) };
-            let hero_well = if dark { hsla(0.0, 0.0, 0.05, 0.90) } else { hsla(0.0, 0.0, 0.0, 0.06) };
-            let close_hover = if dark { hsla(0.0, 0.0, 1.0, 0.12) } else { hsla(0.0, 0.0, 0.0, 0.08) };
-            let action_bg = if dark { hsla(0.0, 0.0, 1.0, 0.09) } else { hsla(0.0, 0.0, 0.0, 0.06) };
-            let action_hover = if dark { hsla(0.0, 0.0, 1.0, 0.16) } else { hsla(0.0, 0.0, 0.0, 0.11) };
-            let track_bg = if dark { hsla(0.0, 0.0, 1.0, 0.08) } else { hsla(0.0, 0.0, 0.0, 0.07) };
 
-            let overflow = self.queue.overflow();
-            let hovered = self.hovered;
+            // Smooth Windows 11 entrance ease (170 ms fade + slight slide).
+            let (enter_alpha, enter_shift) = if crate::settings::animations() {
+                let t = (self.opened_at.elapsed().as_secs_f32() * 1000.0 / ENTER_MS).clamp(0.0, 1.0);
+                if t < 1.0 {
+                    window.request_animation_frame();
+                }
+                let eased = 1.0 - (1.0 - t).powi(3);
+                (eased, (1.0 - eased) * 10.0)
+            } else {
+                (1.0, 0.0)
+            };
 
-            let cards = self.queue.items().iter().enumerate().map(|(ix, item)| {
-                let (accent, fallback_icon) = severity_style(item.severity, &p);
-                let h = card_height(item);
-                let progress = item.progress();
-                let key_click = item.key.clone();
-                let key_close = item.key.clone();
-                let key_rclick = item.key.clone();
-                let source = item.source.clone();
-                let source_for_actions = item.source.clone();
-                let icon_img = self.icons.get(&item.key).cloned();
-                let hero_img = self.heroes.get(&item.key).cloned();
-                let has_body = !item.body.trim().is_empty();
-                let has_hero = item.has_hero_image;
-                let has_actions = !item.actions.is_empty();
-                let actions_list = item.actions.clone();
-                let key_for_actions = item.key.clone();
-                let bar_color = if hovered { Hsla { a: 0.45, ..accent } } else { Hsla { a: 0.85, ..accent } };
+            // Authentic Windows 11 Fluent surface borders & glass controls.
+            let card_border = if dark { hsla(0.0, 0.0, 1.0, 0.12) } else { hsla(0.0, 0.0, 0.0, 0.10) };
+            let app_text = if dark { hsla(0.0, 0.0, 1.0, 0.88) } else { hsla(0.0, 0.0, 0.0, 0.82) };
+            let body_text = if dark { hsla(0.0, 0.0, 1.0, 0.72) } else { hsla(0.0, 0.0, 0.0, 0.68) };
+            let icon_btn_hover = if dark { hsla(0.0, 0.0, 1.0, 0.09) } else { hsla(0.0, 0.0, 0.0, 0.06) };
+            let icon_btn_active = if dark { hsla(0.0, 0.0, 1.0, 0.14) } else { hsla(0.0, 0.0, 0.0, 0.10) };
+            let action_bg = if dark { hsla(0.0, 0.0, 1.0, 0.075) } else { hsla(0.0, 0.0, 0.0, 0.05) };
+            let action_hover = if dark { hsla(0.0, 0.0, 1.0, 0.13) } else { hsla(0.0, 0.0, 0.0, 0.09) };
+            let action_border = if dark { hsla(0.0, 0.0, 1.0, 0.10) } else { hsla(0.0, 0.0, 0.0, 0.09) };
+            let hero_well = if dark { hsla(0.0, 0.0, 0.0, 0.28) } else { hsla(0.0, 0.0, 0.0, 0.05) };
+            let whisper_bar = Hsla { a: if self.paused { 0.18 } else { 0.42 }, ..p.accent };
 
-                let icon_el: AnyElement = match icon_img {
-                    Some(im) => img(im).size(px(24.0)).rounded(px(5.0)).object_fit(ObjectFit::Contain).into_any_element(),
-                    None => Icon::new(fallback_icon).size(px(16.0)).text_color(accent).into_any_element(),
-                };
+            let key_hover = self.item.key.clone();
+            let has_body = !self.item.body.trim().is_empty();
+            let has_hero = self.item.has_hero_image;
+            let has_actions = !self.item.actions.is_empty();
+            let actions_list = self.item.actions.clone();
+            let options_open = self.options_open;
+            let badge_color = severity_badge_color(self.item.severity);
 
-                v_flex()
-                    .id(("toast-card", ix))
-                    .w_full()
-                    .h(px(h))
-                    .rounded(px(12.0))
-                    .border_1()
-                    .border_color(card_border)
-                    .bg(card_bg)
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(card_hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_item(&key_click, source.clone(), window, cx);
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.dismiss_one(&key_rclick, window, cx);
-                    }))
-                    // Top content row (accent pill + app icon + header/title/body)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .pl(px(8.0))
-                            .items_center()
-                            .child(div().w(px(3.0)).h(px(38.0)).rounded(px(2.0)).bg(accent))
-                            .child(
+            let app_icon: AnyElement = match self.icon.clone() {
+                Some(im) => img(im).size(px(16.0)).rounded(px(3.0)).object_fit(ObjectFit::Contain).into_any_element(),
+                None => Icon::new(L::Bell).size(px(15.0)).text_color(app_text).into_any_element(),
+            };
+
+            v_flex()
+                .id("toast-card-root")
+                .size_full()
+                .bg(fill)
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(card_border)
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_hover(move |hovered: &bool, _, cx| {
+                    set_card_hovered(&key_hover, *hovered, cx);
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.activate_self(cx)))
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.dismiss_self(cx);
+                }))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .w_full()
+                        .relative()
+                        .left(px(enter_shift))
+                        .opacity(enter_alpha)
+                        .px(px(16.0))
+                        .pt(px(11.0))
+                        .pb(px(13.0))
+                        // Windows 11 Header Row: [optional !] [16px icon] [App Name] ... [···] [×]
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(px(24.0))
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .when_some(badge_color, |d, col| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(col)
+                                                    .child("!"),
+                                            )
+                                        })
+                                        .child(div().size(px(16.0)).flex_shrink_0().flex().items_center().justify_center().child(app_icon))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(app_text)
+                                                .truncate()
+                                                .child(self.item.app.clone()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .id("toast-more")
+                                                .size(px(26.0))
+                                                .rounded(px(5.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .when(options_open, |d| d.bg(icon_btn_hover))
+                                                .hover(move |s| s.bg(icon_btn_hover))
+                                                .active(move |s| s.bg(icon_btn_active))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_options(cx);
+                                                }))
+                                                .child(Icon::new(L::Ellipsis).size(px(14.0)).text_color(body_text)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("toast-close")
+                                                .size(px(26.0))
+                                                .rounded(px(5.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(icon_btn_hover))
+                                                .active(move |s| s.bg(icon_btn_active))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.dismiss_self(cx);
+                                                }))
+                                                .child(Icon::new(L::X).size(px(13.0)).text_color(body_text)),
+                                        ),
+                                ),
+                        )
+                        // Optional inline quick-options row when `···` is clicked (zero focus steal)
+                        .when(options_open, |d| {
+                            d.child(
                                 h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .pl(px(10.0))
-                                    .pr(px(11.0))
-                                    .py(px(9.0))
-                                    .gap(px(10.0))
-                                    .items_start()
+                                    .w_full()
+                                    .mt(px(8.0))
+                                    .gap(px(8.0))
                                     .child(
+                                        h_flex()
+                                            .id("toast-opt-dnd")
+                                            .flex_1()
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .gap(px(6.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(action_border)
+                                            .bg(action_bg)
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(action_hover))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.enable_dnd(cx);
+                                            }))
+                                            .child(Icon::new(L::BellOff).size(px(13.0)).text_color(app_text))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(t!("Rahatsız etmeyin")),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("toast-opt-settings")
+                                            .flex_1()
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .gap(px(6.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(action_border)
+                                            .bg(action_bg)
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(action_hover))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_settings(cx);
+                                            }))
+                                            .child(Icon::new(L::Settings).size(px(13.0)).text_color(app_text))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(t!("Bildirim ayarlarını aç")),
+                                            ),
+                                    ),
+                            )
+                        })
+                        // Title (crisp Windows 11 14.5px SemiBold, wraps cleanly up to 2 lines)
+                        .child(
+                            div()
+                                .w_full()
+                                .mt(px(8.0))
+                                .text_size(px(14.5))
+                                .line_height(px(20.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .child(self.item.title.clone()),
+                        )
+                        // Body (13px Regular, wraps cleanly up to 3 lines)
+                        .when(has_body, |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .mt(px(3.0))
+                                    .text_size(px(13.0))
+                                    .line_height(px(18.5))
+                                    .text_color(body_text)
+                                    .line_clamp(3)
+                                    .text_ellipsis()
+                                    .child(self.item.body.clone()),
+                            )
+                        })
+                        // Optional hero / inline preview image (rounded on both box and image!)
+                        .when(has_hero, |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .mt(px(10.0))
+                                    .h(px(HERO_H))
+                                    .rounded(px(6.0))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(action_border)
+                                    .bg(hero_well)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when_some(self.hero.clone(), |slot, im| {
+                                        slot.child(img(im).size_full().rounded(px(5.0)).object_fit(ObjectFit::Contain))
+                                    }),
+                            )
+                        })
+                        // Optional Windows 11 split action buttons row
+                        .when(has_actions, |d| {
+                            d.child(
+                                h_flex()
+                                    .w_full()
+                                    .mt(px(12.0))
+                                    .gap(px(8.0))
+                                    .children(actions_list.into_iter().enumerate().map(|(ai, act)| {
+                                        let label = act.label.clone();
                                         div()
-                                            .size(px(34.0))
-                                            .mt(px(2.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(8.0))
-                                            .bg(icon_well)
+                                            .id(("toast-action", ai))
+                                            .flex_1()
+                                            .h(px(32.0))
+                                            .px(px(12.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(action_border)
+                                            .bg(action_bg)
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(icon_el),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.0))
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        h_flex()
-                                                            .min_w_0()
-                                                            .gap(px(6.0))
-                                                            .items_center()
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.5))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(p.text_secondary)
-                                                                    .truncate()
-                                                                    .child(item.app.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(Hsla { a: 0.65, ..p.text_secondary })
-                                                                    .child(format!("· {}", t!("şimdi"))),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(("toast-close", ix))
-                                                            .size(px(22.0))
-                                                            .flex_shrink_0()
-                                                            .rounded(px(5.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .cursor_pointer()
-                                                            .hover(move |s| s.bg(close_hover))
-                                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                this.dismiss_one(&key_close, window, cx);
-                                                            }))
-                                                            .child(Icon::new(L::X).size(px(12.0)).text_color(p.text_secondary)),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .truncate()
-                                                    .child(item.title.clone()),
-                                            )
-                                            .when(has_body, |d| {
-                                                d.child(
-                                                    div()
-                                                        .w_full()
-                                                        .text_size(px(12.0))
-                                                        .line_height(px(16.0))
-                                                        .text_color(p.text_secondary)
-                                                        .overflow_hidden()
-                                                        .child(item.body.clone()),
-                                                )
-                                            }),
-                                    ),
-                            ),
-                    )
-                    // Optional hero / inline preview image (e.g. HyperSnip screenshot preview)
-                    .when(has_hero, |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .px(px(11.0))
-                                .pb(px(8.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(HERO_H))
-                                        .rounded(px(8.0))
-                                        .overflow_hidden()
-                                        .border_1()
-                                        .border_color(card_border)
-                                        .bg(hero_well)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when_some(hero_img, |slot, im| {
-                                            slot.child(img(im).size_full().object_fit(ObjectFit::Contain))
-                                        }),
-                                ),
-                        )
-                    })
-                    // Optional inline action buttons row (up to 2 crisp Fluent pills)
-                    .when(has_actions, |d| {
-                        d.child(
-                            h_flex()
-                                .w_full()
-                                .px(px(11.0))
-                                .pb(px(8.0))
-                                .gap(px(8.0))
-                                .children(actions_list.into_iter().enumerate().map(|(ai, act)| {
-                                    let label = act.label.clone();
-                                    let k = key_for_actions.clone();
-                                    let src = source_for_actions.clone();
-                                    div()
-                                        .id(("toast-action", ix * 4 + ai))
-                                        .flex_1()
-                                        .h(px(28.0))
-                                        .px(px(10.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(card_border)
-                                        .bg(action_bg)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text)
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(action_hover))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.invoke_action(&k, src.clone(), act.clone(), window, cx);
-                                        }))
-                                        .child(div().truncate().child(label))
-                                })),
-                        )
-                    })
-                    // Thin inset auto-dismiss progress pill along the bottom edge
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(10.0))
-                            .pb(px(5.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(2.5))
-                                    .rounded(px(2.0))
-                                    .overflow_hidden()
-                                    .bg(track_bg)
-                                    .child(div().h_full().w(relative(progress)).rounded(px(2.0)).bg(bar_color)),
-                            ),
-                    )
-            });
-
-            v_flex()
-                .id("toast-banner-stack")
-                .size_full()
-                .justify_end()
-                .gap(px(CARD_GAP))
-                .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| {
-                    this.hovered = *is_hovered;
-                    this.last_tick = Instant::now();
-                    cx.notify();
-                }))
-                .when(overflow > 0, |d| {
-                    let label = t!("+{n} bildirim daha").replace("{n}", &overflow.to_string());
-                    d.child(
-                        h_flex()
-                            .id("toast-overflow-pill")
-                            .w_full()
-                            .h(px(OVERFLOW_H))
-                            .px(px(12.0))
-                            .rounded(px(9.0))
-                            .border_1()
-                            .border_color(card_border)
-                            .bg(card_bg)
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(card_hover))
-                            .on_click(|_, _, cx| {
-                                let _ = crate::dock::toggle_notifications(cx);
-                                cx.defer(dismiss_all);
-                            })
-                            .child(
-                                h_flex()
-                                    .gap(px(6.0))
-                                    .items_center()
-                                    .child(Icon::new(L::Bell).size(px(13.0)).text_color(p.accent))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text)
-                                            .child(label),
-                                    ),
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(action_hover))
+                                            .active(move |s| s.bg(icon_btn_active))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.invoke_action(act.clone(), cx);
+                                            }))
+                                            .child(div().truncate().child(label))
+                                    })),
                             )
-                            .child(Icon::new(L::ChevronRight).size(px(13.0)).text_color(p.text_secondary)),
-                    )
+                        }),
+                )
+                // Whisper-thin inset bottom expiry hairline (preserves crisp 8px rounded corners)
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .pb(px(3.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(1.5))
+                                .rounded(px(1.0))
+                                .overflow_hidden()
+                                .child(div().h_full().w(relative(self.progress)).rounded(px(1.0)).bg(whisper_bar)),
+                        ),
+                )
+        }
+    }
+
+    // ------------------------------------------------------------------ Overflow Pill HyperGlass View
+
+    struct OverflowPillView {
+        hwnd: isize,
+        count: usize,
+        standalone: bool,
+        glass: Option<PopupGlass>,
+        _watch: Option<Task<()>>,
+    }
+
+    impl OverflowPillView {
+        fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            let dark = Palette::for_window(window).dark;
+            if self.glass.is_none() && self.hwnd != 0 {
+                let g = if self.standalone {
+                    PopupGlass::start_panel_thin_rim(self.hwnd, dark, RIM_CAP)
+                } else {
+                    PopupGlass::start_dock_panel_thin_rim(self.hwnd, dark, RIM_CAP)
+                };
+                self.glass = Some(g);
+                self._watch = Some(glass_watch::watch(cx, |v: &mut Self| v.glass.as_mut()));
+            }
+            cx.notify();
+        }
+
+        fn set_count(&mut self, count: usize, cx: &mut Context<Self>) {
+            if self.count != count {
+                self.count = count;
+                cx.notify();
+            }
+        }
+    }
+
+    impl Render for OverflowPillView {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::for_window(window);
+            let dark = p.dark;
+            let fallback = self.glass.as_ref().is_none_or(|g| g.fallback());
+            let fill = if self.standalone {
+                glass_watch::panel_fill(dark, fallback)
+            } else {
+                glass_watch::dock_panel_fill(dark, fallback)
+            };
+            let border = if dark { hsla(0.0, 0.0, 1.0, 0.12) } else { hsla(0.0, 0.0, 0.0, 0.10) };
+            let label = t!("+{n} bildirim daha").replace("{n}", &self.count.to_string());
+
+            h_flex()
+                .id("toast-overflow-pill")
+                .size_full()
+                .px(px(14.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(border)
+                .bg(fill)
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(|_, _, cx| {
+                    let _ = crate::dock::toggle_notifications(cx);
+                    cx.defer(dismiss_all);
                 })
-                .children(cards)
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(Icon::new(L::Bell).size(px(13.0)).text_color(p.accent))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(label),
+                        ),
+                )
+                .child(Icon::new(L::ChevronRight).size(px(13.0)).text_color(p.text_secondary))
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::{
-            ACTIONS_BLOCK_H, BannerAction, BannerActionKind, BannerItem, BannerQueue, BannerSeverity, BannerSource,
-            CARD_GAP, HERO_BLOCK_H, card_height, stack_height,
+            ACTIONS_BLOCK_H, BannerAction, BannerActionKind, BannerItem, BannerSeverity, BannerSource,
+            CARD_GAP, HERO_BLOCK_H, OPTIONS_BLOCK_H, card_height, compute_card_rects,
         };
 
         #[test]
-        fn card_and_stack_heights_grow_deterministically_with_content_hero_and_actions() {
-            let mut q = BannerQueue::new();
-            let short = BannerItem::new("1", "App", "Hi", "", BannerSeverity::Normal, BannerSource::Preview, true);
-            assert_eq!(card_height(&short), 74.0);
-            q.push(short);
-            assert_eq!(stack_height(&q), 74.0);
-
+        fn card_heights_and_per_card_stack_rects_leave_clean_transparent_gaps() {
+            let simple = BannerItem::new(
+                "1",
+                "Notifications Visualizer",
+                "Adaptive Tiles Meeting",
+                "Conf Room 2001 / Building 135\n10:00 AM - 10:30 AM",
+                BannerSeverity::Error,
+                BannerSource::Preview,
+                true,
+            );
             let rich = BannerItem::new(
                 "2",
-                "HyperSnip",
-                "Copied",
-                "1920x1080\nClick to edit",
-                BannerSeverity::Normal,
+                "Important Notification Request",
+                "Allow important notifications from Notifications Visualizer ?",
+                "Line 1\nLine 2\nLine 3",
+                BannerSeverity::Error,
                 BannerSource::Preview,
                 true,
             )
             .with_hero_image(true)
             .with_actions(vec![BannerAction {
-                label: "Edit".into(),
-                arguments: "edit".into(),
+                label: "Allow".into(),
+                arguments: String::new(),
                 kind: BannerActionKind::Foreground,
             }]);
-            assert_eq!(card_height(&rich), 108.0 + HERO_BLOCK_H + ACTIONS_BLOCK_H);
-            q.push(rich);
-            assert_eq!(stack_height(&q), 74.0 + CARD_GAP + 108.0 + HERO_BLOCK_H + ACTIONS_BLOCK_H);
+
+            let h1 = card_height(&simple, false);
+            let h2 = card_height(&rich, false);
+            assert!(h1 >= 115.0 && h1 <= 130.0, "compact card height {h1}");
+            assert_eq!(card_height(&simple, true), h1 + OPTIONS_BLOCK_H);
+            assert!(h2 >= h1 + HERO_BLOCK_H + ACTIONS_BLOCK_H, "rich card {h2} > simple {h1}");
+
+            let (rects, ov) = compute_card_rects([0.0, 0.0, 1920.0, 1040.0], 1.0, &[h1, h2], true, false);
+            assert_eq!(rects.len(), 2);
+            // Bottom card (index 1, newest) sits closest to work bottom; top card sits CARD_GAP above it.
+            assert_eq!(rects[1].0.bottom, 1040 - 14);
+            assert_eq!(rects[1].0.top - rects[0].0.bottom, CARD_GAP as i32);
+            assert!(ov.is_some());
+            assert_eq!(rects[0].0.top - ov.unwrap().0.bottom, CARD_GAP as i32);
         }
     }
 }

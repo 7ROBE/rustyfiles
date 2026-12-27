@@ -9,7 +9,7 @@ pub const BANNER_WIDTH: f32 = 364.0;
 /// Outer margin from the screen work-area edge in logical pixels.
 pub const EDGE_MARGIN: f32 = 14.0;
 /// Vertical gap between stacked banner cards in logical pixels.
-pub const CARD_GAP: f32 = 8.0;
+pub const CARD_GAP: f32 = 10.0;
 
 /// Visual accent severity of a banner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
