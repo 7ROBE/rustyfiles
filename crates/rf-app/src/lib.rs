@@ -191,6 +191,7 @@ mod quicklook;
 mod recent_tab_list;
 mod retry;
 mod glass_preset;
+mod display_flyout;
 mod run_dialog;
 mod run_mode;
 #[cfg(windows)]
@@ -1714,6 +1715,8 @@ pub fn main() {
     let quick_search = std::env::args().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
     // `--run`: our custom Win+R Run dialog directly
     let run_dialog = std::env::args().nth(1).as_deref() == Some(run_dialog::LAUNCH_ARG);
+    // `--project`: our native Win+P Display Switcher flyout directly
+    let display_flyout = std::env::args().nth(1).as_deref() == Some(display_flyout::LAUNCH_ARG);
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
     let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
@@ -1738,7 +1741,7 @@ pub fn main() {
         .nth(1)
         .map(|a| decode_file_uri_arg(a.trim().trim_matches('"')))
         .filter(|a| !a.is_empty());
-    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !run_dialog && !dock && !no_window && !background_start && !snip_only);
+    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !run_dialog && !display_flyout && !dock && !no_window && !background_start && !snip_only);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
@@ -1982,6 +1985,7 @@ pub fn main() {
         _ if downloads_window => downloads_view::LAUNCH_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if run_dialog => run_dialog::LAUNCH_ARG.to_string(),
+        _ if display_flyout => display_flyout::LAUNCH_ARG.to_string(),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
         _ if no_window || background_start => search_pipe::START_MSG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
@@ -2082,10 +2086,10 @@ pub fn main() {
         quick_search::disable_hotkey();
     }
     let promotable_primary = _instance.is_some() && !multi && !bar_preview && !dock && !snip_only;
-    let primary_instance = _instance.is_some() && pick.is_none() && !quick_search && !run_dialog && !bar_preview && !dock;
+    let primary_instance = _instance.is_some() && pick.is_none() && !quick_search && !run_dialog && !display_flyout && !bar_preview && !dock;
     // the pointer motion blur's helper belongs to this process while the Dock is off (see cursor_blur); before the settings load,
     // which starts it. (A test copy beside the real app counts too, so the effect can be tried there.)
-    cursor_blur::MAIN_OWNER.store((primary_instance || multi) && pick.is_none() && !quick_search && !run_dialog && !bar_preview && !dock && !snip_only, std::sync::atomic::Ordering::Relaxed);
+    cursor_blur::MAIN_OWNER.store((primary_instance || multi) && pick.is_none() && !quick_search && !run_dialog && !display_flyout && !bar_preview && !dock && !snip_only, std::sync::atomic::Ordering::Relaxed);
     let (ipc_tx, ipc_rx) = futures::channel::mpsc::unbounded::<String>();
     // second launches: each comes with the acknowledgement it waits for (the other senders of ipc_tx need none)
     let (launch_tx, launch_rx) = futures::channel::mpsc::unbounded::<(String, rf_win::handover::Ack)>();
@@ -2127,6 +2131,7 @@ pub fn main() {
         && !bar_preview
         && !quick_search
         && !run_dialog
+        && !display_flyout
         && !snip_only
         && pick.is_none()
     {
@@ -2166,7 +2171,7 @@ pub fn main() {
     rf_win::ctxmenu::on_active_look(|on| gpui_platform_windows::KEEP_ACTIVE_LOOK.store(on, std::sync::atomic::Ordering::Relaxed));
     gpui_platform_windows::hybrid::set_mode(settings::start_renderer_mode(dock));
     // (the first window on the CPU renderer or on the card: what this machine was like the last time, see `fast_start`)
-    fast_start::before_app(!dock && !bar_preview && pick.is_none() && !quick_search && !run_dialog && !snip_only && !no_window && !open_look_settings);
+    fast_start::before_app(!dock && !bar_preview && pick.is_none() && !quick_search && !run_dialog && !display_flyout && !snip_only && !no_window && !open_look_settings);
     start_mark("before the app");
     run_ui(rf_ui::Interface::Workspace, move |cx| {
         ui_stall::start(cx);
@@ -2260,6 +2265,7 @@ pub fn main() {
             // unless running in the background)
             None if quick_search => quick_search::toggle(cx),
             None if run_dialog => run_dialog::open(cx),
+            None if display_flyout => display_flyout::open(cx),
             // started by the dock for its file search: no window, no tray icon; it ends by itself when nobody searches for a while
             None if no_window => search_pipe::watch_idle(cx),
             // the start at sign-in: everything but the window
@@ -2312,11 +2318,11 @@ pub fn main() {
         }
         background::allow_main_services_promotion(promotable_primary);
         // Leave picker startup alone until a main window opens or the last picker closes (#1955).
-        if background::should_activate_main_services_at_start(pick.is_some(), quick_search || run_dialog) {
+        if background::should_activate_main_services_at_start(pick.is_some(), quick_search || run_dialog || display_flyout) {
             activate_main_services(cx);
         }
         // Test copies (`multi == true`) explicitly asking for the state pipe still get it when not a picker / quick search.
-        if !promotable_primary && pick.is_none() && !quick_search && !run_dialog && std::env::var_os("RUSTYFILES_STATE_API").is_some() {
+        if !promotable_primary && pick.is_none() && !quick_search && !run_dialog && !display_flyout && std::env::var_os("RUSTYFILES_STATE_API").is_some() {
             let on = cx.global::<settings::Settings>().state_api;
             state_api::apply(on, cx);
         }

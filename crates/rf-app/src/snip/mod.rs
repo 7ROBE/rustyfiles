@@ -255,6 +255,84 @@ fn hand_to_hypersnip() -> bool {
     }
 }
 
+/// `Win+PrtScn` in Shell mode: captures all monitors immediately off the UI thread, copies to
+/// the clipboard, saves the PNG to `Pictures\Screenshots`, and shows the standard snip notice.
+pub fn capture_full_screen(cx: &mut App) {
+    let had_session = close_session(cx).is_some();
+    if busy_for_start(cx) {
+        log::info!("snip: full-screen capture skipped while another snip is active");
+        return;
+    }
+    let settle = cx.has_global::<NoticeHost>() || had_session;
+    close_notice_window(cx);
+    if cx.try_global::<Settings>().is_some_and(|s| s.snip_sound) {
+        rf_win::sound::shutter();
+    }
+    CAPTURING.store(true, Ordering::Relaxed);
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let spawned = std::thread::Builder::new().name("rf-fullscreen-shot".into()).spawn(move || {
+        if settle {
+            std::thread::sleep(Duration::from_millis(90));
+        }
+        let result = rf_win::snip::capture::capture_all().map(|captured| {
+            let monitors = captured.monitors;
+            let mut sources = Vec::with_capacity(captured.shot.parts.len());
+            for (rect, f) in captured.shot.parts {
+                if let Some(src) = Source::from_frame(rect, f) {
+                    sources.push(src);
+                }
+            }
+            let full = full_virtual_rect(&monitors);
+            let made = match full {
+                Some(region) if !sources.is_empty() => finish::run(&sources, region, true),
+                _ => finish::Made::failed("no monitors available for full-screen capture"),
+            };
+            (made, monitors)
+        });
+        let _ = tx.send(result);
+    });
+    if let Err(e) = spawned {
+        CAPTURING.store(false, Ordering::Relaxed);
+        return fail(&format!("the screenshot thread could not be started: {e}"), &[], cx);
+    }
+    cx.spawn(async move |cx| {
+        let timer = cx.background_executor().timer(Duration::from_millis(plan::CAPTURE_MAX_MS));
+        let res = match futures::future::select(rx, timer).await {
+            futures::future::Either::Left((r, _)) => Some(r),
+            futures::future::Either::Right(_) => None,
+        };
+        cx.update(|cx| {
+            CAPTURING.store(false, Ordering::Relaxed);
+            match res {
+                Some(Ok(Ok((made, monitors)))) => {
+                    let on = plan::toolbar_monitor(rf_win::snip::place::cursor(), &monitors);
+                    open_notice(made, on, &monitors, cx);
+                }
+                Some(Ok(Err(e))) => fail(&format!("the screen could not be captured: {e}"), &[], cx),
+                Some(Err(_)) => fail("the screenshot thread ended without a picture", &[], cx),
+                None => fail("the screenshot did not finish in time", &[], cx),
+            }
+        });
+    })
+    .detach();
+}
+
+/// Union bounding rectangle of all monitors in virtual-screen physical pixels.
+fn full_virtual_rect(monitors: &[Monitor]) -> Option<Rect> {
+    let first = monitors.first()?.rect;
+    let mut left = first.left;
+    let mut top = first.top;
+    let mut right = first.right;
+    let mut bottom = first.bottom;
+    for m in &monitors[1..] {
+        left = left.min(m.rect.left);
+        top = top.min(m.rect.top);
+        right = right.max(m.rect.right);
+        bottom = bottom.max(m.rect.bottom);
+    }
+    Some(Rect::new(left, top, right, bottom))
+}
+
 /// The built-in snip: the screen is captured on a thread, then the overlay opens. An overlay that is already up is closed and the
 /// snip begins again; nothing is done while a picture is being taken or a copy is being made.
 fn start_own(cx: &mut App) {

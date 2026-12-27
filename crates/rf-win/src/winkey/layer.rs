@@ -92,7 +92,7 @@ pub struct KeyLayer {
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
     remote_keys: [Option<bool>; 5],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 23],
+    combo_down: [bool; 30],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
@@ -125,7 +125,7 @@ impl KeyLayer {
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
             remote_win: [false; 2],
             remote_keys: [None; 5],
-            combo_down: [false; 23],
+            combo_down: [false; 30],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
             clip_once: [false; ClipKey::ALL.len()],
@@ -324,7 +324,7 @@ impl KeyLayer {
             };
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
-            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB)) &&
+            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB | super::machine::VK_LEFT | super::machine::VK_RIGHT | super::machine::VK_UP | super::machine::VK_DOWN | super::machine::VK_M | super::machine::VK_P | super::machine::VK_SNAPSHOT)) &&
                 self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
                 self.win.forget_held();
                 self.held.lwin = false;
@@ -714,6 +714,14 @@ fn combo_slot(vk: u32) -> Option<usize> {
         // (Win+A and Win+N: the dock's control centre and notifications)
         super::machine::VK_A => Some(21),
         super::machine::VK_N => Some(22),
+        // (Shell-mode window snapping, minimize all, display projection, and screenshot)
+        super::machine::VK_LEFT => Some(23),
+        super::machine::VK_RIGHT => Some(24),
+        super::machine::VK_UP => Some(25),
+        super::machine::VK_DOWN => Some(26),
+        super::machine::VK_M => Some(27),
+        super::machine::VK_P => Some(28),
+        super::machine::VK_SNAPSHOT => Some(29),
         _ => None,
     }
 }

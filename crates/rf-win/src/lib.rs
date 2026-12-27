@@ -33,6 +33,7 @@ pub mod menuskip;
 pub mod default_fm;
 pub mod default_fm_undo;
 pub mod desktop;
+pub mod display_proj;
 pub mod design;
 pub mod psd_thumb;
 pub mod dc_thumb;
@@ -175,6 +176,7 @@ pub mod weather;
 // the weather from Windows' location service instead of a typed city (see the module)
 pub mod weather_location;
 pub mod window;
+pub mod winsnap;
 pub mod winkey;
 pub mod volume;
 pub mod tasklist;

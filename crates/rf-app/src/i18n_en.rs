@@ -4594,6 +4594,21 @@ pub const EN: &[(&str, &str)] = &[
     ("Artık kendiliğinden yeniden denenmiyor: yalnızca Yenile yeniden dener.", "It is no longer tried again by itself: only Refresh tries again."),
     // A portable copy is not made the default file manager (issue 6401)
     ("Bu taşınabilir bir kopya: klasörü taşınır ya da silinirse Windows klasörleri açamaz.", "This is a portable copy: if its folder is moved or deleted, Windows can no longer open folders."),
+    // Native Win+P Display Switcher flyout & same-folder copy word
+    ("Yalnızca bilgisayar ekranı", "PC screen only"),
+    ("Yalnızca ana ekranda göster", "Show only on your main display"),
+    ("Aynı görüntüyü iki ekranda göster", "Show the same screen on both displays"),
+    ("Uzat", "Extend"),
+    ("Masaüstünü ekranlara genişlet", "Expand your desktop across displays"),
+    ("Yalnızca ikinci ekran", "Second screen only"),
+    ("Yalnızca harici ekranda göster", "Show only on the external display"),
+    ("Etkin", "Active"),
+    ("1 ekran bağlı", "1 display connected"),
+    ("{n} ekran bağlı", "{n} displays connected"),
+    ("↑↓ Seç · Enter Uygula", "↑↓ Choose · Enter Apply"),
+    ("Ekran ayarları", "Display settings"),
+    ("Ekran modu değiştirilemedi. İkinci bir ekran bağlı olmayabilir.", "Could not switch display mode. A second display may not be connected."),
+    ("Kopya", "Copy"),
 ];
 
 

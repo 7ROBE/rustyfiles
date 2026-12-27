@@ -227,6 +227,17 @@ const CODE_TASK_MANAGER: u32 = 26;
 const CODE_VOLUME_MUTE: u32 = 27;
 const CODE_VOLUME_DOWN: u32 = 28;
 const CODE_VOLUME_UP: u32 = 29;
+// Shell-mode window snapping, display projection, minimize-all, and screenshot chords (0x70..=0x79, clear of 0x20..=0x63).
+const CODE_COMBO_SNAP_LEFT: u32 = 0x70;
+const CODE_COMBO_SNAP_RIGHT: u32 = 0x71;
+const CODE_COMBO_SNAP_UP: u32 = 0x72;
+const CODE_COMBO_SNAP_DOWN: u32 = 0x73;
+const CODE_COMBO_MOVE_MON_LEFT: u32 = 0x74;
+const CODE_COMBO_MOVE_MON_RIGHT: u32 = 0x75;
+const CODE_COMBO_MINIMIZE_ALL: u32 = 0x76;
+const CODE_COMBO_RESTORE_MINIMIZED: u32 = 0x77;
+const CODE_COMBO_PROJECT: u32 = 0x78;
+const CODE_COMBO_SCREENSHOT: u32 = 0x79;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -278,6 +289,16 @@ impl Posted {
             Posted::WinCombo(Combo::TaskView) => CODE_COMBO_TASK_VIEW,
             Posted::WinCombo(Combo::ControlCentre) => CODE_COMBO_CONTROL_CENTRE,
             Posted::WinCombo(Combo::Notifications) => CODE_COMBO_NOTIFICATIONS,
+            Posted::WinCombo(Combo::SnapLeft) => CODE_COMBO_SNAP_LEFT,
+            Posted::WinCombo(Combo::SnapRight) => CODE_COMBO_SNAP_RIGHT,
+            Posted::WinCombo(Combo::SnapUp) => CODE_COMBO_SNAP_UP,
+            Posted::WinCombo(Combo::SnapDown) => CODE_COMBO_SNAP_DOWN,
+            Posted::WinCombo(Combo::MoveMonitorLeft) => CODE_COMBO_MOVE_MON_LEFT,
+            Posted::WinCombo(Combo::MoveMonitorRight) => CODE_COMBO_MOVE_MON_RIGHT,
+            Posted::WinCombo(Combo::MinimizeAll) => CODE_COMBO_MINIMIZE_ALL,
+            Posted::WinCombo(Combo::RestoreMinimized) => CODE_COMBO_RESTORE_MINIMIZED,
+            Posted::WinCombo(Combo::Project) => CODE_COMBO_PROJECT,
+            Posted::WinCombo(Combo::Screenshot) => CODE_COMBO_SCREENSHOT,
             Posted::ClipKey(k) => CODE_CLIP + k.index() as u32,
             Posted::EmojiKey { key, session } => {
                 let tag = u64::from(session) << 16;
@@ -322,6 +343,16 @@ impl Posted {
             CODE_COMBO_TASK_VIEW => Some(Posted::WinCombo(Combo::TaskView)),
             CODE_COMBO_CONTROL_CENTRE => Some(Posted::WinCombo(Combo::ControlCentre)),
             CODE_COMBO_NOTIFICATIONS => Some(Posted::WinCombo(Combo::Notifications)),
+            CODE_COMBO_SNAP_LEFT => Some(Posted::WinCombo(Combo::SnapLeft)),
+            CODE_COMBO_SNAP_RIGHT => Some(Posted::WinCombo(Combo::SnapRight)),
+            CODE_COMBO_SNAP_UP => Some(Posted::WinCombo(Combo::SnapUp)),
+            CODE_COMBO_SNAP_DOWN => Some(Posted::WinCombo(Combo::SnapDown)),
+            CODE_COMBO_MOVE_MON_LEFT => Some(Posted::WinCombo(Combo::MoveMonitorLeft)),
+            CODE_COMBO_MOVE_MON_RIGHT => Some(Posted::WinCombo(Combo::MoveMonitorRight)),
+            CODE_COMBO_MINIMIZE_ALL => Some(Posted::WinCombo(Combo::MinimizeAll)),
+            CODE_COMBO_RESTORE_MINIMIZED => Some(Posted::WinCombo(Combo::RestoreMinimized)),
+            CODE_COMBO_PROJECT => Some(Posted::WinCombo(Combo::Project)),
+            CODE_COMBO_SCREENSHOT => Some(Posted::WinCombo(Combo::Screenshot)),
             CODE_TASK_MANAGER => Some(Posted::TaskManager),
             CODE_VOLUME_MUTE => Some(Posted::Volume(VolumeAction::ToggleMute)),
             CODE_VOLUME_DOWN => Some(Posted::Volume(VolumeAction::Down)),
@@ -570,5 +601,24 @@ mod tests {
             }
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn new_shell_combos_round_trip_through_posted_encoding() {
+        for combo in [
+            Combo::SnapLeft,
+            Combo::SnapRight,
+            Combo::SnapUp,
+            Combo::SnapDown,
+            Combo::MoveMonitorLeft,
+            Combo::MoveMonitorRight,
+            Combo::MinimizeAll,
+            Combo::RestoreMinimized,
+            Combo::Project,
+            Combo::Screenshot,
+        ] {
+            let p = Posted::WinCombo(combo);
+            assert_eq!(Posted::decode(p.encode()), Some(p), "{combo:?}");
+        }
     }
 }

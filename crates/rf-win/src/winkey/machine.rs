@@ -58,6 +58,21 @@ pub enum Combo {
     /// Win+Tab: Explorer's Task View, which nothing answers with no Explorer (issue 2731): our window switcher, opened to stay. Taken
     /// only while no Explorer is the shell.
     TaskView,
+    /// Win+Left/Right/Up/Down: Aero Snap halves, quarters, maximize, restore, and minimize in Shell mode.
+    SnapLeft,
+    SnapRight,
+    SnapUp,
+    SnapDown,
+    /// Win+Shift+Left/Right: move foreground window across monitors in Shell mode.
+    MoveMonitorLeft,
+    MoveMonitorRight,
+    /// Win+M / Win+Shift+M: minimize all windows / restore minimized windows in Shell mode.
+    MinimizeAll,
+    RestoreMinimized,
+    /// Win+P: native display projection switcher flyout in Shell mode.
+    Project,
+    /// Win+PrintScreen: instant full-screen screenshot saved to Pictures\Screenshots and clipboard in Shell mode.
+    Screenshot,
 }
 
 pub const VK_E: u32 = 0x45;
@@ -72,6 +87,13 @@ pub const VK_SPACE: u32 = 0x20;
 pub const VK_Q: u32 = 0x51;
 pub const VK_A: u32 = 0x41;
 pub const VK_N: u32 = 0x4E;
+pub const VK_M: u32 = 0x4D;
+pub const VK_P: u32 = 0x50;
+pub const VK_SNAPSHOT: u32 = 0x2C;
+pub const VK_LEFT: u32 = 0x25;
+pub const VK_UP: u32 = 0x26;
+pub const VK_RIGHT: u32 = 0x27;
+pub const VK_DOWN: u32 = 0x28;
 pub const VK_TAB: u32 = 0x09;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_LSHIFT: u32 = 0xA0;
@@ -95,6 +117,13 @@ const fn combo_of(vk: u32, input_panels: bool) -> Option<Combo> {
         VK_V if input_panels => Some(Combo::InputPanel(View::Clipboard)),
         VK_SPACE if input_panels => Some(Combo::NextLayout),
         VK_TAB if input_panels => Some(Combo::TaskView),
+        VK_LEFT if input_panels => Some(Combo::SnapLeft),
+        VK_RIGHT if input_panels => Some(Combo::SnapRight),
+        VK_UP if input_panels => Some(Combo::SnapUp),
+        VK_DOWN if input_panels => Some(Combo::SnapDown),
+        VK_M if input_panels => Some(Combo::MinimizeAll),
+        VK_P if input_panels => Some(Combo::Project),
+        VK_SNAPSHOT if input_panels => Some(Combo::Screenshot),
         // (Win+Shift+S is the snip: a held Shift keeps it out of here)
         VK_S | VK_Q => Some(Combo::Search),
         VK_A => Some(Combo::ControlCentre),
@@ -228,9 +257,18 @@ impl WinMachine {
                         self.combo_ok = false;
                         return WinOutcome::Nothing;
                     }
-                    if vk == VK_S && shift_only {
-                        self.last_combo = Some(vk);
-                        return WinOutcome::Combo(Combo::Snip);
+                    if shift_only {
+                        let shifted = match vk {
+                            VK_S => Some(Combo::Snip),
+                            VK_LEFT if input_panels => Some(Combo::MoveMonitorLeft),
+                            VK_RIGHT if input_panels => Some(Combo::MoveMonitorRight),
+                            VK_M if input_panels => Some(Combo::RestoreMinimized),
+                            _ => None,
+                        };
+                        if let Some(c) = shifted {
+                            self.last_combo = Some(vk);
+                            return WinOutcome::Combo(c);
+                        }
                     }
                 }
                 self.combo_ok = false;
@@ -700,5 +738,47 @@ mod tests {
 
         // normal bare Win tap still opens Start afterwards
         assert_eq!(run(&mut m, &[(VK_LWIN, true), (VK_LWIN, false)]), vec![WinOutcome::Nothing, WinOutcome::Tap]);
+    }
+
+    #[test]
+    fn shell_snap_project_minimize_and_screenshot_chords_only_match_in_shell_mode() {
+        for (vk, expected) in [
+            (VK_LEFT, Combo::SnapLeft),
+            (VK_RIGHT, Combo::SnapRight),
+            (VK_UP, Combo::SnapUp),
+            (VK_DOWN, Combo::SnapDown),
+            (VK_M, Combo::MinimizeAll),
+            (VK_P, Combo::Project),
+            (VK_SNAPSHOT, Combo::Screenshot),
+        ] {
+            let mut shell = WinMachine::new();
+            shell.feed_ex(VK_LWIN, true, false, false, false, true);
+            assert_eq!(shell.feed_ex(vk, true, false, false, false, true), WinOutcome::Combo(expected));
+            assert_eq!(shell.feed_ex(vk, false, false, false, false, true), WinOutcome::Nothing);
+            assert_eq!(shell.feed_ex(VK_LWIN, false, false, false, false, true), WinOutcome::Nothing);
+
+            let mut beside = WinMachine::new();
+            beside.feed_ex(VK_LWIN, true, false, false, false, false);
+            assert_eq!(beside.feed_ex(vk, true, false, false, false, false), WinOutcome::Nothing);
+        }
+
+        for (vk, expected) in [
+            (VK_LEFT, Combo::MoveMonitorLeft),
+            (VK_RIGHT, Combo::MoveMonitorRight),
+            (VK_M, Combo::RestoreMinimized),
+        ] {
+            let mut shell = WinMachine::new();
+            shell.feed_ex(VK_LWIN, true, false, false, false, true);
+            shell.feed_ex(VK_LSHIFT, true, false, true, true, true);
+            assert_eq!(shell.feed_ex(vk, true, false, true, true, true), WinOutcome::Combo(expected));
+            assert_eq!(shell.feed_ex(vk, false, false, true, true, true), WinOutcome::Nothing);
+            assert_eq!(shell.feed_ex(VK_LSHIFT, false, false, false, false, true), WinOutcome::Nothing);
+            assert_eq!(shell.feed_ex(VK_LWIN, false, false, false, false, true), WinOutcome::Nothing);
+
+            let mut beside = WinMachine::new();
+            beside.feed_ex(VK_LWIN, true, false, false, false, false);
+            beside.feed_ex(VK_LSHIFT, true, false, true, true, false);
+            assert_eq!(beside.feed_ex(vk, true, false, true, true, false), WinOutcome::Nothing);
+        }
     }
 }

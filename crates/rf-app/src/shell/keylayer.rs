@@ -91,7 +91,21 @@ fn backup_chords(shell: bool, search: bool, control_centre: bool, notifications:
     if !shell {
         return Vec::new();
     }
-    let mut v = vec![(m::VK_E, Combo::Explorer), (m::VK_D, Combo::Desktop), (m::VK_R, Combo::Run), (m::VK_I, Combo::Settings), (m::VK_X, Combo::SystemMenu), (m::VK_TAB, Combo::TaskView)];
+    let mut v = vec![
+        (m::VK_E, Combo::Explorer),
+        (m::VK_D, Combo::Desktop),
+        (m::VK_R, Combo::Run),
+        (m::VK_I, Combo::Settings),
+        (m::VK_X, Combo::SystemMenu),
+        (m::VK_TAB, Combo::TaskView),
+        (m::VK_M, Combo::MinimizeAll),
+        (m::VK_P, Combo::Project),
+        (m::VK_LEFT, Combo::SnapLeft),
+        (m::VK_RIGHT, Combo::SnapRight),
+        (m::VK_UP, Combo::SnapUp),
+        (m::VK_DOWN, Combo::SnapDown),
+        (m::VK_SNAPSHOT, Combo::Screenshot),
+    ];
     v.extend(search.then_some((m::VK_S, Combo::Search)));
     v.extend(control_centre.then_some((m::VK_A, Combo::ControlCentre)));
     v.extend(notifications.then_some((m::VK_N, Combo::Notifications)));
@@ -208,6 +222,16 @@ pub trait Actions {
     fn open_task_view(&mut self) -> bool;
     /// Win+Shift+S: our screen snip.
     fn start_snip(&mut self);
+    /// Win+Arrows / Win+Shift+Left/Right: Aero Snap & cross-monitor window movement.
+    fn snap_window(&mut self, cmd: rf_core::winsnap::SnapCommand);
+    /// Win+M: minimize all open windows.
+    fn minimize_all(&mut self);
+    /// Win+Shift+M: restore windows minimized by Win+M.
+    fn restore_minimized(&mut self);
+    /// Win+P: native display projection switcher flyout.
+    fn toggle_project_flyout(&mut self);
+    /// Win+PrtScn: instant full-screen screenshot saved to Pictures\Screenshots and clipboard.
+    fn capture_screenshot(&mut self);
     /// Win+. or Win+V: open our panel if enabled, otherwise the corresponding Windows view.
     fn show_input_panel(&mut self, view: View);
     /// A key of our clipboard panel's list (only posted while the panel is open): moves the selection, pastes, closes or deletes.
@@ -371,6 +395,86 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
             } else {
                 a.start_snip();
                 a.log("win+shift+s: screen snip started");
+            }
+        }
+        Posted::WinCombo(Combo::SnapLeft) => {
+            if log_only {
+                a.log("win+left: would snap window left (log only)");
+            } else {
+                a.snap_window(rf_core::winsnap::SnapCommand::Left);
+                a.log("win+left: window snapped left");
+            }
+        }
+        Posted::WinCombo(Combo::SnapRight) => {
+            if log_only {
+                a.log("win+right: would snap window right (log only)");
+            } else {
+                a.snap_window(rf_core::winsnap::SnapCommand::Right);
+                a.log("win+right: window snapped right");
+            }
+        }
+        Posted::WinCombo(Combo::SnapUp) => {
+            if log_only {
+                a.log("win+up: would snap window up (log only)");
+            } else {
+                a.snap_window(rf_core::winsnap::SnapCommand::Up);
+                a.log("win+up: window snapped up");
+            }
+        }
+        Posted::WinCombo(Combo::SnapDown) => {
+            if log_only {
+                a.log("win+down: would snap window down (log only)");
+            } else {
+                a.snap_window(rf_core::winsnap::SnapCommand::Down);
+                a.log("win+down: window snapped down");
+            }
+        }
+        Posted::WinCombo(Combo::MoveMonitorLeft) => {
+            if log_only {
+                a.log("win+shift+left: would move window to previous monitor (log only)");
+            } else {
+                a.snap_window(rf_core::winsnap::SnapCommand::MoveMonitorLeft);
+                a.log("win+shift+left: window moved to previous monitor");
+            }
+        }
+        Posted::WinCombo(Combo::MoveMonitorRight) => {
+            if log_only {
+                a.log("win+shift+right: would move window to next monitor (log only)");
+            } else {
+                a.snap_window(rf_core::winsnap::SnapCommand::MoveMonitorRight);
+                a.log("win+shift+right: window moved to next monitor");
+            }
+        }
+        Posted::WinCombo(Combo::MinimizeAll) => {
+            if log_only {
+                a.log("win+m: would minimize all windows (log only)");
+            } else {
+                a.minimize_all();
+                a.log("win+m: minimized all windows");
+            }
+        }
+        Posted::WinCombo(Combo::RestoreMinimized) => {
+            if log_only {
+                a.log("win+shift+m: would restore minimized windows (log only)");
+            } else {
+                a.restore_minimized();
+                a.log("win+shift+m: restored minimized windows");
+            }
+        }
+        Posted::WinCombo(Combo::Project) => {
+            if log_only {
+                a.log("win+p: would open the display switcher flyout (log only)");
+            } else {
+                a.toggle_project_flyout();
+                a.log("win+p: toggled display switcher flyout");
+            }
+        }
+        Posted::WinCombo(Combo::Screenshot) => {
+            if log_only {
+                a.log("win+prtscn: would capture full screen (log only)");
+            } else {
+                a.capture_screenshot();
+                a.log("win+prtscn: captured full screen");
             }
         }
         Posted::WinCombo(Combo::InputPanel(view)) => {
@@ -557,6 +661,28 @@ impl Actions for GpuiActions<'_> {
         crate::snip::start(self.cx);
     }
 
+    fn snap_window(&mut self, cmd: rf_core::winsnap::SnapCommand) {
+        self.cx.background_executor().spawn(async move {
+            let _ = rf_win::winsnap::apply(cmd);
+        }).detach();
+    }
+
+    fn minimize_all(&mut self) {
+        send_desktop_cmd(DesktopCmd::MinimizeAll);
+    }
+
+    fn restore_minimized(&mut self) {
+        send_desktop_cmd(DesktopCmd::UndoMinimizeAll);
+    }
+
+    fn toggle_project_flyout(&mut self) {
+        crate::display_flyout::toggle(self.cx);
+    }
+
+    fn capture_screenshot(&mut self) {
+        crate::snip::capture_full_screen(self.cx);
+    }
+
     fn show_input_panel(&mut self, view: View) {
         let ours = match view {
             View::Emoji => emoji_enabled(self.cx),
@@ -623,17 +749,28 @@ impl Actions for GpuiActions<'_> {
 
 // ---------------------------------------------------------------- the host
 
-/// Our Show Desktop. The driver remembers which windows it minimized, so it lives as long as the process; the work is done on a thread
-/// of its own (it enumerates every window and asks each to minimize or restore, without waiting).
-pub(crate) fn toggle_show_desktop() {
+#[derive(Clone, Copy)]
+enum DesktopCmd {
+    Toggle,
+    MinimizeAll,
+    UndoMinimizeAll,
+}
+
+/// Our Show Desktop / Minimize All worker. The driver remembers which windows it minimized, so it
+/// lives as long as the process; all work runs serialized on one background thread.
+fn send_desktop_cmd(cmd: DesktopCmd) {
     use rf_win::desktop::showdesktop::{Driver, SystemOps};
-    static QUEUE: OnceLock<Option<std::sync::mpsc::Sender<()>>> = OnceLock::new();
+    static QUEUE: OnceLock<Option<std::sync::mpsc::Sender<DesktopCmd>>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel::<DesktopCmd>();
         let spawned = std::thread::Builder::new().name("rf-show-desktop".into()).spawn(move || {
             let mut driver = Driver::new(SystemOps);
-            while rx.recv().is_ok() {
-                toggle_show_desktop_once(&mut driver);
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    DesktopCmd::Toggle => toggle_show_desktop_once(&mut driver),
+                    DesktopCmd::MinimizeAll => driver.minimize_all(),
+                    DesktopCmd::UndoMinimizeAll => driver.undo_minimize_all(),
+                }
             }
         });
         match spawned {
@@ -644,9 +781,14 @@ pub(crate) fn toggle_show_desktop() {
             }
         }
     });
-    if queue.as_ref().is_some_and(|tx| tx.send(()).is_err()) {
+    if queue.as_ref().is_some_and(|tx| tx.send(cmd).is_err()) {
         log::warn!("win+d: the worker stopped before handling the request");
     }
+}
+
+/// Our Show Desktop (`Win+D`).
+pub(crate) fn toggle_show_desktop() {
+    send_desktop_cmd(DesktopCmd::Toggle);
 }
 
 fn toggle_show_desktop_once(driver: &mut rf_win::desktop::showdesktop::Driver<rf_win::desktop::showdesktop::SystemOps>) {
@@ -1255,6 +1397,11 @@ mod tests {
         quick_searches: u32,
         task_views: u32,
         snips: u32,
+        snaps: Vec<rf_core::winsnap::SnapCommand>,
+        minimize_alls: u32,
+        restore_mins: u32,
+        projects: u32,
+        screenshots: u32,
         input_panels: Vec<View>,
         clip_keys: Vec<ClipKey>,
         task_managers: u32,
@@ -1306,6 +1453,21 @@ mod tests {
         }
         fn start_snip(&mut self) {
             self.snips += 1;
+        }
+        fn snap_window(&mut self, cmd: rf_core::winsnap::SnapCommand) {
+            self.snaps.push(cmd);
+        }
+        fn minimize_all(&mut self) {
+            self.minimize_alls += 1;
+        }
+        fn restore_minimized(&mut self) {
+            self.restore_mins += 1;
+        }
+        fn toggle_project_flyout(&mut self) {
+            self.projects += 1;
+        }
+        fn capture_screenshot(&mut self) {
+            self.screenshots += 1;
         }
         fn emoji_key(&mut self, key: EmojiKey, _: u16) {
             if let EmojiKey::Nav(key) = key { self.clip_key(key); }
@@ -1684,6 +1846,38 @@ mod tests {
         handle(Posted::WinCombo(rf_win::winkey::Combo::Snip), false, &shared(), &mut f);
         assert_eq!((f.snips, f.files, f.desktops), (1, 0, 0));
         assert_eq!(f.lines, vec!["win+shift+s: screen snip started"]);
+    }
+
+    #[test]
+    fn shell_snap_project_minimize_and_screenshot_chords_dispatch_and_respect_log_only() {
+        use rf_core::winsnap::SnapCommand;
+        let mut f = Fake::default();
+        let s = shared();
+        for (combo, expected) in [
+            (Combo::SnapLeft, SnapCommand::Left),
+            (Combo::SnapRight, SnapCommand::Right),
+            (Combo::SnapUp, SnapCommand::Up),
+            (Combo::SnapDown, SnapCommand::Down),
+            (Combo::MoveMonitorLeft, SnapCommand::MoveMonitorLeft),
+            (Combo::MoveMonitorRight, SnapCommand::MoveMonitorRight),
+        ] {
+            handle(Posted::WinCombo(combo), false, &s, &mut f);
+            assert_eq!(f.snaps.last().copied(), Some(expected));
+        }
+        handle(Posted::WinCombo(Combo::MinimizeAll), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::RestoreMinimized), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::Project), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::Screenshot), false, &s, &mut f);
+        assert_eq!((f.minimize_alls, f.restore_mins, f.projects, f.screenshots), (1, 1, 1, 1));
+
+        // Log-only must dispatch nothing.
+        let mut lo = Fake::default();
+        for combo in [Combo::SnapLeft, Combo::MoveMonitorRight, Combo::MinimizeAll, Combo::RestoreMinimized, Combo::Project, Combo::Screenshot] {
+            handle(Posted::WinCombo(combo), true, &s, &mut lo);
+        }
+        assert!(lo.snaps.is_empty());
+        assert_eq!((lo.minimize_alls, lo.restore_mins, lo.projects, lo.screenshots), (0, 0, 0, 0));
+        assert!(lo.lines.iter().all(|l| l.contains("would")));
     }
 
     #[test]

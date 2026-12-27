@@ -2,6 +2,7 @@
 
 pub mod cliphist;
 pub mod cmdpal;
+pub mod copy_name;
 pub mod ical;
 pub mod addrcmd;
 pub mod elf;
@@ -27,6 +28,7 @@ pub mod launchguard;
 pub mod propcols;
 pub mod rename;
 pub mod rundlg;
+pub mod winsnap;
 pub mod shelf;
 pub mod sort;
 pub mod sortkeys;
