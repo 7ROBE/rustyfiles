@@ -390,6 +390,39 @@ fn open_protocol_uri(uri: &str) -> bool {
     }
 }
 
+/// Runs an explicit toast action button (`<actions><action .../></actions>`) with its own `arguments`
+/// and `activation_type`, returning `true` when handled. Call off the UI thread.
+pub fn activate_toast_action(app_id: &str, arguments: &str, activation_type: ActivationType) -> bool {
+    let app_id = app_id.trim();
+    if activation_type == ActivationType::Protocol && is_safe_protocol_uri(arguments) {
+        if let Some(family) = crate::plm::family_of_aumid(app_id).or_else(|| crate::plm::family_of_link(arguments)) {
+            crate::plm::after_launch(family);
+        }
+        if open_protocol_uri(arguments) {
+            return true;
+        }
+    }
+    if app_id.is_empty() {
+        return false;
+    }
+    if matches!(activation_type, ActivationType::Foreground | ActivationType::Background)
+        && let Some(clsid) = custom_activator_clsid(app_id)
+        && invoke_custom_activator(&clsid, app_id, arguments)
+    {
+        return true;
+    }
+    if activation_type == ActivationType::Foreground
+        && !arguments.is_empty()
+        && crate::plm::family_of_aumid(app_id).is_some()
+    {
+        crate::look::win::allow_any_foreground();
+        if crate::activate::packaged(app_id, arguments).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs the toast's own activation action for notification `id` of `app_id`, returning `true` when handled.
 /// Call off the UI thread BEFORE removing the notification from Windows so its payload can still be read.
 pub fn activate_toast(id: u32, app_id: &str) -> bool {

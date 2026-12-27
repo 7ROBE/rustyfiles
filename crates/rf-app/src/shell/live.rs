@@ -90,6 +90,7 @@ pub fn start(cx: &mut App) {
     sync_keys(cx);
     sync_minimized();
     sync_work_area(cx);
+    sync_banners(cx);
 }
 
 /// `SystemEvent::ShellChanged`: the shell window is another one now, the mode is `mode`.
@@ -104,6 +105,24 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
     sync_keys(cx);
     sync_minimized();
     sync_work_area(cx);
+    sync_banners(cx);
+}
+
+/// Suppresses Windows' `ShellExperienceHost` grey toast banners in Shell mode while our native
+/// Fluent banners are active (`dock_own_notifications`), and restores Windows' profile otherwise.
+pub fn sync_banners(cx: &App) {
+    let want = current() == Some(ShellMode::Shell)
+        && cx.try_global::<Settings>().is_none_or(|s| s.dock_own_notifications);
+    let spawned = std::thread::Builder::new().name("rf-toast-suppress".into()).spawn(move || {
+        if want {
+            let _ = rf_win::toasts::mute::suppress_windows_banners();
+        } else {
+            rf_win::toasts::mute::restore_windows_banners();
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("shell host: the toast-suppression thread did not start: {e}");
+    }
 }
 
 /// The dock's layout changed, or a dock's band did (the work areas the host keeps follow). Beside Explorer it costs a comparison.
@@ -133,6 +152,8 @@ pub fn stop(cx: &mut App) {
     let _ = cx;
     let done = run_waiting("rf-live-stop", STOP_WAIT, || {
         *HOOK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // restore Windows' quiet-hours profile if we suppressed ShellExperienceHost toast banners in Shell mode
+        rf_win::toasts::mute::restore_windows_banners();
         // minimized windows: the metrics from before are put back (only while there is still no shell, and only if they are still ours)
         if let Some(line) = minimized_stop(&mut MINIMIZED.lock().unwrap_or_else(|p| p.into_inner()), &SystemShell, &mut SystemMetrics) {
             log::info!("{line}");

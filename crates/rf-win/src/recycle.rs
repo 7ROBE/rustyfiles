@@ -638,11 +638,58 @@ pub fn empty(confirm: bool) -> anyhow::Result<()> {
 }
 
 /// [`empty`] itself; the caller has waited for the other work on the bin.
+/// In Shell mode (no Explorer window), purges `$I`/`$R` entries directly across every drive's
+/// `$Recycle.Bin` folder because `SHEmptyRecycleBinW` fails with `E_UNEXPECTED` (`0x8000FFFF`) without Explorer.
 fn empty_locked(confirm: bool) -> anyhow::Result<()> {
+    if !crate::engine_guard::shell_present() {
+        return empty_without_shell();
+    }
     ensure_com();
     let flags = if confirm { 0 } else { SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND };
-    unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags)? };
+    match unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags) } {
+        Ok(()) => Ok(()),
+        Err(_) if !crate::engine_guard::shell_present() => empty_without_shell(),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Deletes every `$I*` / `$R*` Recycle Bin record across `dirs` (leaving `desktop.ini` intact)
+/// via `fastdelete::delete_without_shell`. Used when emptying the bin in Shell mode without Explorer.
+fn empty_bin_dirs(dirs: &[PathBuf]) -> anyhow::Result<()> {
+    let mut targets = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            let prefix = s.get(..2).unwrap_or_default();
+            if prefix.eq_ignore_ascii_case("$I") || prefix.eq_ignore_ascii_case("$R") {
+                targets.push(entry.path());
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let tracker = std::sync::Arc::new(crate::fileops::Tracker::new(
+        Box::new(|_, _, _| {}),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    let ok = crate::fastdelete::delete_without_shell(&targets, tracker, 4)?;
+    let remaining = targets.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).count();
+    if !ok || remaining > 0 {
+        return Err(crate::engine_guard::PartlyDone { op: crate::engine_guard::Op::PermanentDelete, left: Some(remaining.max(1)) }.into());
+    }
     Ok(())
+}
+
+fn empty_without_shell() -> anyhow::Result<()> {
+    let (dirs, _) = user_dirs()?;
+    let res = empty_bin_dirs(&dirs);
+    crate::fastrecycle::notify_bin();
+    res
 }
 
 /// Empties the bin on all drives and verifies the remaining item count before and after (issue 5160).
@@ -662,11 +709,25 @@ pub fn empty_verified(confirm: bool) -> rf_core::recycle_bin::EmptyReport {
     rf_core::recycle_bin::empty_through(&SystemEmpty { confirm })
 }
 
-/// `(item_count, total_bytes)` across all drives.
+/// `(item_count, total_bytes)` across all drives. Falls back to reading `$I` records directly
+/// if `SHQueryRecycleBinW` fails without Explorer.
 pub fn info() -> anyhow::Result<(u64, u64)> {
     let mut i = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut i)? };
-    Ok((i.i64NumItems.max(0) as u64, i.i64Size.max(0) as u64))
+    match unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut i) } {
+        Ok(()) => Ok((i.i64NumItems.max(0) as u64, i.i64Size.max(0) as u64)),
+        Err(_) if !crate::engine_guard::shell_present() => {
+            let (dirs, _) = user_dirs()?;
+            let mut count = 0u64;
+            let mut bytes = 0u64;
+            let _ = visit_records(&dirs, &|| false, |item| {
+                count = count.saturating_add(1);
+                bytes = bytes.saturating_add(item.size);
+                true
+            });
+            Ok((count, bytes))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -984,6 +1045,26 @@ mod tests {
         assert_eq!(super::bin_dir_for('G', "S-1-5-21-1", "FAT32"), PathBuf::from(r"G:\$Recycle.Bin"));
         assert_eq!(super::bin_dir_for('C', "S-1-5-21-1", "NTFS"), PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1"));
         assert_eq!(super::bin_dir_for('D', "S-1-5-21-1", ""), PathBuf::from(r"D:\$Recycle.Bin\S-1-5-21-1"), "unknown: as before");
+    }
+
+    #[test]
+    fn empty_bin_dirs_purges_records_and_folders_while_preserving_desktop_ini() {
+        let dir = std::env::temp_dir().join(format!("rf-bin-empty-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("$RDIR001")).unwrap();
+        std::fs::write(dir.join("desktop.ini"), b"[.ShellClassInfo]\r\n").unwrap();
+        std::fs::write(dir.join("$IABC123.txt"), b"info").unwrap();
+        std::fs::write(dir.join("$RABC123.txt"), b"payload").unwrap();
+        std::fs::write(dir.join("$IDIR001"), b"info").unwrap();
+        std::fs::write(dir.join("$RDIR001").join("nested.txt"), b"nested").unwrap();
+
+        super::empty_bin_dirs(&[dir.clone()]).expect("shellless empty succeeds");
+        assert!(dir.join("desktop.ini").exists(), "desktop.ini must be preserved");
+        assert!(!dir.join("$IABC123.txt").exists());
+        assert!(!dir.join("$RABC123.txt").exists());
+        assert!(!dir.join("$IDIR001").exists());
+        assert!(!dir.join("$RDIR001").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;

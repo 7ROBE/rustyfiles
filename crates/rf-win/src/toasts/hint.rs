@@ -11,14 +11,19 @@
 //!
 //! Only a COUNT is kept: the notifications read for it are dropped on the spot, with their texts.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{Access, HintNotice, HintTimer, Toast};
+use super::db::RichToast;
+use super::{Access, HintNotice, HintTimer};
 use crate::sysstatus::{Subscription, init_mta};
 use crate::watch::DirWatch;
+
+/// Fast settle window for zero-write SQLite arrival detection in Shell mode (~100 ms total latency).
+const ARRIVAL_SETTLE: Duration = Duration::from_millis(80);
+/// Gentle minimum spacing between consecutive read-only SQLite probes during large bursts.
+const ARRIVAL_MIN_GAP: Duration = Duration::from_millis(150);
 
 /// What the dot knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,12 +32,12 @@ pub struct DotCount {
     pub count: usize,
 }
 
-/// One notification-folder update: the badge count plus any genuinely new toasts that arrived
+/// One notification-folder update: the badge count plus any genuinely new rich toasts that arrived
 /// since the previous reading (empty when arrival watching is disabled or on the initial boot read).
 #[derive(Clone, Debug)]
 pub struct DotEvent {
     pub count: DotCount,
-    pub arrived: Vec<Toast>,
+    pub arrived: Vec<RichToast>,
 }
 
 enum Msg {
@@ -116,16 +121,15 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
 }
 
 /// Starts the zero-polling folder watcher. While `watch_arrivals()` returns true (Shell mode, where
-/// Explorer is not showing banners), each genuine folder change diffs against the seen toast IDs
-/// and delivers newly arrived [`Toast`]s in [`DotEvent::arrived`]. On the initial startup read,
-/// existing IDs are seeded silently so old notifications never pop on boot.
+/// Explorer is replaced and our Fluent banners take over), each folder change probes `wpndatabase.db`
+/// in read-only mode (`winsqlite3.dll`) with zero writes and delivers newly arrived [`RichToast`]s
+/// in ~100 ms. On startup, the current max ID is seeded silently so old notifications never pop on boot.
 pub fn start_with_arrivals(watch_arrivals: impl Fn() -> bool + Send + 'static, callback: impl Fn(DotEvent) + Send + 'static) -> Dot {
     let (tx, rx) = channel::<Msg>();
     let hint_tx = tx.clone();
     let dir = notifications_dir().filter(|d| d.is_dir());
-    // (the debounce here is the folder watcher's own; the worker settles again on top of it)
     let watch = dir.as_ref().and_then(|dir| {
-        crate::watch::watch_dir(dir, Duration::from_millis(300), move || {
+        crate::watch::watch_dir(dir, Duration::from_millis(100), move || {
             let _ = hint_tx.send(Msg::Hint(Instant::now()));
         })
         .map_err(|e| log::debug!("notifications: the folder cannot be watched ({e}); the dot is as fresh as the last opening"))
@@ -135,58 +139,56 @@ pub fn start_with_arrivals(watch_arrivals: impl Fn() -> bool + Send + 'static, c
     let spawned = std::thread::Builder::new().name("rf-toast-dot".into()).spawn(move || {
         init_mta();
         let mut last: Option<DotCount> = None;
-        let mut last_read: Option<Instant> = None;
-        let mut seen_ids: HashSet<u32> = HashSet::new();
+        let mut last_read: Option<Instant>;
+        let mut last_max_id: u32 = 0;
         let mut seeded = false;
-        // (the timer only decides WHEN; every wait below is the time it asks for, so a second hint inside the wait cannot shorten it)
+        let mut paused = false;
+        let mut arrival_due: Option<Instant> = None;
+        let mut last_arrival_probe: Option<Instant> = None;
+        // Timer used for Beside-mode WinRT `count_now` fallback (with build-26300 echo suppression).
         let mut timer = HintTimer::default();
-        let tell = |c: DotCount, arrived: Vec<Toast>, last: &mut Option<DotCount>| {
+
+        let tell = |c: DotCount, arrived: Vec<RichToast>, last: &mut Option<DotCount>| {
             if *last != Some(c) || !arrived.is_empty() {
                 callback(DotEvent { count: c, arrived });
                 *last = Some(c);
             }
         };
-        let read = |last_read: &mut Option<Instant>,
-                    seen_ids: &mut HashSet<u32>,
-                    seeded: &mut bool,
-                    initial: bool|
-         -> (Option<(DotCount, Vec<Toast>)>, Instant, bool) {
-            let before = dir.as_deref().map(db_stamp);
-            let want_arrivals = watch_arrivals();
-            let got = if want_arrivals {
-                super::listener::read_now().map(|snap| {
-                    let count = DotCount { access: snap.access, count: snap.toasts.len() };
-                    let next_ids: HashSet<u32> = snap.toasts.iter().map(|t| t.id).collect();
-                    let arrived = if initial || !*seeded {
-                        Vec::new()
-                    } else {
-                        let mut fresh: Vec<Toast> = snap.toasts.into_iter().filter(|t| !seen_ids.contains(&t.id)).collect();
-                        // Oldest new arrival first so the banner stack orders newest at the bottom.
-                        fresh.sort_by_key(|t| (t.created, t.id));
-                        fresh
-                    };
-                    *seen_ids = next_ids;
-                    *seeded = true;
-                    (count, arrived)
-                })
+
+        // Initial seed: prefer zero-write SQLite status when access is granted so boot never
+        // triggers a WinRT `GetNotificationsAsync` DB rewrite storm on build 26300.
+        let mut access = super::listener::access_now();
+        if access.may_read() {
+            if let Some(st) = super::db::status_now() {
+                last_max_id = st.max_id;
+                seeded = true;
+                tell(DotCount { access, count: st.count }, Vec::new(), &mut last);
+                last_read = Some(Instant::now());
             } else {
-                super::listener::count_now().map(|(access, count)| (DotCount { access, count }, Vec::new()))
-            };
-            let after = dir.as_deref().map(db_stamp);
-            let finished = Instant::now();
-            *last_read = Some(finished);
-            let may_read = got.as_ref().is_some_and(|(c, _)| c.access.may_read());
-            let wrote_self = may_read && matches!((before, after), (Some(a), Some(b)) if a != b);
-            (got, finished, wrote_self)
-        };
-        let (initial, finished, wrote_self) = read(&mut last_read, &mut seen_ids, &mut seeded, true);
-        let had_initial = initial.is_some();
-        if let Some((c, arrived)) = initial {
-            tell(c, arrived, &mut last);
+                let before = dir.as_deref().map(db_stamp);
+                let got = super::listener::count_now().map(|(a, n)| DotCount { access: a, count: n });
+                let after = dir.as_deref().map(db_stamp);
+                let finished = Instant::now();
+                last_read = Some(finished);
+                let wrote_self = got.is_some_and(|c| c.access.may_read()) && matches!((before, after), (Some(a), Some(b)) if a != b);
+                if let Some(c) = got {
+                    access = c.access;
+                    tell(c, Vec::new(), &mut last);
+                }
+                log_notice("dot", timer.read_done(got.is_some(), finished, wrote_self));
+            }
+        } else {
+            tell(DotCount { access, count: 0 }, Vec::new(), &mut last);
+            last_read = Some(Instant::now());
         }
-        log_notice("dot", timer.read_done(had_initial, finished, wrote_self));
+
         loop {
-            let msg = match timer.due(last_read) {
+            let next_deadline = if watch_arrivals() {
+                arrival_due
+            } else {
+                timer.due(last_read)
+            };
+            let msg = match next_deadline {
                 None => match rx.recv() {
                     Ok(m) => Some(m),
                     Err(_) => break,
@@ -200,8 +202,11 @@ pub fn start_with_arrivals(watch_arrivals: impl Fn() -> bool + Send + 'static, c
             match msg {
                 Some(Msg::Quit) => break,
                 Some(Msg::Set(c, ids)) => {
+                    access = c.access;
                     if let Some(ids) = ids {
-                        seen_ids = ids.into_iter().collect();
+                        if let Some(max_seen) = ids.into_iter().max() {
+                            last_max_id = last_max_id.max(max_seen);
+                        }
                         seeded = true;
                     }
                     tell(c, Vec::new(), &mut last);
@@ -209,16 +214,73 @@ pub fn start_with_arrivals(watch_arrivals: impl Fn() -> bool + Send + 'static, c
                     last_read = Some(now);
                     timer.panel_told(now, c.access.may_read() && c.count > 0);
                 }
-                Some(Msg::Hint(at)) => timer.hint(at),
-                Some(Msg::Pause(p)) => timer.set_paused(p, Instant::now()),
-                None => {
-                    let before = last;
-                    let (got, finished, wrote_self) = read(&mut last_read, &mut seen_ids, &mut seeded, false);
-                    let had_new = got.as_ref().is_some_and(|(_, a)| !a.is_empty());
-                    if let Some((c, arrived)) = got {
-                        tell(c, arrived, &mut last);
+                Some(Msg::Hint(at)) => {
+                    if watch_arrivals() {
+                        if !paused {
+                            let earliest = last_arrival_probe.map_or(at, |p| p + ARRIVAL_MIN_GAP);
+                            let target = (at + ARRIVAL_SETTLE).max(earliest);
+                            arrival_due = Some(arrival_due.map_or(target, |prev| prev.min(target)));
+                        }
+                    } else {
+                        timer.hint(at);
                     }
-                    log_notice("dot", timer.read_done(last != before || had_new, finished, wrote_self));
+                }
+                Some(Msg::Pause(p)) => {
+                    paused = p;
+                    if p {
+                        arrival_due = None;
+                    } else if watch_arrivals() && access.may_read() {
+                        // Silently sync max_id on panel close so anything seen in the panel never re-pops.
+                        if let Some(st) = super::db::status_now() {
+                            last_max_id = last_max_id.max(st.max_id);
+                            seeded = true;
+                            tell(DotCount { access, count: st.count }, Vec::new(), &mut last);
+                        }
+                    }
+                    timer.set_paused(p, Instant::now());
+                }
+                None => {
+                    if watch_arrivals() {
+                        arrival_due = None;
+                        if paused {
+                            continue;
+                        }
+                        let now = Instant::now();
+                        last_arrival_probe = Some(now);
+                        if !access.may_read() {
+                            access = super::listener::access_now();
+                        }
+                        if !access.may_read() {
+                            tell(DotCount { access, count: 0 }, Vec::new(), &mut last);
+                            continue;
+                        }
+                        if !seeded {
+                            if let Some(st) = super::db::status_now() {
+                                last_max_id = st.max_id;
+                                seeded = true;
+                                tell(DotCount { access, count: st.count }, Vec::new(), &mut last);
+                            }
+                            continue;
+                        }
+                        if let Some(poll) = super::db::poll_since(last_max_id) {
+                            last_max_id = last_max_id.max(poll.status.max_id);
+                            tell(DotCount { access, count: poll.status.count }, poll.arrived, &mut last);
+                        }
+                    } else {
+                        let before = last;
+                        let stamp_before = dir.as_deref().map(db_stamp);
+                        let got = super::listener::count_now().map(|(a, n)| DotCount { access: a, count: n });
+                        let stamp_after = dir.as_deref().map(db_stamp);
+                        let finished = Instant::now();
+                        last_read = Some(finished);
+                        let may_read = got.is_some_and(|c| c.access.may_read());
+                        let wrote_self = may_read && matches!((stamp_before, stamp_after), (Some(a), Some(b)) if a != b);
+                        if let Some(c) = got {
+                            access = c.access;
+                            tell(c, Vec::new(), &mut last);
+                        }
+                        log_notice("dot", timer.read_done(last != before, finished, wrote_self));
+                    }
                 }
             }
         }

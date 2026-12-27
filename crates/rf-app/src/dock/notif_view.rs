@@ -201,7 +201,7 @@ impl NotifView {
         self.mute_gen = self.mute_gen.wrapping_add(1);
         let mute_gen = self.mute_gen;
         cx.spawn(async move |this, cx| {
-            let muted = cx.background_executor().spawn(async { !rf_win::toasts::mute::banners_enabled() }).await;
+            let muted = cx.background_executor().spawn(async { !rf_win::toasts::mute::effective_banners_enabled() }).await;
             let _ = this.update(cx, |me, cx| {
                 if me.shown && me.mute_gen == mute_gen && !me.mute_busy {
                     me.muted = muted;
@@ -381,7 +381,7 @@ impl NotifView {
         }
     }
 
-    /// The mute button: Windows' own "Do not disturb" (banners and sounds off; the notifications still collect in the list).
+    /// The mute button: "Do not disturb" (banners and sounds off; the notifications still collect in the list).
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         if !self.live_now() || self.mute_busy {
             return;
@@ -389,19 +389,14 @@ impl NotifView {
         self.mute_busy = true;
         self.mute_gen = self.mute_gen.wrapping_add(1);
         let mute_gen = self.mute_gen;
-        let banners_on = self.muted;
-        if !banners_on {
+        let want_muted = !self.muted;
+        if want_muted {
             crate::toast_banners::dismiss_all(cx);
         }
         cx.spawn(async move |this, cx| {
             let muted = cx
                 .background_executor()
-                .spawn(async move {
-                    if !rf_win::toasts::mute::set_banners_enabled(banners_on) {
-                        log::warn!("notifications: the \"do not disturb\" value could not be changed");
-                    }
-                    !rf_win::toasts::mute::banners_enabled()
-                })
+                .spawn(async move { rf_win::toasts::mute::set_effective_muted(want_muted) })
                 .await;
             let _ = this.update(cx, |me, cx| {
                 if me.mute_gen == mute_gen {

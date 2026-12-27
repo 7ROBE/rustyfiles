@@ -419,15 +419,16 @@ fn has_visible_text(n: &UserNotification) -> bool {
     false
 }
 
-/// One-off full snapshot read on the calling worker thread (COM MTA). Used by `hint` in Shell mode
-/// to detect newly arrived notifications for native toast banners without keeping texts when idle.
-pub(super) fn read_now() -> Option<Snapshot> {
+/// Reads only Windows' current notification access status without touching `wpndatabase.db` or showing a prompt.
+pub(super) fn access_now() -> Access {
     if let Some(f) = fake_from_env() {
-        return Some(fake_snapshot(f, &fake_toasts(now_unix())));
+        return fake_snapshot(f, &[]).access;
     }
     init_mta();
-    let l = UserNotificationListener::Current().ok();
-    read(l.as_ref())
+    let Some(l) = UserNotificationListener::Current().ok() else {
+        return Access::Unavailable;
+    };
+    access_of(raw_access(&l))
 }
 
 /// The number of notifications in the list, for the bell's dot, read once on the calling thread (a worker; it starts COM as MTA).

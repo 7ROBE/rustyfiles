@@ -84,6 +84,7 @@ pub fn sync(cx: &mut App) {
     if !cx.has_global::<NotifState>() {
         return;
     }
+    crate::shell::live::sync_banners(cx);
     let on = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_own_notifications);
     let running = cx.global::<NotifState>().dot.is_some();
     if on == running {

@@ -1,6 +1,7 @@
 //! Native Fluent / HyperGlass toast notification banner stack for Shell mode (when Explorer is
-//! not running and Windows suppresses its own toast popups). Also renders legacy System Tray
-//! `NIF_INFO` balloon notifications through the same stack.
+//! replaced and rustyfiles suppresses Windows' `ShellExperienceHost` grey banners). Renders rich
+//! WinRT notifications (with inline/hero preview images, custom app logos, action buttons, and
+//! Windows' notification chime) plus legacy System Tray `NIF_INFO` balloons through one stack.
 //!
 //! ZERO-IDLE OVERHEAD: No window, timer, icon cache, or notification text exists in memory while
 //! the queue is empty. The popup window is created lazily on the first banner and destroyed as
@@ -10,18 +11,20 @@
 #[cfg(windows)]
 mod win {
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use gpui::*;
     use rf_core::desktop::geom::Rect;
     use rf_core::toast_banner::{
-        BANNER_WIDTH, BannerItem, BannerQueue, BannerSeverity, BannerSource, CARD_GAP, EDGE_MARGIN,
-        should_show_banner, stack_origin,
+        BANNER_WIDTH, BannerAction, BannerActionKind, BannerItem, BannerQueue, BannerSeverity, BannerSource,
+        CARD_GAP, EDGE_MARGIN, should_show_banner, stack_origin,
     };
     use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
     use rf_win::shellhost::ShellMode;
-    use rf_win::toasts::Toast;
+    use rf_win::toasts::activate::ActivationType;
+    use rf_win::toasts::db::RichToast;
     use rf_win::tray_wire::notify::BalloonKind;
 
     use crate::dock::tray_feed::TrayBalloon;
@@ -33,6 +36,10 @@ mod win {
 
     const TICK_MS: u64 = 50;
     const OVERFLOW_H: f32 = 30.0;
+    const HERO_H: f32 = 136.0;
+    const HERO_BLOCK_H: f32 = 144.0;
+    const ACTIONS_BLOCK_H: f32 = 38.0;
+    const MAX_LOCAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
     struct Host {
         window: Option<WindowHandle<ToastStackView>>,
@@ -51,22 +58,26 @@ mod win {
     /// Estimates the deterministic logical height of one banner card so the transparent host
     /// window fits snugly around the stack with zero clipping or dead hit space.
     fn card_height(item: &BannerItem) -> f32 {
-        if item.body.trim().is_empty() {
-            return 74.0;
-        }
-        let explicit_lines = item.body.lines().filter(|l| !l.trim().is_empty()).count();
-        let approx_wrapped: usize = item
-            .body
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.chars().count().div_ceil(42).max(1))
-            .sum();
-        let lines = explicit_lines.max(approx_wrapped).clamp(1, 3);
-        match lines {
-            1 => 92.0,
-            2 => 108.0,
-            _ => 124.0,
-        }
+        let base = if item.body.trim().is_empty() {
+            74.0
+        } else {
+            let explicit_lines = item.body.lines().filter(|l| !l.trim().is_empty()).count();
+            let approx_wrapped: usize = item
+                .body
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.chars().count().div_ceil(42).max(1))
+                .sum();
+            let lines = explicit_lines.max(approx_wrapped).clamp(1, 3);
+            match lines {
+                1 => 92.0,
+                2 => 108.0,
+                _ => 124.0,
+            }
+        };
+        let hero = if item.has_hero_image { HERO_BLOCK_H } else { 0.0 };
+        let actions = if !item.actions.is_empty() { ACTIONS_BLOCK_H } else { 0.0 };
+        base + hero + actions
     }
 
     fn stack_height(queue: &BannerQueue) -> f32 {
@@ -105,9 +116,32 @@ mod win {
         (phys, scale, mon)
     }
 
-    fn rgba_to_render_image(width: u32, height: u32, rgba: Vec<u8>) -> Option<Arc<RenderImage>> {
+    /// Converts straight RGBA bytes into a GPUI `RenderImage` (which expects BGRA byte order on Windows).
+    fn rgba_to_render_image(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Arc<RenderImage>> {
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
         let img = image::RgbaImage::from_raw(width, height, rgba)?;
         Some(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
+    }
+
+    /// Decodes a local toast image file (hero screenshot preview or `appLogoOverride`) off the UI thread,
+    /// downscaling cleanly within `(max_w, max_h)` and converting RGBA -> BGRA for GPUI.
+    fn load_local_image(path: &Path, max_w: u32, max_h: u32) -> Option<Arc<RenderImage>> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let decoded = image::load_from_memory(&bytes).ok()?;
+        let resized = if decoded.width() > max_w || decoded.height() > max_h {
+            decoded.resize(max_w, max_h, image::imageops::FilterType::Triangle)
+        } else {
+            decoded
+        };
+        let rgba = resized.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        rgba_to_render_image(w, h, rgba.into_raw())
     }
 
     fn load_winrt_app_icon(app_id: &str) -> Option<Arc<RenderImage>> {
@@ -119,33 +153,79 @@ mod win {
         crate::dock::icons::to_image(bgra)
     }
 
+    fn to_banner_action_kind(kind: ActivationType) -> BannerActionKind {
+        match kind {
+            ActivationType::Foreground => BannerActionKind::Foreground,
+            ActivationType::Protocol => BannerActionKind::Protocol,
+            ActivationType::Background => BannerActionKind::Background,
+            ActivationType::System => BannerActionKind::System,
+            ActivationType::Other => BannerActionKind::Other,
+        }
+    }
+
+    fn from_banner_action_kind(kind: BannerActionKind) -> ActivationType {
+        match kind {
+            BannerActionKind::Foreground => ActivationType::Foreground,
+            BannerActionKind::Protocol => ActivationType::Protocol,
+            BannerActionKind::Background => ActivationType::Background,
+            BannerActionKind::System => ActivationType::System,
+            BannerActionKind::Other => ActivationType::Other,
+        }
+    }
+
     fn in_shell_mode() -> bool {
         crate::shell::live::current() == Some(ShellMode::Shell)
     }
 
-    /// Pushes newly arrived WinRT notifications onto the native banner stack (Shell mode only,
-    /// respecting Windows Do Not Disturb, open Notification panel, and fullscreen games).
-    pub fn push_winrt(toasts: Vec<Toast>, cx: &mut App) {
+    #[derive(Default)]
+    struct MediaAssets {
+        icon: Option<Arc<RenderImage>>,
+        hero: Option<Arc<RenderImage>>,
+    }
+
+    /// Pushes newly arrived rich WinRT notifications onto the native banner stack (Shell mode only,
+    /// respecting rustyfiles Do Not Disturb, open Notification panel, and fullscreen games).
+    pub fn push_winrt(toasts: Vec<RichToast>, cx: &mut App) {
         if toasts.is_empty() || !in_shell_mode() || crate::dock::notif_state::is_panel_open(cx) {
             return;
         }
         cx.spawn(async move |cx| {
-            let (dnd_enabled, fullscreen) = cx
+            let (banners_on, fullscreen, checked) = cx
                 .background_executor()
-                .spawn(async {
-                    (
-                        rf_win::toasts::mute::banners_enabled(),
-                        rf_win::dock::fullscreen::foreground_is_fullscreen(),
-                    )
+                .spawn(async move {
+                    let banners_on = rf_win::toasts::mute::effective_banners_enabled();
+                    let fullscreen = rf_win::dock::fullscreen::foreground_is_fullscreen();
+                    // Check local image file existence off the UI thread (AGENTS.md: no disk I/O on UI thread).
+                    let checked: Vec<(RichToast, Option<PathBuf>, Option<PathBuf>)> = toasts
+                        .into_iter()
+                        .map(|mut t| {
+                            let hero = t.hero_image.take().filter(|p| p.is_file());
+                            let logo = t.app_logo.take().filter(|p| p.is_file());
+                            (t, logo, hero)
+                        })
+                        .collect();
+                    (banners_on, fullscreen, checked)
                 })
                 .await;
+            let play_sound = checked.iter().any(|(t, _, _)| !t.silent);
+            let mut prepared: Vec<(BannerItem, Option<PathBuf>, Option<PathBuf>)> = Vec::with_capacity(checked.len());
+            let mut shown_any = false;
             let _ = cx.update(|cx| {
                 let panel_open = crate::dock::notif_state::is_panel_open(cx);
-                if !should_show_banner(in_shell_mode(), dnd_enabled, panel_open, fullscreen, true) {
+                if !should_show_banner(in_shell_mode(), banners_on, panel_open, fullscreen, true) {
                     return;
                 }
-                for toast in toasts {
+                for (toast, logo_path, hero_path) in checked {
                     let body = rf_win::toasts::clamp_text(&toast.body, 3, 220);
+                    let actions: Vec<BannerAction> = toast
+                        .actions
+                        .into_iter()
+                        .map(|a| BannerAction {
+                            label: a.content,
+                            arguments: a.arguments,
+                            kind: to_banner_action_kind(a.activation_type),
+                        })
+                        .collect();
                     let item = BannerItem::new(
                         format!("rt:{}", toast.id),
                         if toast.app.trim().is_empty() { t!("Bildirimler").to_string() } else { toast.app },
@@ -154,10 +234,24 @@ mod win {
                         BannerSeverity::Normal,
                         BannerSource::WinRt { toast_id: toast.id, app_id: toast.app_id },
                         true,
-                    );
-                    push_item(item, None, cx);
+                    )
+                    .with_hero_image(hero_path.is_some())
+                    .with_actions(actions)
+                    .with_long_duration(toast.long_duration);
+                    prepared.push((item, logo_path, hero_path));
+                }
+                for (item, logo_path, hero_path) in prepared {
+                    push_item(item, MediaAssets::default(), logo_path, hero_path, cx);
+                    shown_any = true;
                 }
             });
+            if shown_any && play_sound {
+                cx.background_executor()
+                    .spawn(async {
+                        rf_win::toasts::mute::play_notification_sound();
+                    })
+                    .detach();
+            }
         })
         .detach();
     }
@@ -168,19 +262,21 @@ mod win {
             return;
         }
         let respect_quiet = balloon.respect_quiet_time;
+        let play_sound = !balloon.no_sound;
         cx.spawn(async move |cx| {
-            let (dnd_enabled, fullscreen) = cx
+            let (banners_on, fullscreen) = cx
                 .background_executor()
                 .spawn(async {
                     (
-                        rf_win::toasts::mute::banners_enabled(),
+                        rf_win::toasts::mute::effective_banners_enabled(),
                         rf_win::dock::fullscreen::foreground_is_fullscreen(),
                     )
                 })
                 .await;
+            let mut shown = false;
             let _ = cx.update(|cx| {
                 let panel_open = crate::dock::notif_state::is_panel_open(cx);
-                if !should_show_banner(in_shell_mode(), dnd_enabled, panel_open, fullscreen, respect_quiet) {
+                if !should_show_banner(in_shell_mode(), banners_on, panel_open, fullscreen, respect_quiet) {
                     return;
                 }
                 let severity = match balloon.kind {
@@ -209,26 +305,40 @@ mod win {
                     BannerSource::TrayBalloon { owner_hwnd: balloon.owner_hwnd, icon_id: balloon.icon_id },
                     respect_quiet,
                 );
-                push_item(item, icon, cx);
+                push_item(item, MediaAssets { icon, hero: None }, None, None, cx);
+                shown = true;
             });
+            if shown && play_sound {
+                cx.background_executor()
+                    .spawn(async {
+                        rf_win::toasts::mute::play_notification_sound();
+                    })
+                    .detach();
+            }
         })
         .detach();
     }
 
     /// Opens a standalone visual QA preview (`rustyfiles.exe --toast-preview`) with sample
-    /// WinRT + Tray Balloon banners so users/agents can inspect the native banner stack directly.
+    /// rich Fluent + Tray Balloon banners so users/agents can inspect the native banner stack directly.
     pub fn open_preview(cx: &mut App) {
         host(cx).preview_standalone = true;
         push_item(
             BannerItem::new(
                 "preview:1",
                 "rustyfiles",
-                "Native Toast Banners Active",
-                "Windows notifications and legacy tray balloons now render natively in Fluent style without Explorer.",
+                "Native Fluent Toast Banners Active",
+                "Windows notifications and legacy tray balloons now replace Windows' old grey banners natively.",
                 BannerSeverity::Normal,
                 BannerSource::Preview,
                 false,
-            ),
+            )
+            .with_actions(vec![
+                BannerAction { label: "Open".into(), arguments: String::new(), kind: BannerActionKind::Foreground },
+                BannerAction { label: "Settings".into(), arguments: String::new(), kind: BannerActionKind::Foreground },
+            ]),
+            MediaAssets::default(),
+            None,
             None,
             cx,
         );
@@ -242,6 +352,8 @@ mod win {
                 BannerSource::Preview,
                 false,
             ),
+            MediaAssets::default(),
+            None,
             None,
             cx,
         );
@@ -271,10 +383,16 @@ mod win {
         dismiss_all(cx);
     }
 
-    fn push_item(item: BannerItem, icon: Option<Arc<RenderImage>>, cx: &mut App) {
+    fn push_item(
+        item: BannerItem,
+        media: MediaAssets,
+        logo_path: Option<PathBuf>,
+        hero_path: Option<PathBuf>,
+        cx: &mut App,
+    ) {
         if let Some(w) = host(cx).window {
             let ok = w.update(cx, |view, window, cx| {
-                view.push(item.clone(), icon.clone(), window, cx);
+                view.push(item.clone(), media.icon.clone(), media.hero.clone(), logo_path.clone(), hero_path.clone(), window, cx);
             });
             if ok.is_ok() {
                 return;
@@ -317,10 +435,11 @@ mod win {
         };
 
         let first_item = item;
-        let first_icon = icon;
+        let first_icon = media.icon;
+        let first_hero = media.hero;
         let opened = cx.open_window_sync(opts, move |window, cx| {
             let hwnd = crate::look::window::hwnd_of(window);
-            cx.new(|cx| ToastStackView::new(hwnd, first_item, first_icon, cx))
+            cx.new(|cx| ToastStackView::new(hwnd, first_item, first_icon, first_hero, logo_path, hero_path, cx))
         });
 
         match opened {
@@ -349,23 +468,38 @@ mod win {
         hwnd: isize,
         queue: BannerQueue,
         icons: HashMap<String, Arc<RenderImage>>,
+        heroes: HashMap<String, Arc<RenderImage>>,
         hovered: bool,
         last_tick: Instant,
         _tick_task: Task<()>,
     }
 
     impl ToastStackView {
-        fn new(hwnd: isize, first: BannerItem, icon: Option<Arc<RenderImage>>, cx: &mut Context<Self>) -> Self {
+        fn new(
+            hwnd: isize,
+            first: BannerItem,
+            icon: Option<Arc<RenderImage>>,
+            hero: Option<Arc<RenderImage>>,
+            logo_path: Option<PathBuf>,
+            hero_path: Option<PathBuf>,
+            cx: &mut Context<Self>,
+        ) -> Self {
             let mut queue = BannerQueue::new();
             let mut icons = HashMap::new();
+            let mut heroes = HashMap::new();
+            let key = first.key.clone();
             if let Some(img) = icon {
-                icons.insert(first.key.clone(), img);
+                icons.insert(key.clone(), img);
             }
-            let key_for_icon = first.key.clone();
+            if let Some(img) = hero {
+                heroes.insert(key.clone(), img);
+            }
             let app_id_for_icon = match &first.source {
                 BannerSource::WinRt { app_id, .. } if !app_id.is_empty() => Some(app_id.clone()),
                 _ => None,
             };
+            let need_icon = !icons.contains_key(&key);
+            let need_hero = !heroes.contains_key(&key) && hero_path.is_some();
             queue.push(first);
 
             let tick_task = cx.spawn(async move |this, cx| {
@@ -380,6 +514,7 @@ mod win {
                             if !expired.is_empty() {
                                 for k in &expired {
                                     v.icons.remove(k);
+                                    v.heroes.remove(k);
                                 }
                                 if v.queue.is_empty() {
                                     cx.defer(dismiss_all);
@@ -401,12 +536,20 @@ mod win {
                 hwnd,
                 queue,
                 icons,
+                heroes,
                 hovered: false,
                 last_tick: Instant::now(),
                 _tick_task: tick_task,
             };
-            if let Some(app_id) = app_id_for_icon {
-                this.fetch_app_icon(key_for_icon, app_id, cx);
+            if need_icon {
+                if let Some(lp) = logo_path {
+                    this.fetch_local_logo(key.clone(), lp, app_id_for_icon, cx);
+                } else if let Some(aid) = app_id_for_icon {
+                    this.fetch_app_icon(key.clone(), aid, cx);
+                }
+            }
+            if need_hero && let Some(hp) = hero_path {
+                this.fetch_hero_image(key, hp, cx);
             }
             this
         }
@@ -426,7 +569,53 @@ mod win {
             .detach();
         }
 
-        fn push(&mut self, item: BannerItem, icon: Option<Arc<RenderImage>>, window: &mut Window, cx: &mut Context<Self>) {
+        fn fetch_local_logo(&self, key: String, path: PathBuf, fallback_app_id: Option<String>, cx: &mut Context<Self>) {
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        load_local_image(&path, 96, 96)
+                            .or_else(|| fallback_app_id.as_deref().and_then(load_winrt_app_icon))
+                    })
+                    .await;
+                if let Some(img) = loaded {
+                    let _ = this.update(cx, |v, cx| {
+                        if v.queue.items().iter().any(|i| i.key == key) {
+                            v.icons.insert(key, img);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+
+        fn fetch_hero_image(&self, key: String, path: PathBuf, cx: &mut Context<Self>) {
+            cx.spawn(async move |this, cx| {
+                let loaded = cx.background_executor().spawn(async move { load_local_image(&path, 680, 320) }).await;
+                if let Some(img) = loaded {
+                    let _ = this.update(cx, |v, cx| {
+                        if v.queue.items().iter().any(|i| i.key == key) {
+                            v.heroes.insert(key, img);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn push(
+            &mut self,
+            item: BannerItem,
+            icon: Option<Arc<RenderImage>>,
+            hero: Option<Arc<RenderImage>>,
+            logo_path: Option<PathBuf>,
+            hero_path: Option<PathBuf>,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
             let key = item.key.clone();
             let app_id = match &item.source {
                 BannerSource::WinRt { app_id, .. } if !app_id.is_empty() => Some(app_id.clone()),
@@ -437,11 +626,19 @@ mod win {
             }
             if let Some(img) = icon {
                 self.icons.insert(key.clone(), img);
+            } else if let Some(lp) = logo_path {
+                self.fetch_local_logo(key.clone(), lp, app_id, cx);
             } else if let Some(aid) = app_id {
-                self.fetch_app_icon(key, aid, cx);
+                self.fetch_app_icon(key.clone(), aid, cx);
             }
-            // Drop any icons for banners evicted by the 3-card cap.
+            if let Some(img) = hero {
+                self.heroes.insert(key.clone(), img);
+            } else if let Some(hp) = hero_path {
+                self.fetch_hero_image(key, hp, cx);
+            }
+            // Drop cached images for banners evicted by the 3-card cap.
             self.icons.retain(|k, _| self.queue.items().iter().any(|i| i.key == *k));
+            self.heroes.retain(|k, _| self.queue.items().iter().any(|i| i.key == *k));
             let h = stack_height(&self.queue).max(74.0);
             window.resize(size(px(BANNER_WIDTH), px(h)));
             self.relayout(cx);
@@ -451,6 +648,7 @@ mod win {
         fn dismiss_one(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
             self.queue.dismiss(key);
             self.icons.remove(key);
+            self.heroes.remove(key);
             if self.queue.is_empty() {
                 cx.defer(dismiss_all);
                 return;
@@ -489,6 +687,30 @@ mod win {
             self.dismiss_one(key, window, cx);
         }
 
+        fn invoke_action(
+            &mut self,
+            key: &str,
+            source: BannerSource,
+            action: BannerAction,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            if let BannerSource::WinRt { toast_id, app_id } = source {
+                let act_type = from_banner_action_kind(action.kind);
+                let args = action.arguments;
+                cx.background_executor()
+                    .spawn(async move {
+                        let ran = rf_win::toasts::activate::activate_toast_action(&app_id, &args, act_type);
+                        if !ran {
+                            let _ = rf_win::toasts::activate::activate_toast(toast_id, &app_id);
+                        }
+                        rf_win::toasts::listener::remove_one(toast_id);
+                    })
+                    .detach();
+            }
+            self.dismiss_one(key, window, cx);
+        }
+
         fn relayout(&self, cx: &mut Context<Self>) {
             let h = stack_height(&self.queue).max(74.0);
             let rtl = crate::i18n::active().is_rtl();
@@ -519,14 +741,17 @@ mod win {
             let card_bg = if black {
                 hsla(0.0, 0.0, 0.06, 0.98)
             } else if dark {
-                hsla(0.0, 0.0, 0.11, 0.92)
+                hsla(0.0, 0.0, 0.11, 0.94)
             } else {
-                hsla(0.0, 0.0, 0.98, 0.94)
+                hsla(0.0, 0.0, 0.98, 0.95)
             };
             let card_border = if dark { hsla(0.0, 0.0, 1.0, 0.15) } else { hsla(0.0, 0.0, 0.0, 0.12) };
-            let card_hover = if dark { hsla(0.0, 0.0, 0.15, 0.95) } else { hsla(0.0, 0.0, 1.0, 0.98) };
+            let card_hover = if dark { hsla(0.0, 0.0, 0.15, 0.96) } else { hsla(0.0, 0.0, 1.0, 0.98) };
             let icon_well = if dark { hsla(0.0, 0.0, 1.0, 0.08) } else { hsla(0.0, 0.0, 0.0, 0.06) };
+            let hero_well = if dark { hsla(0.0, 0.0, 0.05, 0.90) } else { hsla(0.0, 0.0, 0.0, 0.06) };
             let close_hover = if dark { hsla(0.0, 0.0, 1.0, 0.12) } else { hsla(0.0, 0.0, 0.0, 0.08) };
+            let action_bg = if dark { hsla(0.0, 0.0, 1.0, 0.09) } else { hsla(0.0, 0.0, 0.0, 0.06) };
+            let action_hover = if dark { hsla(0.0, 0.0, 1.0, 0.16) } else { hsla(0.0, 0.0, 0.0, 0.11) };
             let track_bg = if dark { hsla(0.0, 0.0, 1.0, 0.08) } else { hsla(0.0, 0.0, 0.0, 0.07) };
 
             let overflow = self.queue.overflow();
@@ -540,12 +765,18 @@ mod win {
                 let key_close = item.key.clone();
                 let key_rclick = item.key.clone();
                 let source = item.source.clone();
+                let source_for_actions = item.source.clone();
                 let icon_img = self.icons.get(&item.key).cloned();
+                let hero_img = self.heroes.get(&item.key).cloned();
                 let has_body = !item.body.trim().is_empty();
+                let has_hero = item.has_hero_image;
+                let has_actions = !item.actions.is_empty();
+                let actions_list = item.actions.clone();
+                let key_for_actions = item.key.clone();
                 let bar_color = if hovered { Hsla { a: 0.45, ..accent } } else { Hsla { a: 0.85, ..accent } };
 
                 let icon_el: AnyElement = match icon_img {
-                    Some(im) => img(im).size(px(22.0)).object_fit(ObjectFit::Contain).into_any_element(),
+                    Some(im) => img(im).size(px(24.0)).rounded(px(5.0)).object_fit(ObjectFit::Contain).into_any_element(),
                     None => Icon::new(fallback_icon).size(px(16.0)).text_color(accent).into_any_element(),
                 };
 
@@ -567,6 +798,7 @@ mod win {
                         cx.stop_propagation();
                         this.dismiss_one(&key_rclick, window, cx);
                     }))
+                    // Top content row (accent pill + app icon + header/title/body)
                     .child(
                         h_flex()
                             .flex_1()
@@ -582,7 +814,7 @@ mod win {
                                     .h_full()
                                     .pl(px(10.0))
                                     .pr(px(11.0))
-                                    .py(px(10.0))
+                                    .py(px(9.0))
                                     .gap(px(10.0))
                                     .items_start()
                                     .child(
@@ -602,7 +834,6 @@ mod win {
                                             .flex_1()
                                             .min_w_0()
                                             .gap(px(2.0))
-                                            // Header: app name + timestamp + dismiss button
                                             .child(
                                                 h_flex()
                                                     .w_full()
@@ -648,7 +879,6 @@ mod win {
                                                             .child(Icon::new(L::X).size(px(12.0)).text_color(p.text_secondary)),
                                                     ),
                                             )
-                                            // Title
                                             .child(
                                                 div()
                                                     .w_full()
@@ -658,7 +888,6 @@ mod win {
                                                     .truncate()
                                                     .child(item.title.clone()),
                                             )
-                                            // Body (up to 3 lines)
                                             .when(has_body, |d| {
                                                 d.child(
                                                     div()
@@ -673,6 +902,69 @@ mod win {
                                     ),
                             ),
                     )
+                    // Optional hero / inline preview image (e.g. HyperSnip screenshot preview)
+                    .when(has_hero, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .px(px(11.0))
+                                .pb(px(8.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(HERO_H))
+                                        .rounded(px(8.0))
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(card_border)
+                                        .bg(hero_well)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when_some(hero_img, |slot, im| {
+                                            slot.child(img(im).size_full().object_fit(ObjectFit::Contain))
+                                        }),
+                                ),
+                        )
+                    })
+                    // Optional inline action buttons row (up to 2 crisp Fluent pills)
+                    .when(has_actions, |d| {
+                        d.child(
+                            h_flex()
+                                .w_full()
+                                .px(px(11.0))
+                                .pb(px(8.0))
+                                .gap(px(8.0))
+                                .children(actions_list.into_iter().enumerate().map(|(ai, act)| {
+                                    let label = act.label.clone();
+                                    let k = key_for_actions.clone();
+                                    let src = source_for_actions.clone();
+                                    div()
+                                        .id(("toast-action", ix * 4 + ai))
+                                        .flex_1()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(card_border)
+                                        .bg(action_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(action_hover))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.invoke_action(&k, src.clone(), act.clone(), window, cx);
+                                        }))
+                                        .child(div().truncate().child(label))
+                                })),
+                        )
+                    })
                     // Thin inset auto-dismiss progress pill along the bottom edge
                     .child(
                         div()
@@ -743,20 +1035,37 @@ mod win {
 
     #[cfg(test)]
     mod tests {
-        use super::{BannerItem, BannerQueue, BannerSeverity, BannerSource, CARD_GAP, card_height, stack_height};
+        use super::{
+            ACTIONS_BLOCK_H, BannerAction, BannerActionKind, BannerItem, BannerQueue, BannerSeverity, BannerSource,
+            CARD_GAP, HERO_BLOCK_H, card_height, stack_height,
+        };
 
         #[test]
-        fn card_and_stack_heights_grow_deterministically_with_content_and_overflow() {
+        fn card_and_stack_heights_grow_deterministically_with_content_hero_and_actions() {
             let mut q = BannerQueue::new();
             let short = BannerItem::new("1", "App", "Hi", "", BannerSeverity::Normal, BannerSource::Preview, true);
             assert_eq!(card_height(&short), 74.0);
             q.push(short);
             assert_eq!(stack_height(&q), 74.0);
 
-            let multi = BannerItem::new("2", "App", "Title", "Line 1\nLine 2\nLine 3", BannerSeverity::Warning, BannerSource::Preview, true);
-            assert_eq!(card_height(&multi), 124.0);
-            q.push(multi);
-            assert_eq!(stack_height(&q), 74.0 + CARD_GAP + 124.0);
+            let rich = BannerItem::new(
+                "2",
+                "HyperSnip",
+                "Copied",
+                "1920x1080\nClick to edit",
+                BannerSeverity::Normal,
+                BannerSource::Preview,
+                true,
+            )
+            .with_hero_image(true)
+            .with_actions(vec![BannerAction {
+                label: "Edit".into(),
+                arguments: "edit".into(),
+                kind: BannerActionKind::Foreground,
+            }]);
+            assert_eq!(card_height(&rich), 108.0 + HERO_BLOCK_H + ACTIONS_BLOCK_H);
+            q.push(rich);
+            assert_eq!(stack_height(&q), 74.0 + CARD_GAP + 108.0 + HERO_BLOCK_H + ACTIONS_BLOCK_H);
         }
     }
 }

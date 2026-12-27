@@ -20,6 +20,24 @@ pub enum BannerSeverity {
     Error,
 }
 
+/// How a toast action button activates when clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BannerActionKind {
+    Foreground,
+    Protocol,
+    Background,
+    System,
+    Other,
+}
+
+/// One inline action button shown along the bottom of a banner card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BannerAction {
+    pub label: String,
+    pub arguments: String,
+    pub kind: BannerActionKind,
+}
+
 /// Where a banner originated so clicks can activate the right target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BannerSource {
@@ -39,6 +57,9 @@ pub struct BannerItem {
     pub severity: BannerSeverity,
     pub source: BannerSource,
     pub respect_quiet_time: bool,
+    pub has_hero_image: bool,
+    pub actions: Vec<BannerAction>,
+    pub long_duration: bool,
     pub duration_ms: u64,
     pub remaining_ms: u64,
 }
@@ -55,7 +76,7 @@ impl BannerItem {
     ) -> Self {
         let title = title.into();
         let body = body.into();
-        let duration_ms = duration_for(&title, &body, severity);
+        let duration_ms = duration_for(&title, &body, severity, false);
         Self {
             key: key.into(),
             app: app.into(),
@@ -64,9 +85,29 @@ impl BannerItem {
             severity,
             source,
             respect_quiet_time,
+            has_hero_image: false,
+            actions: Vec::new(),
+            long_duration: false,
             duration_ms,
             remaining_ms: duration_ms,
         }
+    }
+
+    pub fn with_hero_image(mut self, has_hero_image: bool) -> Self {
+        self.has_hero_image = has_hero_image;
+        self
+    }
+
+    pub fn with_actions(mut self, actions: Vec<BannerAction>) -> Self {
+        self.actions = actions;
+        self
+    }
+
+    pub fn with_long_duration(mut self, long_duration: bool) -> Self {
+        self.long_duration = long_duration;
+        self.duration_ms = duration_for(&self.title, &self.body, self.severity, long_duration);
+        self.remaining_ms = self.duration_ms;
+        self
     }
 
     /// Fraction of lifetime remaining (`1.0` fresh -> `0.0` expired).
@@ -78,8 +119,11 @@ impl BannerItem {
     }
 }
 
-/// Computes an ergonomic auto-dismiss duration based on content length and severity.
-pub fn duration_for(title: &str, body: &str, severity: BannerSeverity) -> u64 {
+/// Computes an ergonomic auto-dismiss duration based on content length, severity, and toast duration flag.
+pub fn duration_for(title: &str, body: &str, severity: BannerSeverity, long_duration: bool) -> u64 {
+    if long_duration {
+        return 15_000;
+    }
     match severity {
         BannerSeverity::Error | BannerSeverity::Warning => 9_000,
         BannerSeverity::Normal | BannerSeverity::Info => {

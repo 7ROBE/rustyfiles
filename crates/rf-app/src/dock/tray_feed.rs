@@ -753,6 +753,7 @@ pub struct TrayBalloon {
     pub title: String,
     pub text: String,
     pub kind: rf_win::tray_wire::notify::BalloonKind,
+    pub no_sound: bool,
     pub respect_quiet_time: bool,
     pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
 }
@@ -802,6 +803,7 @@ fn emit_new_balloons(snap: &Snapshot, max_seq: &mut u64, initial: bool) {
                 title: b.title.clone(),
                 text: b.text.clone(),
                 kind: b.kind,
+                no_sound: b.no_sound,
                 respect_quiet_time: b.respect_quiet_time,
                 icon_rgba,
             });

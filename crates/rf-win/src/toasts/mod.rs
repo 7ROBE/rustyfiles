@@ -30,6 +30,7 @@
 //! calls are [`listener`] and [`hint`]; the clock conversions at the end of this file.
 
 pub mod activate;
+pub mod db;
 pub mod hint;
 pub mod listener;
 pub mod mute;
@@ -777,6 +778,7 @@ mod tests {
             ("listener.rs", include_str!("listener.rs")),
             ("hint.rs", include_str!("hint.rs")),
             ("activate.rs", include_str!("activate.rs")),
+            ("db.rs", include_str!("db.rs")),
         ] {
             let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
             // (built from two halves so that this test does not contain the name itself)
