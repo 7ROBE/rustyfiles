@@ -12,10 +12,9 @@ use velopack::sources::{GithubSource, UpdateSource};
 use velopack::{VelopackAsset, VelopackAssetFeed};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
-/// Where the nightly builds are published. A repository of their own: an installed copy reads only the ten newest releases of
-/// [`REPO`], so a build a day there would push the stable release out of that list (and be announced everywhere a release is).
-const NIGHTLY_REPO: &str = "https://github.com/gelenmedya/rustyfiles-nightly";
+pub const REPO: &str = "https://github.com/7ROBE/rustyfiles";
+/// Independent fork release feed: Nightly/beta builds are also checked on [`REPO`] so upstream releases never overwrite this fork.
+const NIGHTLY_REPO: &str = "https://github.com/7ROBE/rustyfiles";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
@@ -427,7 +426,8 @@ fn manager() -> Option<UpdateManager> {
     // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
     let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
     let prereleases = channel != crate::settings::UpdateChannel::Stable;
-    let nightly = (channel == crate::settings::UpdateChannel::Nightly).then(|| GithubSource::new(NIGHTLY_REPO, None, true));
+    let nightly = (channel == crate::settings::UpdateChannel::Nightly && NIGHTLY_REPO != REPO)
+        .then(|| GithubSource::new(NIGHTLY_REPO, None, true));
     UpdateManager::new(ChannelSource { inner: GithubSource::new(REPO, None, prereleases), nightly, channel }, None, None).ok()
 }
 
