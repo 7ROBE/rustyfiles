@@ -184,6 +184,10 @@ pub fn toggle_calendar(cx: &mut App) -> bool {
 
 /// Win+X: the Start button's menu of system tools on the dock in use, as a right click on the logo opens it. False when no Dock runs.
 pub fn open_system_menu(cx: &mut App) -> bool {
+    if sys_menu::is_open(cx) {
+        sys_menu::close(rf_win::dock::panel::CloseCause::Button, cx);
+        return true;
+    }
     let Some((mon, glass)) = host::active_left_glass(cx) else { return false };
     sys_menu::open(mon, glass, cx);
     true

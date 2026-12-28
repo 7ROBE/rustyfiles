@@ -641,6 +641,20 @@ impl MenuView {
                     self.finish_chosen(cx);
                     return;
                 }
+                // Bare `control.exe` invokes `::{26EE0668-...}` through Folder\shell\open, which
+                // bounces back to rustyfiles in Shell mode instead of opening Control Panel. Use
+                // Explorer's own `opennewwindow` verb directly for the explicit Control Panel row.
+                if file.eq_ignore_ascii_case("control.exe") {
+                    rf_win::look::win::allow_any_foreground();
+                    std::thread::spawn(|| {
+                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+                        if !rf_win::default_fm::open_place_in_explorer("::{26EE0668-A00A-44D7-9371-BEB064C98683}") {
+                            let _ = rf_win::openrules::open(std::path::Path::new("control.exe"));
+                        }
+                    });
+                    self.finish_chosen(cx);
+                    return;
+                }
                 Self::open_in_shell(PathBuf::from(file));
                 self.finish_chosen(cx);
             }

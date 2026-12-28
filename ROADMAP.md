@@ -91,7 +91,45 @@ This fork started from upstream `gelenmedya/rustyfiles` (`54183c4d4`) and is mai
 
 ---
 
-## Backlog — Beyond 100% Shell & Explorer Parity (Evaluated After Milestone 7)
-- Deeper Startup Manager & Windows Services Manager UI *(Task Manager is already covered by the HyperTask add-on)*
-- Native Rust Settings / Control Panel applets (Apps, Display/Color, Storage, Power Plans)
+## Phase 2 — Full Pure-Rust HyperGlass Windows Desktop Environment (Milestones 8–11)
+
+With **100% File Explorer & Shell Parity** achieved in Milestones 1–7 (~97–98% of `explorer.exe` + Windows shell hosts, ~58–62% of the entire Windows Desktop Experience out of the ~82–85% OS-replaceable ceiling), Phase 2 replaces the remaining user-mode Windows Desktop Environment pieces with native, zero-idle, themeable **Rust + HyperGlass** surfaces. Every feature keeps the **User Choice in Settings** rule (ours vs Windows' built-in).
+
+> **OS-Locked Ceiling (~15–18%, intentionally out of scope for any user-mode shell):** `dwm.exe` compositor, `consent.exe` UAC Secure Desktop (PPL), `LogonUI.exe` Lock/Login/`Ctrl+Alt+Del` screens, and Windows Defender core (`SecHealthUI`).
+
+### Milestone 8 — Final 3% Shell & Explorer Polish + Native HyperGlass System Dialogs *(Closest-First)*
+- [ ] **Desktop `Alt+F4` HyperGlass Power Dialog:** Native fluent/HyperGlass Shut Down / Restart / Sleep / Hibernate / Sign out / Switch User dialog when pressing `Alt+F4` on the Desktop Cover (with Settings toggle & remembered last action).
+- [ ] **Dedicated Hardware Volume / Brightness / Media Key OSD:** Optional crisp HyperGlass corner/top OSD pill when pressing keyboard volume, mute, brightness, or media keys (beyond HyperIsland), with Settings choice (HyperGlass OSD / HyperIsland / Windows).
+- [ ] **Native HyperGlass "Open With" App Picker (`--open-with`):** Replace Windows' `OpenWith.exe` chooser with a fast, searchable HyperGlass picker showing recommended apps, installed apps, Browse `.exe`, and **"Always" / "Just once"** per-extension association (`HKCU`), toggleable in Settings.
+- [ ] **Native Drive Dialogs (`Format Drive` & `Map / Disconnect Network Drive`):** Pure-Rust HyperGlass Format Drive (NTFS/exFAT/FAT32/ReFS label, allocation size, quick format via `rf-elevate` / `format.com` or FMIFS) and Map/Disconnect SMB Network Drive (`WNetAddConnection2W` / `WNetCancelConnection2W` with credentials & reconnect-at-sign-in) dialogs right from This PC / Drive context menus.
+- [ ] **`ITaskbarList3` Taskbar Thumbnail Toolbar Buttons & Quick System Utilities:** Support app-provided hover-preview action buttons (Play/Pause/Next) on Dock hover previews, plus native HyperGlass **About Windows (`winver`)** & **Environment Variables Editor** dialogs.
+
+### Milestone 9 — Native HyperGlass Windows Settings Hub (`--sys-settings`)
+Pure-Rust, zero-WebView replacements for everyday `ms-settings:` & `.cpl` pages (accessible from Start, `Win+X`, `Win+I` optional toggle, and Control Centre detail links — with a Settings switch to choose **RustyFiles System Settings** vs **Windows Settings / Classic Control Panel** per category or globally):
+- [ ] **Display & Monitors:** Resolution, refresh rate (`60–360Hz`), DPI scaling, orientation, interactive multi-monitor drag-arrangement, primary display, HDR toggle, and Night Light schedule (`ChangeDisplaySettingsExW` / `SetDisplayConfig`).
+- [ ] **Sound & Audio Devices:** Output/input device switching, default communication device, microphone gain & mute, sample-rate/format info, and full per-app Volume Mixer (`IMMDeviceEnumerator` / `IAudioSessionManager2`).
+- [ ] **Installed Apps & Uninstaller:** Unified fast search list of Win32/MSI (`HKLM`/`HKCU` `Uninstall`) and MSIX/Store (`PackageManager`) apps with sizes, install dates, repair/modify/uninstall, and clean leftover check.
+- [ ] **Storage & Disk Cleanup:** Per-drive visual usage breakdown (System, Apps, Temp, Downloads, Recycle Bin), one-click temp/cache cleanup, and per-drive Recycle Bin max-size limits.
+- [ ] **Network & Adapters:** Wi-Fi saved profiles & passwords, Ethernet/Wi-Fi IPv4/IPv6 + DNS switcher (DHCP / Cloudflare / Google / Quad9 / Custom), Proxy settings, and VPN connect/disconnect.
+- [ ] **Power Plans, Default Apps & Personalization:** Switch/edit Windows Power Plans & screen/sleep timers (`powrprof`), Default Apps & file-extension associations, Date/Time/Timezone, and Personalization (accent, themes, cursors, fonts).
+
+### Milestone 10 — System Administration Applets *(Alongside HyperTask Add-on)*
+- [ ] **Native HyperGlass Services Manager (`services.msc` replacement):** Searchable Windows Services list via Win32 SCM (`OpenSCManagerW` / `EnumServicesStatusExW`) with live status, Start / Stop / Restart / Pause, Startup Type (`Automatic` / `Delayed` / `Manual` / `Disabled`), dependency tree, and `rf-elevate` admin support.
+- [ ] **Full Startup & Scheduled Tasks Manager:** Unified view of Registry `Run`/`RunOnce`, Startup folders, Scheduled Tasks (Task Scheduler COM), and shell-startup impact with one-click enable/disable/delay.
+- [ ] **Disk & Partition Viewer + Device Manager Viewer:** Read-only & safe management views for physical disks, partitions, drive letters, SMART health, PCI/USB/HID hardware tree (`SetupDiGetClassDevsW` / `CM_Get_DevNode_Status`), and driver versions.
+- [ ] **Fast Native Event Log Viewer:** Instant filtered reader for System / Application / Security crash & error logs (`EvtQuery`) — 10× faster than `eventvwr.msc`.
+
+### Milestone 11 — Native HyperGlass Companion Apps *(All Optional & Zero-Idle)*
+Every app launches lazily on demand as a lightweight mode of RustyFiles (or opt-in default file association in Settings), sharing HyperGlass theming and zero idle RAM:
+- [ ] **HyperGlass Notepad / Quick Code Editor:** Tabbed UTF-8/UTF-16 text editor with instant large-file open, search/replace, line numbers, basic syntax highlighting, and unsaved-tab recovery.
+- [ ] **HyperGlass Calculator:** Standard, Scientific, Programmer (HEX/DEC/OCT/BIN + bitwise), and Unit/Currency converter with calculation history.
+- [ ] **HyperGlass Image Viewer & Quick Editor:** Full-window hardware-accelerated photo viewer (zoom/pan, EXIF, folder filmstrip, rotate/crop/convert/annotate powered by the Snipping Tool + `rf-convert` engines).
+- [ ] **HyperGlass Clock:** World clocks, Stopwatch, Countdown Timers (with native Toast alerts), Focus Sessions, and Alarms.
+- [ ] **HyperGlass Media Player:** Lightweight audio/video playback with waveform/scrubbing, playlist queue, and HyperIsland integration.
+
+---
+
+## Optional Niche Backlog
 - Legacy `comdlg32` (`GetOpenFileNameW` / `GetSaveFileNameW`) optional hook for pre-Vista 32-bit apps
+- Widgets Board (`Win+W`) / custom HyperGlass desktop widgets (System Monitor, Notes, Weather, Calendar)
+- Live physical Windows 10 hardware QA pass

@@ -945,10 +945,17 @@ pub fn island_window_on(mon: MonId, kind: Kind, cx: &App) -> Option<(AnyWindowHa
 
 /// An island's glass on the active monitor (its tone is the panel's).
 /// The dock in use: its monitor and its left island's glass (what the Start button's menu opens from).
+/// Falls back to `Kind::Middle` when Start and Apps share one island (unified / merged-left dock).
 pub fn active_left_glass(cx: &App) -> Option<(MonId, Rc<RefCell<IslandGlass>>)> {
     let h = cx.try_global::<Host>()?;
     let d = h.active_dock();
-    Some((d.id, d.placed_of(Kind::Left)?.glass.clone()))
+    let merged = d.geo.is_some_and(|g| g.merged);
+    let placed = if merged {
+        d.placed_of(Kind::Middle).or_else(|| d.placed_of(Kind::Left))
+    } else {
+        d.placed_of(Kind::Left).or_else(|| d.placed_of(Kind::Middle))
+    }?;
+    Some((d.id, placed.glass.clone()))
 }
 
 pub fn island_glass(kind: Kind, cx: &App) -> Option<Rc<RefCell<IslandGlass>>> {

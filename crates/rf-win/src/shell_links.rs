@@ -209,6 +209,15 @@ pub fn execute_action(action: &ShellLinkAction) -> anyhow::Result<()> {
             crate::shell::exec(Path::new(uri), None, None)
         }
         ShellLinkAction::Control(args) => {
+            // Bare `control.exe` invokes `::{26EE0668-...}` via Folder\shell\open, which bounces
+            // right back to rustyfiles when we are the default folder handler. Open the classic
+            // Control Panel cabinet directly via `opennewwindow` instead so it never loops.
+            if args.trim().is_empty() {
+                crate::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+                if crate::default_fm::open_place_in_explorer("::{26EE0668-A00A-44D7-9371-BEB064C98683}") {
+                    return Ok(());
+                }
+            }
             let control = win_dir().join(r"System32\control.exe");
             let mut cmd = std::process::Command::new(control);
             for part in args.split_whitespace() {
