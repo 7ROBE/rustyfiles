@@ -254,6 +254,8 @@ struct Frame {
     drop_y: Option<f32>,
     /// `thumbs` for the folders (Settings › "Hide thumbnails of folders").
     folder_thumbs: bool,
+    /// Show crisp 2×2 image collage previews on desktop folder tiles (Milestone 6).
+    folder_2x2: bool,
     /// Font size of the labels in logical pixels.
     font: f32,
     family: SharedString,
@@ -340,6 +342,8 @@ pub struct DesktopView {
     // wallpaper
     wall_src: Option<Wallpaper>,
     wall: Option<WallImage>,
+    /// Previous wallpaper kept briefly while crossfading into a newly loaded wallpaper (Milestone 6).
+    wall_prev: Option<(Arc<RenderImage>, Instant)>,
     wall_asked: Option<Size>,
     /// A wallpaper is being made (one at a time: a picture of 25 megapixels is a hundred megabytes while it is decoded) ...
     wall_busy: bool,
@@ -516,6 +520,7 @@ impl DesktopView {
             rename_sub: None,
             wall_src: None,
             wall: None,
+            wall_prev: None,
             wall_asked: None,
             wall_busy: false,
             wall_gen: 0,
@@ -910,13 +915,16 @@ impl DesktopView {
     /// request that comes in meanwhile is only noted; when the running one ends, the newest is started.
     /// Releases any decoded static wallpaper texture when live wallpaper mode leaves the cover transparent.
     fn drop_wallpaper(&mut self, cx: &mut Context<Self>) {
-        if self.wall.is_none() && self.wall_asked.is_none() {
+        if self.wall.is_none() && self.wall_prev.is_none() && self.wall_asked.is_none() {
             return;
         }
         self.wall_asked = None;
         self.wall_gen = self.wall_gen.wrapping_add(1);
         if let Some(old) = self.wall.take() {
             cx.defer(move |cx| cx.drop_image(old.image, None));
+        }
+        if let Some((prev, _)) = self.wall_prev.take() {
+            cx.defer(move |cx| cx.drop_image(prev, None));
         }
     }
 
@@ -994,8 +1002,16 @@ impl DesktopView {
                     if let Some(image) = to_render_image(&rendered.bitmap)
                         && let Some(old) = v.wall.replace(WallImage { image, size: want, shadows })
                     {
-                        // the GPU atlas keeps an uploaded image until it is told to let go
-                        cx.defer(move |cx| cx.drop_image(old.image, None));
+                        let fade_ms = cx.global::<crate::settings::Settings>().desktop_wallpaper_fade_ms;
+                        // Crossfade smoothly when the wallpaper picture itself changed at the same size
+                        if fade_ms > 0 && crate::settings::animations() && old.size == want {
+                            if let Some((dropped, _)) = v.wall_prev.replace((old.image, Instant::now())) {
+                                cx.defer(move |cx| cx.drop_image(dropped, None));
+                            }
+                        } else {
+                            // the GPU atlas keeps an uploaded image until it is told to let go
+                            cx.defer(move |cx| cx.drop_image(old.image, None));
+                        }
                     }
                 } else if v.wall_asked.is_some()
                     && (v.wall_asked.is_some_and(|a| a != want && v.wall.as_ref().is_none_or(|w| w.size != a)) || v.wall_gen != gen_now)
@@ -1148,6 +1164,11 @@ impl DesktopView {
                 // an online-only file is shown by its icon, never read for a thumbnail (that would download it)
                 let thumbs = if it.is_dir { frame.folder_thumbs } else { frame.thumbs };
                 self.images.update(cx, |c, cx| {
+                    if it.is_dir && thumbs && frame.folder_2x2 && !it.cloud_placeholder {
+                        if let Some(collage) = c.folder_collage(&dir, &e, px, cx) {
+                            return Some(collage);
+                        }
+                    }
                     if thumbs && !it.cloud_placeholder {
                         // Even a small preview shows the same folder pictures. Fit the shell's answer on the worker.
                         c.thumbnail_fit(&dir, &e, frame.tl.icon, px, cx)
@@ -1517,9 +1538,16 @@ impl Render for DesktopView {
         // cover mode: the window is the monitor less one pixel row, and the canvas is the whole monitor: shown 1:1, never scaled by that row
         self.map = if self.cover.is_some() { Mapping::full(canvas_px, window.scale_factor()) } else { Mapping::new(canvas_px, (vw, vh), window.scale_factor()) };
         let (sw, sh) = self.map.shown_size();
-        let (show_ext, thumbs, folder_thumbs, radius) = {
+        let (show_ext, thumbs, folder_thumbs, folder_2x2, radius, wall_fade_ms) = {
             let settings = cx.global::<crate::settings::Settings>();
-            (settings.show_extensions, settings.show_thumbnails, settings.thumbnails_for(true), f32::from(settings.desktop_corner_radius))
+            (
+                settings.show_extensions,
+                settings.show_thumbnails,
+                settings.thumbnails_for(true),
+                settings.desktop_folder_2x2_previews,
+                f32::from(settings.desktop_corner_radius),
+                f32::from(settings.desktop_wallpaper_fade_ms),
+            )
         };
         self.sync_snow(cx);
         let live_wallpaper = self.cover.is_some() && self.live_active;
@@ -1541,13 +1569,46 @@ impl Render for DesktopView {
                 let family = cx.global::<crate::settings::InterfaceFont>().0.clone();
                 let drop_y = label_shadow::drop_offset(b.label_shadow, self.map.window_scale);
                 let work = b.specs.get(b.canvas).map_or(Rect::from_size(0, 0, canvas_px.w, canvas_px.h), |s| s.work);
-                Some(Frame { p, tl, work, show_ext, thumbs, folder_thumbs, drop_y, font: self.map.len(tl.font as f32), family, icon_px: self.map.picture_px(tl.icon) })
+                Some(Frame { p, tl, work, show_ext, thumbs, folder_thumbs, folder_2x2, drop_y, font: self.map.len(tl.font as f32), family, icon_px: self.map.picture_px(tl.icon) })
             }
             _ => None,
         };
 
         // the wallpaper, or the background colour until it is there (omitted while live wallpaper apps draw behind the transparent cover)
         let bg = self.wall_src.as_ref().map_or(Rgb(32, 32, 32), |w| w.background);
+        // Smooth crossfade from the previous wallpaper (zero-idle: once elapsed, drops the old GPU texture immediately)
+        let wall_prev_el: Option<AnyElement> = if !live_wallpaper {
+            if let Some((prev_img, started)) = self.wall_prev.as_ref() {
+                let elapsed = started.elapsed().as_secs_f32() * 1000.0;
+                if wall_fade_ms > 0.0 && elapsed < wall_fade_ms {
+                    let t = (elapsed / wall_fade_ms).clamp(0.0, 1.0);
+                    // Smoothstep ease-out curve for the outgoing wallpaper opacity
+                    let prev_alpha = 1.0 - (t * t * (3.0 - 2.0 * t));
+                    window.request_animation_frame();
+                    Some(
+                        img(prev_img.clone())
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(0.))
+                            .w(px(sw))
+                            .h(px(sh))
+                            .object_fit(ObjectFit::Fill)
+                            .rounded(px(radius))
+                            .opacity(prev_alpha)
+                            .into_any_element(),
+                    )
+                } else {
+                    if let Some((done, _)) = self.wall_prev.take() {
+                        cx.defer(move |cx| cx.drop_image(done, None));
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Rounded corners, when the setting asks for them, with black behind them: all four, also where two monitors meet (the
         // user's choice). The radius is in logical px, so it looks the same on every monitor's scale. The bottom pixel row is not
         // this window's (`cover::geometry`); the black under the bottom corners there is `rf_win::desktop::cornerpatch`.
@@ -1722,6 +1783,7 @@ impl Render for DesktopView {
             .child(events)
             .children(behind)
             .children(wallpaper)
+            .children(wall_prev_el)
             .children(snow)
             .children(tiles)
             .children(front)

@@ -270,11 +270,26 @@ impl TrayModel {
     }
 
     /// An icon by the key a rectangle query names (GUID, or window and id).
+    /// Also falls back to matching `(hwnd, uid)` when a `NOTIFYICONIDENTIFIER` carries a non-zero
+    /// `guidItem` alongside `(hwnd, uid)` for an icon originally registered without `NIF_GUID`.
     pub fn find_query(&self, key: &IconKey) -> Option<&TrayIcon> {
         match key {
             IconKey::Guid(g) => self.icons.iter().find(|i| matches!(i.key, IconKey::Guid(k) if k == *g)),
             IconKey::Wnd { hwnd, uid } => self.find_wnd(*hwnd, *uid),
         }
+    }
+
+    /// Finds an icon for a `Shell_NotifyIconGetRect` (`NOTIFYICONIDENTIFIER`) query: tries `guid`
+    /// first if non-zero, then falls back to `(hwnd, uid)` so apps that populate both fields or
+    /// query with a different key form still get their exact Dock icon rectangle.
+    pub fn find_rect_query(&self, q: &crate::tray_wire::rect::IconRectQuery) -> Option<&TrayIcon> {
+        self.find_query(&q.key()).or_else(|| {
+            if !q.guid.is_zero() && q.hwnd != 0 {
+                self.find_wnd(q.hwnd, q.uid)
+            } else {
+                None
+            }
+        })
     }
 
     pub fn snapshot(&self) -> Snapshot {

@@ -394,6 +394,301 @@ mod share_tests {
         assert_eq!(share_kind(2), None); // device
         assert_eq!(share_kind(3), None); // IPC
     }
+
+    #[test]
+    fn smb_host_normalization_and_mdns_parser_extract_lan_servers() {
+        assert_eq!(normalize_smb_host(r"\\SYNOLOGY\Media"), Some("SYNOLOGY".to_string()));
+        assert_eq!(normalize_smb_host("MacStudio.local."), Some("MacStudio".to_string()));
+        assert_eq!(normalize_smb_host(r"\\?\Volume{123}"), None);
+
+        // Synthetic mDNS response packet containing a PTR record for `TrueNAS._smb._tcp.local`
+        let mut pkt = vec![0u8; 12];
+        pkt[7] = 1; // ANCOUNT = 1
+        // Owner: _smb._tcp.local
+        for lbl in ["_smb", "_tcp", "local"] {
+            pkt.push(lbl.len() as u8);
+            pkt.extend_from_slice(lbl.as_bytes());
+        }
+        pkt.push(0);
+        // TYPE=PTR(12), CLASS=IN(1), TTL=120
+        pkt.extend_from_slice(&[0, 12, 0, 1, 0, 0, 0, 120]);
+        let mut rdata = Vec::new();
+        for lbl in ["TrueNAS", "_smb", "_tcp", "local"] {
+            rdata.push(lbl.len() as u8);
+            rdata.extend_from_slice(lbl.as_bytes());
+        }
+        rdata.push(0);
+        pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&rdata);
+        assert_eq!(parse_mdns_smb_hosts(&pkt), vec!["TrueNAS".to_string()]);
+    }
+}
+
+/// Discovers SMB computers/servers on the local network natively without Explorer's `IShellFolder`:
+/// 1. `WNetOpenEnumW(RESOURCE_GLOBALNET)` / `RESOURCE_CONTEXT` container walk (workgroup & domain computers)
+/// 2. Currently connected SMB servers from `WNetOpenEnumW(RESOURCE_CONNECTED)` + `HKCU\Network` mapped UNC hosts
+/// 3. Passive mDNS `_smb._tcp.local` PTR/SRV multicast query (UDP `224.0.0.251:5353`, bounded 350ms wait)
+///
+/// Deduplicates case-insensitively and returns clean `(display_name, unc_root)` pairs like `("SYNOLOGY", "\\\\SYNOLOGY")`.
+pub fn discover_smb_neighbors(cancel: &dyn Fn() -> bool) -> Vec<(String, String)> {
+    let mut seen: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut push_host = |raw: &str| {
+        if let Some(host) = normalize_smb_host(raw) {
+            let key = host.to_ascii_lowercase();
+            seen.entry(key).or_insert(host);
+        }
+    };
+
+    // 1. Mapped & remembered network drive servers (instant)
+    for (_, path) in network_shortcuts() {
+        if let Some(s) = path.to_str() {
+            push_host(s);
+        }
+    }
+    if let Ok(net) = windows_registry::CURRENT_USER.open("Network") {
+        if let Ok(keys) = net.keys() {
+            for k in keys {
+                if let Ok(sub) = net.open(&k) {
+                    if let Ok(remote) = sub.get_string("RemotePath") {
+                        push_host(&remote);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Active WNet connections + local network neighborhood (bounded depth = 2)
+    if !cancel() {
+        for name in wnet_enum_servers(cancel) {
+            push_host(&name);
+        }
+    }
+
+    // 3. Fast mDNS `_smb._tcp.local` LAN probe (catches macOS, Linux Samba, Synology/TrueNAS even when SMBv1/NetBIOS is disabled)
+    if !cancel() {
+        for name in mdns_probe_smb_hosts(std::time::Duration::from_millis(350)) {
+            push_host(&name);
+        }
+    }
+
+    let mut out: Vec<(String, String)> = seen
+        .into_values()
+        .map(|host| (host.clone(), format!(r"\\{host}")))
+        .collect();
+    out.sort_by(|a, b| rf_core::sort::natural_cmp(&a.0, &b.0));
+    out
+}
+
+/// Extracts a clean SMB server hostname from a UNC path, `\\server\share`, or `.local` mDNS target.
+pub fn normalize_smb_host(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let body = s.strip_prefix(r"\\").unwrap_or(s);
+    if body.starts_with('?') || body.starts_with('.') {
+        return None;
+    }
+    let host = body.split('\\').next()?.trim().trim_end_matches('.');
+    let host = host.strip_suffix(".local").or_else(|| host.strip_suffix(".LOCAL")).unwrap_or(host);
+    if host.is_empty() || host.len() > 128 || host.contains(['/', ':', ' ', '\t', '\r', '\n']) {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+fn wnet_enum_servers(cancel: &dyn Fn() -> bool) -> Vec<String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::WNet::{
+        NETRESOURCEW, RESOURCE_CONNECTED, RESOURCE_CONTEXT, RESOURCE_GLOBALNET,
+        RESOURCETYPE_DISK, RESOURCEUSAGE_CONTAINER, WNET_OPEN_ENUM_USAGE, WNetCloseEnum, WNetEnumResourceW,
+        WNetOpenEnumW,
+    };
+    const DISPLAY_TYPE_SERVER: u32 = 2; // RESOURCEDISPLAYTYPE_SERVER
+
+    fn walk(
+        scope: windows::Win32::NetworkManagement::WNet::NET_RESOURCE_SCOPE,
+        container: Option<&NETRESOURCEW>,
+        depth: u8,
+        cancel: &dyn Fn() -> bool,
+        out: &mut Vec<String>,
+    ) {
+        if cancel() || depth > 2 || out.len() >= 128 {
+            return;
+        }
+        let mut handle = HANDLE::default();
+        let rc = unsafe {
+            WNetOpenEnumW(
+                scope,
+                RESOURCETYPE_DISK,
+                WNET_OPEN_ENUM_USAGE(0),
+                container.map(|c| c as *const NETRESOURCEW),
+                &mut handle,
+            )
+        };
+        if rc.0 != 0 || handle.is_invalid() {
+            return;
+        }
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            if cancel() || out.len() >= 128 {
+                break;
+            }
+            let mut count = u32::MAX;
+            let mut buf_size = buf.len() as u32;
+            let er = unsafe { WNetEnumResourceW(handle, &mut count, buf.as_mut_ptr() as *mut _, &mut buf_size) };
+            if er.0 != 0 || count == 0 {
+                break;
+            }
+            let entries = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const NETRESOURCEW, count as usize) };
+            for nr in entries {
+                if !nr.lpRemoteName.is_null() {
+                    if let Ok(remote) = unsafe { nr.lpRemoteName.to_string() } {
+                        if nr.dwDisplayType == DISPLAY_TYPE_SERVER || remote.starts_with(r"\\") {
+                            out.push(remote);
+                        }
+                    }
+                }
+                if depth < 2 && (nr.dwUsage & RESOURCEUSAGE_CONTAINER.0) != 0 && nr.dwDisplayType != DISPLAY_TYPE_SERVER {
+                    walk(RESOURCE_GLOBALNET, Some(nr), depth + 1, cancel, out);
+                }
+            }
+        }
+        unsafe {
+            let _ = WNetCloseEnum(handle);
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(RESOURCE_CONNECTED, None, 0, cancel, &mut out);
+    walk(RESOURCE_CONTEXT, None, 0, cancel, &mut out);
+    out
+}
+
+/// Sends a single RFC 6762 mDNS PTR query for `_smb._tcp.local` to `224.0.0.251:5353` and collects
+/// responding SMB server hostnames within `wait`. Zero external dependencies, non-fatal if blocked by firewall.
+fn mdns_probe_smb_hosts(wait: std::time::Duration) -> Vec<String> {
+    use std::net::{SocketAddrV4, UdpSocket};
+    let Ok(sock) = UdpSocket::bind(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0)) else {
+        return Vec::new();
+    };
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(80)));
+    let query = build_mdns_ptr_query("_smb._tcp.local");
+    let target = SocketAddrV4::new(std::net::Ipv4Addr::new(224, 0, 0, 251), 5353);
+    if sock.send_to(&query, target).is_err() {
+        return Vec::new();
+    }
+    let deadline = std::time::Instant::now() + wait;
+    let mut hosts = Vec::new();
+    let mut pkt = [0u8; 2048];
+    while std::time::Instant::now() < deadline && hosts.len() < 64 {
+        match sock.recv_from(&mut pkt) {
+            Ok((n, _)) if n >= 12 => {
+                hosts.extend(parse_mdns_smb_hosts(&pkt[..n]));
+            }
+            _ => break,
+        }
+    }
+    hosts
+}
+
+fn build_mdns_ptr_query(qname: &str) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    // Transaction ID=0, Flags=0, QDCOUNT=1, AN=0, NS=0, AR=0
+    pkt.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in qname.split('.').filter(|l| !l.is_empty()) {
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    // QTYPE = PTR (12), QCLASS = IN (1) | unicast-response bit (0x8000)
+    pkt.extend_from_slice(&[0, 12, 0x80, 0x01]);
+    pkt
+}
+
+fn decode_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut jumped = false;
+    let mut end_off = off;
+    let mut hops = 0u8;
+    while off < pkt.len() && hops < 16 {
+        let len = pkt[off];
+        if len == 0 {
+            if !jumped {
+                end_off = off + 1;
+            }
+            return Some((labels.join("."), end_off));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if off + 1 >= pkt.len() {
+                return None;
+            }
+            if !jumped {
+                end_off = off + 2;
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (pkt[off + 1] as usize);
+            off = ptr;
+            jumped = true;
+            hops += 1;
+        } else {
+            let l = len as usize;
+            off += 1;
+            if off + l > pkt.len() {
+                return None;
+            }
+            labels.push(String::from_utf8_lossy(&pkt[off..off + l]).into_owned());
+            off += l;
+        }
+    }
+    None
+}
+
+/// Extracts SMB server hostnames from mDNS PTR / SRV response records.
+pub fn parse_mdns_smb_hosts(pkt: &[u8]) -> Vec<String> {
+    if pkt.len() < 12 {
+        return Vec::new();
+    }
+    let qd = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let an = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let ns = u16::from_be_bytes([pkt[8], pkt[9]]) as usize;
+    let ar = u16::from_be_bytes([pkt[10], pkt[11]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qd {
+        let Some((_, next)) = decode_dns_name(pkt, off) else { return Vec::new() };
+        off = next + 4;
+        if off > pkt.len() {
+            return Vec::new();
+        }
+    }
+    let mut hosts = Vec::new();
+    for _ in 0..(an + ns + ar) {
+        let Some((name, next)) = decode_dns_name(pkt, off) else { break };
+        if next + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+        let rdata = next + 10;
+        if rdata + rdlen > pkt.len() {
+            break;
+        }
+        // SRV record (33): priority(2) weight(2) port(2) target(name)
+        if rtype == 33 && rdlen > 6 && name.to_ascii_lowercase().contains("_smb._tcp") {
+            if let Some((target, _)) = decode_dns_name(pkt, rdata + 6) {
+                if let Some(h) = normalize_smb_host(&target) {
+                    hosts.push(h);
+                }
+            }
+        } else if rtype == 12 && name.eq_ignore_ascii_case("_smb._tcp.local") {
+            // PTR record (12): `<instance>._smb._tcp.local`
+            if let Some((inst, _)) = decode_dns_name(pkt, rdata) {
+                if let Some(prefix) = inst.split("._smb._tcp").next() {
+                    if let Some(h) = normalize_smb_host(prefix) {
+                        hosts.push(h);
+                    }
+                }
+            }
+        }
+        off = rdata + rdlen;
+    }
+    hosts
 }
 
 /// The Windows windows the Network menu starts (a right click on Network in the sidebar).

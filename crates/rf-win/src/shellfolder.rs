@@ -340,13 +340,84 @@ pub fn file_attributes(path: &Path) -> Option<u32> {
 /// Lists the children of the shell folder `parsing`, in batches as the shell hands them out
 /// (a slow device shows its first items while the rest is still coming). Stops early when
 /// `cancel` turns true. Returns the number of items.
+///
+/// Milestone 6: Direct WPD (`wpd://...`) and Explorer-free Network (`::{F02C...}`) fallback:
+/// - `wpd://` URIs always bypass Explorer's `IShellFolder` and enumerate via `IPortableDeviceContent`.
+/// - MTP device roots (`::{20D0...}\\\?\usb#...`) fall back directly to `crate::mtp::list_uri` if
+///   the shell fails (e.g. `0x80070057` or shell mode without Explorer).
+/// - `NETWORK` immediately streams native SMB neighbors (`WNetOpenEnumW` + mDNS) first, then merges
+///   any additional shell-discovered entries without duplicates.
 pub fn list(parsing: &str, cancel: &dyn Fn() -> bool, on_batch: &mut dyn FnMut(Vec<ShellChild>)) -> anyhow::Result<usize> {
+    if crate::mtp::is_wpd_uri(parsing) {
+        return crate::mtp::list_uri(parsing, cancel, on_batch);
+    }
+    if parsing.eq_ignore_ascii_case(NETWORK) {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut total = 0usize;
+        // 1. Explorer-free native SMB discovery (WNet + mDNS + mapped drives) arrives first
+        let native = crate::network::discover_smb_neighbors(cancel);
+        if !native.is_empty() {
+            let batch: Vec<ShellChild> = native
+                .into_iter()
+                .filter(|(_, unc)| seen.insert(unc.to_ascii_lowercase()))
+                .map(|(name, unc)| ShellChild {
+                    name,
+                    parsing: unc.clone(),
+                    is_folder: true,
+                    fs_path: Some(PathBuf::from(unc)),
+                    size: None,
+                    modified_ms: None,
+                    created_ms: None,
+                })
+                .collect();
+            total += batch.len();
+            if !batch.is_empty() {
+                on_batch(batch);
+            }
+        }
+        // 2. Also ask the shell folder if available (non-fatal if Explorer/WSD is unavailable)
+        if !cancel() {
+            if let Ok(item) = bind(parsing) {
+                let mut shell_total = 0usize;
+                let _ = enumerate(&item, 1, cancel, &mut |batch| {
+                    let fresh: Vec<ShellChild> = batch
+                        .into_iter()
+                        .filter(|c| seen.insert(c.parsing.to_ascii_lowercase()))
+                        .collect();
+                    shell_total += fresh.len();
+                    if !fresh.is_empty() {
+                        on_batch(fresh);
+                    }
+                });
+                total += shell_total;
+            }
+        }
+        return Ok(total);
+    }
     // (which of the two steps failed goes to the log: a report's screenshot shows only the shell's message, issue 49)
-    let item = bind(parsing).inspect_err(|e| log::warn!("shell folder: could not open {parsing}: {e:#}"))?;
-    // Windows' Network folder finds computers one by one, seconds apart: each is handed on as it comes, not 32 at a time (issue 468:
-    // "In Windows Explorer, computers appear progressively as they are discovered")
-    let per_batch = if parsing.eq_ignore_ascii_case(NETWORK) { 1 } else { 32 };
-    enumerate(&item, per_batch, cancel, on_batch).inspect_err(|e| log::warn!("shell folder: could not list {parsing}: {e:#}"))
+    let item = match bind(parsing) {
+        Ok(item) => item,
+        Err(e) => {
+            if crate::mtp::parse_uri(parsing).is_some() {
+                log::info!("shell folder: falling back to direct WPD for {parsing} ({e:#})");
+                return crate::mtp::list_uri(parsing, cancel, on_batch);
+            }
+            log::warn!("shell folder: could not open {parsing}: {e:#}");
+            return Err(e);
+        }
+    };
+    let per_batch = 32;
+    match enumerate(&item, per_batch, cancel, on_batch) {
+        Ok(n) => Ok(n),
+        Err(e) if crate::mtp::parse_uri(parsing).is_some() => {
+            log::info!("shell folder: falling back to direct WPD listing for {parsing} ({e:#})");
+            crate::mtp::list_uri(parsing, cancel, on_batch)
+        }
+        Err(e) => {
+            log::warn!("shell folder: could not list {parsing}: {e:#}");
+            Err(e)
+        }
+    }
 }
 
 /// The children of a folder as one line each (`folder flag \t parsing name \t name`), to keep the last list of a slow folder between
@@ -374,11 +445,18 @@ pub fn from_lines(text: &str) -> Vec<ShellChild> {
 
 /// The shell's name for a folder (what an address bar would show).
 pub fn display_name(parsing: &str) -> Option<String> {
+    if crate::mtp::is_wpd_uri(parsing) {
+        return crate::mtp::display_name(parsing);
+    }
     display(&bind(parsing).ok()?, SIGDN_NORMALDISPLAY)
+        .or_else(|| crate::mtp::display_name(parsing))
 }
 
 /// Folder one level up in the namespace, if there is one (`None` at the desktop).
 pub fn parent(parsing: &str) -> Option<Place> {
+    if crate::mtp::is_wpd_uri(parsing) {
+        return crate::mtp::parent(parsing);
+    }
     let item = bind(parsing).ok()?;
     let up = unsafe { item.GetParent().ok()? };
     place_of(&up)
@@ -431,20 +509,44 @@ pub fn browsable(s: &str) -> Option<Place> {
 }
 
 /// Devices under This PC that are not drives: MTP phones and cameras, Phone Link's mobile
-/// devices. Empty when none is connected (the usual case).
+/// devices. Uses both Explorer's `This PC` namespace and direct `IPortableDeviceManager` (WPD)
+/// so phones/cameras stay discoverable and browsable even without Explorer.
 pub fn devices() -> Vec<ShellChild> {
     let mut out = Vec::new();
-    let Ok(pc) = bind(THIS_PC) else { return out };
-    let _ = enumerate(&pc, 32, &|| false, &mut |b| out.extend(b.into_iter().filter(|c| c.fs_path.is_none() && c.is_folder)));
-    out.retain(|c| !is_applet(&c.parsing));
+    if let Ok(pc) = bind(THIS_PC) {
+        let _ = enumerate(&pc, 32, &|| false, &mut |b| {
+            out.extend(b.into_iter().filter(|c| c.fs_path.is_none() && c.is_folder));
+        });
+        out.retain(|c| !is_applet(&c.parsing));
+    }
+    // Merge direct WPD devices that were not already listed via This PC (e.g. in Explorer-free shell mode)
+    for wpd in crate::mtp::devices_as_shell_children() {
+        let pnp_key = crate::mtp::parse_uri(&wpd.parsing).map(|(p, _)| p.to_ascii_lowercase());
+        let dup = out.iter().any(|existing| {
+            existing.name.eq_ignore_ascii_case(&wpd.name)
+                || pnp_key.as_deref().is_some_and(|k| existing.parsing.to_ascii_lowercase().contains(k))
+        });
+        if !dup {
+            out.push(wpd);
+        }
+    }
     out
 }
 
-/// Copies shell items (given by parsing name) into the real folder `dest` with the shell's own
-/// copy engine, which knows how to pull a file off a phone. `Ok(false)` = cancelled.
+/// Copies shell items (given by parsing name) into the real folder `dest`.
+/// Direct `wpd://` items stream straight from `IPortableDeviceResources::GetStream` without Explorer;
+/// remaining shell items use the shell copy engine. `Ok(false)` = cancelled.
 pub fn copy_out(sources: &[String], dest: &Path) -> anyhow::Result<bool> {
+    let (wpd_items, shell_items): (Vec<&String>, Vec<&String>) =
+        sources.iter().partition(|s| crate::mtp::is_wpd_uri(s));
+    for uri in wpd_items {
+        crate::mtp::copy_from_device(uri, dest)?;
+    }
+    if shell_items.is_empty() {
+        return Ok(true);
+    }
     use windows::Win32::UI::Shell::FOF_NOCONFIRMMKDIR;
-    let src: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+    let src: Vec<PathBuf> = shell_items.into_iter().map(PathBuf::from).collect();
     match crate::fileops::shell_copy(&src, dest, FOF_NOCONFIRMMKDIR.0 as u32) {
         Ok(()) => Ok(true),
         Err(e) if e.to_string().contains("aborted") => Ok(false),

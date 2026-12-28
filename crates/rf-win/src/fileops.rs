@@ -795,9 +795,13 @@ fn new_item_by_shell(p: &Path, folder: bool) -> anyhow::Result<()> {
 }
 
 /// A new folder named `name` in a shell folder that has no file-system path, such as a phone connected over MTP (issue 1615: "Cannot
-/// create a new folder on a connected phone"). The shell's engine makes it, talking to the device as Explorer does; `item` finds the
-/// phone's folder by walking down to it when the shell does not take its name back (issue 221).
+/// create a new folder on a connected phone"). Direct `wpd://` folders use `crate::mtp::create_folder` without Explorer; legacy
+/// shell parsing names fall back to the shell engine.
 pub fn new_folder_in_shell(parsing: &str, name: &str) -> anyhow::Result<bool> {
+    if crate::mtp::is_wpd_uri(parsing) {
+        crate::mtp::create_folder(parsing, name)?;
+        return Ok(true);
+    }
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
     needs_shell(Op::Copy)?;
     let dir = PathBuf::from(parsing);
@@ -1194,7 +1198,54 @@ pub fn refuse_into_own_folder(sources: &[PathBuf], dest_dir: &Path) -> anyhow::R
 }
 
 /// `transfer` with in-app progress (no shell progress window).
+/// Supports direct Explorer-free WPD (`wpd://`) destinations & sources via `crate::mtp`.
 pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    let dest_str = dest_dir.to_string_lossy();
+    if crate::mtp::is_wpd_uri(&dest_str) {
+        let total = sources.len().max(1) as u32;
+        for (i, src) in sources.iter().enumerate() {
+            if tracker.stopped() {
+                return Ok(false);
+            }
+            if src.is_dir() {
+                let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Folder".into());
+                let sub_uri = crate::mtp::create_folder(&dest_str, &name)?;
+                if let Ok(rd) = std::fs::read_dir(src) {
+                    let children: Vec<PathBuf> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+                    if !children.is_empty() {
+                        transfer_tracked(kind, &children, Path::new(&sub_uri), tracker.clone())?;
+                    }
+                }
+                if kind == Transfer::Move {
+                    let _ = std::fs::remove_dir_all(src);
+                }
+            } else {
+                crate::mtp::copy_to_device(src, &dest_str)?;
+                if kind == Transfer::Move {
+                    let _ = std::fs::remove_file(src);
+                }
+            }
+            (tracker.on_progress)((i + 1) as u32, total, src.file_name().map(|n| n.to_string_lossy().into_owned()));
+        }
+        return Ok(true);
+    }
+    if sources.iter().any(|s| crate::mtp::is_wpd_uri(&s.to_string_lossy())) {
+        let total = sources.len().max(1) as u32;
+        for (i, src) in sources.iter().enumerate() {
+            if tracker.stopped() {
+                return Ok(false);
+            }
+            let s = src.to_string_lossy();
+            if crate::mtp::is_wpd_uri(&s) {
+                crate::mtp::copy_from_device(&s, dest_dir)?;
+                if kind == Transfer::Move {
+                    let _ = crate::mtp::delete_objects(&[s.into_owned()]);
+                }
+            }
+            (tracker.on_progress)((i + 1) as u32, total, None);
+        }
+        return Ok(true);
+    }
     refuse_into_own_folder(sources, dest_dir)?;
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
     if kind == Transfer::Move && same_dir {
@@ -1211,15 +1262,26 @@ pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tr
 /// so Windows' "Are you sure?" is answered here: the user saw both, ours and then Windows' (issue 1498, after 1.1.6 had answered it
 /// only in the pass for items that need administrator rights).
 pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    if paths.iter().all(|p| crate::mtp::is_wpd_uri(&p.to_string_lossy())) {
+        let uris: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        crate::mtp::delete_objects(&uris)?;
+        (tracker.on_progress)(1, 1, None);
+        return Ok(true);
+    }
     let mut flags = if permanent { FOF_NOCONFIRMATION.0 as u32 } else { recycle_flags() };
     flags |= FOF_SILENT.0 as u32;
     delete_through_engine(paths, permanent, flags, tracker)
 }
 
-/// Items of a phone or a camera deleted for good. Windows' engine may end such a job with an error of its own although the device has
-/// deleted them (issue 6399: "Catastrophic failure" after a folder that was gone), so after an error the device is asked: when none of
-/// the items is listed any more, the job is done.
+/// Items of a phone or a camera deleted for good. Direct `wpd://` items delete straight via
+/// `IPortableDeviceContent::Delete` without Explorer. Legacy shell items fall back to `delete_tracked`.
 pub fn delete_on_device(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    if paths.iter().all(|p| crate::mtp::is_wpd_uri(&p.to_string_lossy())) {
+        let uris: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        crate::mtp::delete_objects(&uris)?;
+        (tracker.on_progress)(1, 1, None);
+        return Ok(true);
+    }
     let done = delete_tracked(paths, true, tracker);
     match &done {
         Err(e) if crate::shellfolder::all_gone(paths) => {

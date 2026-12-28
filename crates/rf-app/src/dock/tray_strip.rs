@@ -605,7 +605,7 @@ pub fn report_rects(cx: &App) {
     for (j, &i) in st.lay.visible.iter().enumerate() {
         rects.push((snap.icons[i].key, axes(ts::cell_rect_for(glass, unit, j, st.lay.chevron, left))));
     }
-    let chevron = axes(ts::chevron_rect(glass, unit, st.lay.visible.len()));
+    let chevron = axes(ts::chevron_rect_for(glass, unit, st.lay.visible.len(), left));
     for (k, &i) in st.lay.overflow.iter().enumerate() {
         let r = if overflow_rect(cx).is_some() { source_rect(Source::Overflow(k), cx).unwrap_or(chevron) } else { chevron };
         rects.push((snap.icons[i].key, r));

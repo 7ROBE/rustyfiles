@@ -4828,6 +4828,11 @@ pub const EN: &[(&str, &str)] = &[
     ("Sığdır", "Fit"),
     ("Çizim araçları", "Drawing tools"),
     ("Gizlilik araçları", "Privacy tools"),
+    ("Tuvali kaydır", "Pan canvas"),
+    ("Masaüstü klasörlerinde 2×2 önizleme kolajı", "2×2 thumbnail collage on desktop folders"),
+    ("İçinde görsel bulunan masaüstü klasör simgelerinde dörtlü küçük resim kolajı gösterir.", "Show a 2×2 grid preview of photos inside desktop folder icons."),
+    ("Duvar kâğıdı geçiş yumuşatma (crossfade)", "Wallpaper crossfade transition"),
+    ("Duvar kâğıdı değiştiğinde ya da slayt gösterisi ilerlediğinde eski ve yeni görsel arasında akıcı geçiş süresi.", "Smooth crossfade duration when the desktop wallpaper changes or a slideshow advances."),
 ];
 
 

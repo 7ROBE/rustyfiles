@@ -48,6 +48,8 @@ pub(crate) enum Control {
     Choice(fn(&Settings) -> IconChoice, fn(&mut Settings, IconChoice)),
     /// A corner radius in logical px, one of [`RADII`].
     Radius(fn(&Settings) -> u8, fn(&mut Settings, u8)),
+    /// Wallpaper crossfade duration in ms, one of [`FADE_MS`].
+    FadeMs(fn(&Settings) -> u16, fn(&mut Settings, u16)),
     /// On or off.
     Switch(fn(&Settings) -> bool, fn(&mut Settings, bool)),
 }
@@ -55,9 +57,17 @@ pub(crate) enum Control {
 /// The radii the wallpaper's corners can have (0: square).
 pub(crate) const RADII: [u8; 5] = [0, 8, 12, 16, 24];
 
+/// Wallpaper crossfade durations in milliseconds (0: instant cut).
+pub(crate) const FADE_MS: [u16; 4] = [0, 300, 550, 900];
+
 /// The radii as the dropdown writes them.
 pub(crate) fn radius_labels() -> Vec<(u8, String)> {
     RADII.iter().map(|&r| (r, if r == 0 { t!("Kapalı").to_string() } else { format!("{r} px") })).collect()
+}
+
+/// Wallpaper crossfade durations as the dropdown writes them.
+pub(crate) fn fade_labels() -> Vec<(u16, String)> {
+    FADE_MS.iter().map(|&ms| (ms, if ms == 0 { t!("Kapalı").to_string() } else { format!("{ms} ms") })).collect()
 }
 
 /// One setting of the page.
@@ -176,6 +186,26 @@ pub(crate) fn entries() -> Vec<Entry> {
             t!("Klasörlerdeki okları değiştirmez. Dosyalar sayfasında gizlenen oklar burada da gizli kalır."), None,
             Control::Switch(|s| s.desktop_hide_arrows, |s, v| s.desktop_hide_arrows = v),
         ),
+        e(
+            "desktop-folder-2x2",
+            "desktop_folder_2x2_previews",
+            General,
+            L::Grid2x2,
+            t!("Masaüstü klasörlerinde 2×2 önizleme kolajı"),
+            t!("İçinde görsel bulunan masaüstü klasör simgelerinde dörtlü küçük resim kolajı gösterir."),
+            None,
+            Control::Switch(|s| s.desktop_folder_2x2_previews, |s, v| s.desktop_folder_2x2_previews = v),
+        ),
+        e(
+            "desktop-wallpaper-fade",
+            "desktop_wallpaper_fade_ms",
+            General,
+            L::Sparkles,
+            t!("Duvar kâğıdı geçiş yumuşatma (crossfade)"),
+            t!("Duvar kâğıdı değiştiğinde ya da slayt gösterisi ilerlediğinde eski ve yeni görsel arasında akıcı geçiş süresi."),
+            None,
+            Control::FadeMs(|s| s.desktop_wallpaper_fade_ms, |s, v| s.desktop_wallpaper_fade_ms = v),
+        ),
         // A request that is taken once: see `Settings::desktop_copy_windows` (the desktop process clears it when it has copied).
         e(
             "desktop-copy-windows",
@@ -276,6 +306,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
     let control = match e.control {
         Control::Choice(get, set) => dropdown(e.id, p, get(s), choice_labels(), set),
         Control::Radius(get, set) => dropdown(e.id, p, get(s), radius_labels(), set),
+        Control::FadeMs(get, set) => dropdown(e.id, p, get(s), fade_labels(), set),
         Control::Switch(get, set) => crate::settings_view::sw(e.id, p, get(s), set),
     };
     // (the card notes its title and description for the Settings search)
@@ -346,7 +377,7 @@ mod tests {
         let g = grouped(&entries());
         assert_eq!(g.iter().map(|(s, _)| *s).collect::<Vec<_>>(), Section::ALL.to_vec());
         let fields = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(fields(Section::General), ["shell_desktop_cover", "desktop_only", "desktop_show_icons", "desktop_corner_radius", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_copy_windows"]);
+        assert_eq!(fields(Section::General), ["shell_desktop_cover", "desktop_only", "desktop_show_icons", "desktop_corner_radius", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_folder_2x2_previews", "desktop_wallpaper_fade_ms", "desktop_copy_windows"]);
         assert_eq!(
             fields(Section::Icons),
             ["desktop_icon_this_pc", "desktop_icon_user_files", "desktop_icon_network", "desktop_icon_recycle_bin", "desktop_icon_control_panel"]
@@ -383,6 +414,7 @@ mod tests {
             match e.control {
                 Control::Choice(_, set) => set(&mut s, IconChoice::Hide),
                 Control::Radius(_, set) => set(&mut s, 12),
+                Control::FadeMs(_, set) => set(&mut s, 300),
                 Control::Switch(get, set) => {
                     let now = get(&s);
                     set(&mut s, !now)
@@ -405,8 +437,10 @@ mod tests {
             match e.control {
                 Control::Choice(get, _) => assert_eq!(get(&d), IconChoice::Follow, "{}", e.field),
                 Control::Radius(get, _) => assert_eq!(get(&d), 0, "{}: square corners until asked", e.field),
+                Control::FadeMs(get, _) => assert_eq!(get(&d), 550, "{}: smooth crossfade default", e.field),
                 // (the desktop's own switch reads its value as it is since M24: on, our desktop comes with the dock)
                 Control::Switch(get, _) if e.field == "shell_desktop_cover" => assert!(get(&d), "{}: our desktop comes with the dock until somebody says otherwise", e.field),
+                Control::Switch(get, _) if e.field == "desktop_folder_2x2_previews" => assert!(get(&d), "{}: 2x2 folder previews on by default", e.field),
                 Control::Switch(get, _) => assert!(!get(&d), "{}: off until asked for", e.field),
             }
         }
@@ -432,7 +466,7 @@ mod tests {
     fn the_desktop_comes_with_the_dock_unless_windows_own_is_kept_and_every_other_choice_is_a_dropdown() {
         // Five switches: desktop shortcut arrows, "rustyfiles desktop", desktop only, live wallpaper support, and the one-time request to copy Windows' layout. Everything else here is the desktop's own choices, saved before the desktop runs
         let switches: Vec<Entry> = entries().into_iter().filter(|e| matches!(e.control, Control::Switch(..))).collect();
-        assert_eq!(switches.iter().map(|e| e.field).collect::<Vec<_>>(), ["shell_desktop_cover", "desktop_only", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_copy_windows"]);
+        assert_eq!(switches.iter().map(|e| e.field).collect::<Vec<_>>(), ["shell_desktop_cover", "desktop_only", "desktop_live_wallpaper", "desktop_hide_arrows", "desktop_folder_2x2_previews", "desktop_copy_windows"]);
         assert_eq!(entries()[0].field, "shell_desktop_cover", "first on the page: it decides whether the rest does anything");
         // the desktop runs with the dock and stops with it
         let on = Settings { dock_enabled: true, ..Default::default() };

@@ -850,10 +850,11 @@ impl SnipEditorView {
         let (cw, ch) = self.canvas_dims();
         let dw = self.rendered.width.max(1) as f32 * scale;
         let dh = self.rendered.height.max(1) as f32 * scale;
-        let max_px = ((dw - cw) * 0.5 + 48.0).max(0.0);
-        let max_py = ((dh - ch) * 0.5 + 48.0).max(0.0);
-        self.pan.0 = if dw <= cw { 0.0 } else { self.pan.0.clamp(-max_px, max_px) };
-        self.pan.1 = if dh <= ch { 0.0 } else { self.pan.1.clamp(-max_py, max_py) };
+        // Always allow generous panning (even at Fit/100% zoom) while keeping the image on screen
+        let max_px = ((dw - cw) * 0.5 + cw * 0.35).max(dw * 0.35);
+        let max_py = ((dh - ch) * 0.5 + ch * 0.35).max(dh * 0.35);
+        self.pan.0 = self.pan.0.clamp(-max_px, max_px);
+        self.pan.1 = self.pan.1.clamp(-max_py, max_py);
     }
 
     fn set_zoom_explicit(&mut self, next_scale: f32, anchor_local: Option<(f32, f32)>, cx: &mut Context<Self>) {
@@ -923,8 +924,15 @@ impl SnipEditorView {
     fn on_canvas_down(&mut self, pos: Point<Pixels>, button: MouseButton, click_count: usize, cx: &mut Context<Self>) {
         // Any canvas click dismisses toolbar popovers
         self.popover = None;
-        if button == MouseButton::Middle || (button == MouseButton::Left && self.space_down) {
+        if button == MouseButton::Middle
+            || (button == MouseButton::Left && (self.space_down || (!self.ocr_open && self.tool == Tool::Pan)))
+            || (button == MouseButton::Right && !self.ocr_open)
+        {
             self.ocr_ctx_menu = None;
+            if button == MouseButton::Left && click_count >= 2 && self.tool == Tool::Pan && !self.ocr_open {
+                self.zoom_to_fit(cx);
+                return;
+            }
             self.drag = Some(DragAction::Pan {
                 start_win: (f32::from(pos.x), f32::from(pos.y)),
                 start_pan: self.pan,
@@ -989,6 +997,13 @@ impl SnipEditorView {
         }
 
         match self.tool {
+            Tool::Pan => {
+                self.drag = Some(DragAction::Pan {
+                    start_win: (f32::from(pos.x), f32::from(pos.y)),
+                    start_pan: self.pan,
+                });
+                cx.notify();
+            }
             Tool::Eyedropper => {
                 if let Some(rgb) = sample_pixel_rgb(&self.rendered.bgra, self.rendered.width, self.rendered.height, ix as u32, iy as u32) {
                     let hex = rgb_to_hex(rgb);
@@ -1391,6 +1406,11 @@ impl Render for SnipEditorView {
                 h_flex()
                     .gap_0p5()
                     .items_center()
+                    // Pan / Hand tool
+                    .child(
+                        icon_btn("snip-t-pan", L::Move, !self.ocr_open && self.tool == Tool::Pan, t!("Tuvali kaydır"))
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Pan, cx))),
+                    )
                     // Pen
                     .child(
                         icon_btn("snip-t-pen", L::Pencil, !self.ocr_open && self.tool == Tool::Pen, t!("Kalem"))
@@ -1871,8 +1891,10 @@ impl Render for SnipEditorView {
 
         let bounds_probe = self.canvas_bounds.clone();
         let wheel_view = cx.entity().downgrade();
-        let canvas_cursor = if matches!(self.drag, Some(DragAction::Pan { .. })) || self.space_down {
+        let canvas_cursor = if matches!(self.drag, Some(DragAction::Pan { .. })) {
             CursorStyle::ClosedHand
+        } else if self.space_down || (!self.ocr_open && self.tool == Tool::Pan) {
+            CursorStyle::OpenHand
         } else if self.ocr_open {
             if self.ocr_hover_text || matches!(self.drag, Some(DragAction::OcrSelect { .. })) {
                 CursorStyle::IBeam
@@ -1962,7 +1984,10 @@ impl Render for SnipEditorView {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_canvas_move(ev.position, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
             .on_mouse_up(MouseButton::Middle, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)));
+            .on_mouse_up(MouseButton::Right, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)));
 
         // Smooth continuous OCR text selection highlight ONLY for the currently selected span
         // (Zero idle word boxes / borders drawn over text!)
@@ -2679,6 +2704,7 @@ impl Render for SnipEditorView {
                     "=" | "+" if ctrl => this.zoom_step(1.18, None, cx),
                     "-" if ctrl => this.zoom_step(1.0 / 1.18, None, cx),
                     "0" if ctrl => this.zoom_to_fit(cx),
+                    "h" if !ctrl && !alt => this.select_tool(Tool::Pan, cx),
                     _ => {}
                 }
             }))

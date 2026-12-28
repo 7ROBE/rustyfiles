@@ -211,10 +211,131 @@ pub fn apply(theme: &Path) -> Result<PathBuf, String> {
     Ok(picture)
 }
 
-/// Loads a theme's slideshow definition with its paths expanded (issue 5384).
+/// Native Windows slideshow.ini reader (`%APPDATA%\Microsoft\Windows\Themes\slideshow.ini` plus
+/// `HKCU\Control Panel\Personalization\Desktop Slideshow` `Interval` / `Shuffle`).
+///
+/// WHY (Milestone 6): Windows Settings › Personalization › Background › Slideshow writes the folder
+/// list to `slideshow.ini` (`ImagesRootPIDL` / `ImagesRootPath`) and timing to
+/// `Desktop Slideshow\Interval` / `Shuffle`, NOT always into the active `.theme` file. Reading both
+/// sources lets rustyfiles advance user-configured slideshows natively without `IDesktopWallpaper`!
+pub fn windows_user_slideshow() -> Option<ThemeSlideshow> {
+    let reg = windows_registry::CURRENT_USER
+        .open(r"Control Panel\Personalization\Desktop Slideshow")
+        .ok();
+    let interval_ms = reg
+        .as_ref()
+        .and_then(|k| k.get_u32("Interval").ok())
+        .map(u64::from)
+        .filter(|&n| n >= 1_000)
+        .unwrap_or(1_800_000);
+    let shuffle = reg
+        .as_ref()
+        .and_then(|k| k.get_u32("Shuffle").ok())
+        .is_some_and(|v| v != 0);
+
+    let ini_path = std::env::var_os("APPDATA")
+        .map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Themes\slideshow.ini"))?;
+    let bytes = std::fs::read(&ini_path).ok()?;
+    let text = decode(&bytes);
+    let dir = slideshow_folder_from_ini(&text)?;
+    let pictures = pictures_in_dir(&dir);
+    (!pictures.is_empty()).then_some(ThemeSlideshow { pictures, interval_ms, shuffle })
+}
+
+/// Lists all supported wallpaper image files inside `dir` (sorted naturally).
+pub fn pictures_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_wallpaper_file(p))
+        .collect();
+    entries.sort_by(|a, b| {
+        let an = a.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let bn = b.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        rf_core::sort::natural_cmp(&an, &bn)
+    });
+    entries
+}
+
+/// Resolves the slideshow folder from `slideshow.ini` (`ImagesRootPath` directly, or `ImagesRootPIDL`
+/// decoded via Windows' base64-encoded ITEMIDLIST -> `SHGetPathFromIDListW`).
+fn slideshow_folder_from_ini(text: &str) -> Option<PathBuf> {
+    let mut pidl_val: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+        if k.eq_ignore_ascii_case("ImagesRootPath") && !v.is_empty() {
+            let p = PathBuf::from(expand(v, &|n| std::env::var(n).ok()));
+            if p.is_dir() {
+                return Some(p);
+            }
+        } else if k.eq_ignore_ascii_case("ImagesRootPIDL") && !v.is_empty() {
+            pidl_val = Some(v.to_string());
+        }
+    }
+    let b64 = pidl_val?;
+    let bytes = decode_base64_loose(&b64)?;
+    pidl_bytes_to_path(&bytes).filter(|p| p.is_dir())
+}
+
+fn decode_base64_loose(s: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = s.bytes().filter(|&b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut i = 0;
+    while i + 3 < clean.len() {
+        let a = val(clean[i])?;
+        let b = val(clean[i + 1])?;
+        out.push((a << 2) | (b >> 4));
+        if clean[i + 2] != b'=' {
+            let c = val(clean[i + 2])?;
+            out.push((b << 4) | (c >> 2));
+            if clean[i + 3] != b'=' {
+                let d = val(clean[i + 3])?;
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn pidl_bytes_to_path(bytes: &[u8]) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::SHGetPathFromIDListW;
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    let ok = unsafe { SHGetPathFromIDListW(bytes.as_ptr() as *const ITEMIDLIST, &mut buf) }.as_bool();
+    if !ok {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    (end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+}
+
+/// Loads a theme's slideshow definition with its paths expanded (issue 5384), falling back to
+/// Windows' user `slideshow.ini` (`Desktop Slideshow`) when the `.theme` file has no `[Slideshow]` section.
 pub fn slideshow(theme: &Path) -> Result<Option<ThemeSlideshow>, String> {
     let bytes = std::fs::read(theme).map_err(|e| format!("the theme could not be read: {e}"))?;
-    Ok(slideshow_of(&decode(&bytes), &|n| std::env::var(n).ok()))
+    if let Some(s) = slideshow_of(&decode(&bytes), &|n| std::env::var(n).ok()) {
+        return Ok(Some(s));
+    }
+    Ok(windows_user_slideshow())
 }
 
 /// The current system wallpaper path used to resume or advance a theme slideshow (issue 5384).

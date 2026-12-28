@@ -30,6 +30,7 @@ pub enum Tool {
     Eraser,
     Crop,
     Eyedropper,
+    Pan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

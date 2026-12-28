@@ -1089,6 +1089,82 @@ fn ready_explorer_tray(core: &Core) -> Option<isize> {
     has_taskband.then_some(hwnd)
 }
 
+/// The window code's half of `appbar_server` (issue 4468 & Milestone 6): primary/multi-monitor
+/// geometry, shared-memory `APPBARDATA` replies, dead-window checks, and work-area coordination
+/// delegated safely through `crate::shellhost::workarea::SystemSetter`.
+struct Win32AppBar;
+
+impl super::appbar_server::AppBarServer for Win32AppBar {
+    fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: a monitor handle Windows just gave, and an info block of the size it says.
+        unsafe {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if !GetMonitorInfoW(mon, &mut info).as_bool() {
+                return None;
+            }
+        }
+        let r = |r: RECT| crate::tray_wire::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        super::appbar_server::band_of(r(info.rcMonitor), r(info.rcWork))
+    }
+
+    fn write(&self, req: &crate::tray_wire::appbar::AppBarRequest, edge: u32, rect: crate::tray_wire::Rect) -> bool {
+        use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
+        // SAFETY: the handle and the process id come with the request; `SHLockShared` checks them and gives null for a bad pair. The
+        // block is at least the `APPBARDATA` shell32 allocated for the answer, and is released before this returns.
+        unsafe {
+            let p = SHLockShared(HANDLE(req.shared_memory as isize as *mut c_void), req.source_pid);
+            if p.is_null() {
+                return false;
+            }
+            let abd = std::slice::from_raw_parts_mut(p as *mut u8, crate::tray_wire::appbar::ABD_LEN);
+            let written = crate::tray_wire::appbar::write_reply(abd, edge, rect);
+            let _ = SHUnlockShared(p);
+            written
+        }
+    }
+
+    fn monitor_for(&self, rect: crate::tray_wire::Rect) -> Option<(crate::tray_wire::Rect, crate::tray_wire::Rect)> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect};
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let empty = rect.right <= rect.left || rect.bottom <= rect.top;
+        unsafe {
+            let mon = if empty {
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+            } else {
+                let rc = RECT { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+                MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST)
+            };
+            if !GetMonitorInfoW(mon, &mut info).as_bool() {
+                return None;
+            }
+        }
+        let conv = |r: RECT| crate::tray_wire::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        Some((conv(info.rcMonitor), conv(info.rcWork)))
+    }
+
+    fn is_window_alive(&self, hwnd: isize) -> bool {
+        hwnd != 0 && unsafe { IsWindow(Some(hwnd_of(hwnd))).as_bool() }
+    }
+
+    fn apply_work_area(&self, work: crate::tray_wire::Rect) -> bool {
+        use crate::shellhost::workarea::{SystemSetter, WorkAreaSetter};
+        let rc = crate::dock::layout::Rect::new(work.left, work.top, work.right, work.bottom);
+        SystemSetter.set(rc)
+    }
+
+    fn notify_pos_changed(&self, hwnd: isize, callback_msg: u32) {
+        if hwnd != 0 && callback_msg != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd_of(hwnd)), callback_msg, WPARAM(super::appbar_server::ABN_POSCHANGED), LPARAM(0));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod gdi_tests {
     //! Reads pictures through GDI from icons made here. No window, no message, nothing of the shell.
@@ -1226,42 +1302,6 @@ mod gdi_tests {
         assert_eq!(String::from_utf16_lossy(&buf[..len]), "rustyfiles_test_non_marc_atom");
         unsafe {
             GlobalDeleteAtom(atom);
-        }
-    }
-}
-
-/// The window code's half of `appbar_server` (issue 4468): the primary monitor's band, and the write into a request's shared block.
-struct Win32AppBar;
-
-impl super::appbar_server::AppBarServer for Win32AppBar {
-    fn band(&self) -> Option<(u32, crate::tray_wire::Rect)> {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        // SAFETY: a monitor handle Windows just gave, and an info block of the size it says.
-        unsafe {
-            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            if !GetMonitorInfoW(mon, &mut info).as_bool() {
-                return None;
-            }
-        }
-        let r = |r: RECT| crate::tray_wire::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
-        super::appbar_server::band_of(r(info.rcMonitor), r(info.rcWork))
-    }
-
-    fn write(&self, req: &crate::tray_wire::appbar::AppBarRequest, edge: u32, rect: crate::tray_wire::Rect) -> bool {
-        use windows::Win32::UI::Shell::{SHLockShared, SHUnlockShared};
-        // SAFETY: the handle and the process id come with the request; `SHLockShared` checks them and gives null for a bad pair. The
-        // block is at least the `APPBARDATA` shell32 allocated for the answer, and is released before this returns.
-        unsafe {
-            let p = SHLockShared(HANDLE(req.shared_memory as isize as *mut c_void), req.source_pid);
-            if p.is_null() {
-                return false;
-            }
-            let abd = std::slice::from_raw_parts_mut(p as *mut u8, crate::tray_wire::appbar::ABD_LEN);
-            let written = crate::tray_wire::appbar::write_reply(abd, edge, rect);
-            let _ = SHUnlockShared(p);
-            written
         }
     }
 }

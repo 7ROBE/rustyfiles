@@ -66,6 +66,8 @@ pub struct Core {
     /// Answers the taskbar's own questions of `SHAppBarMessage` when there is no Explorer to pass them to (shell mode, issue 4468).
     /// Given by the window code ([`Core::set_appbar_server`]); the tests give none, so they never read this PC's screen.
     appbar: std::sync::OnceLock<Box<dyn super::appbar_server::AppBarServer + Send + Sync>>,
+    /// Active third-party AppBar registrations coordinated in shell mode (Milestone 6).
+    appbar_registry: super::appbar_server::AppBarRegistry,
     /// Balloons asked for while there was no Explorer to show them, and when (issue 5856). See [`Core::end_unshown_balloons`].
     unshown_balloons: parking_lot::Mutex<Vec<(IconId, u64)>>,
 }
@@ -90,7 +92,7 @@ struct Own {
 
 impl Core {
     pub fn new(shared: Arc<Shared>, cfg: CoreConfig, relay: Box<dyn Relay>, pixels: Box<dyn IconPixels>, owners: Arc<dyn OwnerSend>, clock: Box<dyn Clock>) -> Core {
-        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), appbar: std::sync::OnceLock::new(), unshown_balloons: Default::default() }
+        Core { shared, cfg, relay, pixels, owners, clock, unknown_lines_left: AtomicU32::new(UNKNOWN_LINES), appbar: std::sync::OnceLock::new(), appbar_registry: super::appbar_server::AppBarRegistry::new(), unshown_balloons: Default::default() }
     }
 
     /// See the `appbar` field. Set once, before the window exists.
@@ -141,10 +143,10 @@ impl Core {
         };
         // Step 3: our own handling. The sender is still waiting for our return, so its picture is still there.
         let parsed = early_parse.unwrap_or_else(|| parse_copydata(dw_data, bytes));
-        // (shell mode: nobody else can tell a program where the taskbar is; issue 4468)
+        // (shell mode: nobody else can answer SHAppBarMessage; issue 4468 & Milestone 6 full AppBar coordinator)
         let served = match (&relayed, &parsed) {
             (Relayed::NoTarget, Ok(TrayRequest::AppBar(req))) if !self.cfg.log_only => match self.appbar.get() {
-                Some(server) => self.guarded(|| super::appbar_server::answer(server.as_ref(), req)).flatten(),
+                Some(server) => self.guarded(|| self.appbar_registry.handle(server.as_ref(), req)).flatten(),
                 None => None,
             },
             _ => None,
@@ -243,10 +245,13 @@ impl Core {
         due.len()
     }
 
-    /// Drops the icons whose owners are gone. Returns how many.
+    /// Drops the icons whose owners are gone, and prunes any dead third-party AppBar registrations. Returns how many icons were dropped.
     pub fn sweep(&self) -> usize {
         if self.cfg.log_only {
             return 0;
+        }
+        if let Some(server) = self.appbar.get() {
+            let _ = self.guarded(|| self.appbar_registry.prune_dead(server.as_ref()));
         }
         clicks::sweep(&self.shared, &*self.owners)
     }
@@ -426,7 +431,7 @@ impl Core {
         let part = q.part()?;
         let rect = {
             let st = self.shared.state.lock();
-            st.model.find_query(&q.key()).and_then(|i| st.rects.get(&i.id).copied().or(st.fallback_rect))
+            st.model.find_rect_query(q).and_then(|i| st.rects.get(&i.id).copied().or(st.fallback_rect))
         };
         let v = pack_reply(packing, part, rect?)?;
         bump(&self.shared.counters.rect_answered);

@@ -1228,6 +1228,40 @@ impl ImageCache {
         self.thumbnail_as(dir, e, size, false, None, true, cx)
     }
 
+    /// Background-rendered 2×2 folder collage preview for Desktop Cover folder tiles (Milestone 6).
+    /// Returns `Some(image)` when ready, `None` while pending or when the folder contains no local
+    /// previewable images (caller falls back to regular folder thumbnail/icon).
+    #[cfg(windows)]
+    pub fn folder_collage(&mut self, dir: &Path, e: &Entry, box_px: u32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        if !e.is_dir() || box_px < 40 {
+            return None;
+        }
+        let path = dir.join(&*e.name);
+        let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
+        let key = key_of(&[&"folder-2x2", &path, &e.modified_ms, &box_px, &generation]);
+        match self.map.get(&key) {
+            Some(Slot::Ready(img)) => return Some(img.clone()),
+            Some(Slot::Pending) | Some(Slot::Failed) | Some(Slot::FailedAt(_)) => return None,
+            None => {}
+        }
+        self.map.insert(key, Slot::Pending);
+        let px_clamped = box_px.clamp(48, 256);
+        let work = cx.background_spawn(async move { rf_win::folder_collage::render_folder_2x2(&path, px_clamped) });
+        cx.spawn(async move |this, cx| {
+            let b = work.await;
+            let _ = this.update(cx, |c, cx| {
+                let slot = b.as_ref().and_then(to_render_image).map_or(Slot::Failed, Slot::Ready);
+                let ready = matches!(slot, Slot::Ready(_));
+                c.map.insert(key, slot);
+                if ready {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
+    }
+
     /// `thumbnail` for an asker that knows how many of the screen's pixels its box has (`box_px`): a picture Windows hands over
     /// bigger than that is brought to it on the worker, and the box then draws it pixel for pixel. A folder's preview always
     /// comes at 256 px, and squeezed into a tile by the graphics card it was soft and jagged (issue 253). The grid's tiles ask
