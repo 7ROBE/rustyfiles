@@ -98,7 +98,7 @@ fn shell_may_ask(path: &Path, downloaded: bool) -> bool {
         || matches!(ext.as_str(), "js" | "jse" | "wsf" | "wsh" | "msc" | "cpl" | "reg")
 }
 
-fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
     // A plain open of something SmartScreen can ask about lets the shell show its prompt: with SEE_MASK_FLAG_NO_UI a
     // downloaded program never got it and the launch failed silently as "cancelled" (issue 5595). Every other open
     // and the other verbs (properties, openas) keep the flag: their errors are ours to say.
@@ -234,6 +234,12 @@ pub fn open(path: &Path) -> anyhow::Result<()> {
             return Ok(());
         }
         anyhow::bail!("Windows' Run dialog could not be opened");
+    }
+    // Milestone 7: resolve legacy `shell:::{CLSID}` / Control Panel links natively when Explorer is not the shell.
+    if !crate::shell_switch::explorer_is_shell() {
+        if let Some(res) = crate::shell_links::try_open_without_explorer(path) {
+            return res;
+        }
     }
     if no_app_opens(path) {
         if UI_THREAD.with(|c| c.get()) {

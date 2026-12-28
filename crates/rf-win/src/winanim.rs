@@ -47,9 +47,9 @@ use crate::dock::winmove::{self, Screen};
 use crate::switcher::is_shell_window;
 use crate::winanim_gpu::{self, AnimJob, BgraSurface};
 
-const MAX_CACHED_WINDOWS: usize = 12;
-const MAX_MINIMIZED_WINDOWS: usize = 16;
-const MAX_CAPTURE_DIM: i32 = 1920;
+const MAX_CACHED_WINDOWS: usize = 6;
+const MAX_MINIMIZED_WINDOWS: usize = 8;
+const MAX_CAPTURE_DIM: i32 = 1280;
 const MIN_ANIM_WIN_W: i32 = 160;
 const MIN_ANIM_WIN_H: i32 = 110;
 const COOLDOWN_MS: u64 = 250;
@@ -933,6 +933,32 @@ pub fn sync(cfg: AnimConfig) {
     } else if !RUNNING.load(Ordering::Relaxed) {
         start_hook_thread();
     }
+}
+
+/// Total BGRA pixel bytes currently retained in the animation snapshot caches.
+pub fn cached_bytes() -> usize {
+    let s = state().lock();
+    let a: usize = s.cache.values().map(|c| c.surface.bgra.len()).sum();
+    let b: usize = s.minimized.values().map(|c| c.surface.bgra.len()).sum();
+    a + b
+}
+
+/// Drops dead HWNDs and stale idle close snapshots (>15s old) from the animation cache while
+/// keeping live minimized window snapshots intact for Genie Restore. Returns bytes freed.
+pub fn clear_idle_caches() -> usize {
+    let before = cached_bytes();
+    let now = Instant::now();
+    let mut guard = state().lock();
+    let s = &mut *guard;
+    let is_alive = |h: isize| h != 0 && unsafe { IsWindow(Some(hwnd_of(h))) }.as_bool();
+    s.cache.retain(|&h, c| is_alive(h) && now.duration_since(c.captured_at) < Duration::from_secs(15));
+    s.cache_order.retain(|h| s.cache.contains_key(h));
+    s.minimized.retain(|&h, _| is_alive(h) && unsafe { IsIconic(hwnd_of(h)) }.as_bool());
+    s.minimized_order.retain(|h| s.minimized.contains_key(h));
+    s.suppressed.retain(|&h| is_alive(h));
+    s.recent_emit.retain(|_, t| now.duration_since(*t) < Duration::from_secs(30));
+    drop(guard);
+    before.saturating_sub(cached_bytes())
 }
 
 /// Clean shutdown called on shell exit/panic. Restores all DWM transitions cleanly.

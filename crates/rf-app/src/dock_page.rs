@@ -1655,6 +1655,46 @@ fn tray_rows() -> Vec<Entry> {
             Control::Switch(|s| s.dock_show_desktop, |s, v| s.dock_show_desktop = v),
         ),
         e(
+            "shell-own-kbd-osd",
+            "shell_own_kbd_osd",
+            Tray,
+            dock,
+            L::Keyboard,
+            t!("Win+Boşluk HyperGlass klavye düzeni göstergesi"),
+            Some(t!("Kabuk modunda Win+Boşluk ile klavye düzeni değiştirirken yüklü tüm dilleri ve düzenleri gösteren HyperGlass panelini açar. Kapalıyken düzen sessizce değişir.")),
+            Control::Switch(|s| s.shell_own_kbd_osd, |s, v| s.shell_own_kbd_osd = v),
+        ),
+        e(
+            "shell-cpl-mode",
+            "shell_cpl_mode",
+            Tray,
+            dock,
+            L::SlidersHorizontal,
+            t!("Kabuk ve Denetim Masası bağlantıları"),
+            Some(t!("Explorer olmadan shell:::{CLSID} kısayolları ve Win+X menüsü açılırken modern Windows Ayarları sayfalarının mı yoksa klasik Denetim Masası (.cpl) pencerelerinin mi tercih edileceğini seçin.")),
+            Control::Pick(shell_cpl_mode_of, set_shell_cpl_mode, shell_cpl_choices),
+        ),
+        e(
+            "shell-win10-acrylic",
+            "shell_win10_acrylic",
+            Tray,
+            dock,
+            L::Layers,
+            t!("Windows 10 Acrylic arka plan yedeği"),
+            Some(t!("Windows 10 ve Windows 11 21H2 üzerinde sistem malzemesi olmadığında açılır pencerelerde SetWindowCompositionAttribute ile buzlu Acrylic arka plan kullanır.")),
+            Control::Switch(|s| s.shell_win10_acrylic, |s, v| s.shell_win10_acrylic = v),
+        ),
+        e(
+            "shell-idle-memory-trim",
+            "shell_idle_memory_trim",
+            Tray,
+            dock,
+            L::Activity,
+            t!("Boştayken kabuk belleğini otomatik temizle"),
+            Some(t!("Her 5 dakikada bir eski pencere animasyon önbelleğini temizler ve kullanılmayan RAM sayfalarını Windows'a iade eder.")),
+            Control::Switch(|s| s.shell_idle_memory_trim, |s, v| s.shell_idle_memory_trim = v),
+        ),
+        e(
             "dock-language-hint",
             "dock_language_hint",
             Tray,
@@ -2072,6 +2112,10 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
             if e.field == "dock_language_hint" {
                 let live = Needs::DockOn.met(s);
                 out.push(crate::dock::status_card::card(p, s, live).when(!live, |d| d.child(reason_line(p, Needs::DockOn))).into_any_element());
+            }
+            // Live Shell Health & Memory telemetry card + one-click optimize button (Milestone 7)
+            if e.field == "shell_idle_memory_trim" {
+                out.push(shell_health_card(p));
             }
         }
     }
@@ -2622,6 +2666,120 @@ fn set_position(s: &mut Settings, v: u8) {
         3 => crate::settings::DockPosition::Right,
         _ => crate::settings::DockPosition::Bottom,
     };
+}
+
+fn shell_cpl_mode_of(s: &Settings) -> u8 {
+    match s.shell_cpl_mode {
+        crate::settings::ShellCplPref::Modern => 0,
+        crate::settings::ShellCplPref::Classic => 1,
+    }
+}
+
+fn set_shell_cpl_mode(s: &mut Settings, v: u8) {
+    s.shell_cpl_mode = if v == 1 {
+        crate::settings::ShellCplPref::Classic
+    } else {
+        crate::settings::ShellCplPref::Modern
+    };
+}
+
+fn shell_cpl_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, t!("Modern (Windows Ayarları)").into()),
+        (1, t!("Klasik (Denetim Masası)").into()),
+    ]
+}
+
+fn shell_health_card(p: &Palette) -> AnyElement {
+    let h = rf_win::memory::suite_health();
+    let (tier_lbl, tier_col) = match h.tier() {
+        rf_win::memory::HealthTier::Healthy => (t!("Sağlıklı"), rgb(0x22C55E)),
+        rf_win::memory::HealthTier::Elevated => (t!("Artmış"), rgb(0xF59E0B)),
+        rf_win::memory::HealthTier::High => (t!("Yüksek"), rgb(0xEF4444)),
+    };
+    let stats_line = format!(
+        "RAM {} ({}) · {} {} · VRAM {} · {} {} · GDI {} · USER {}",
+        rf_win::memory::format_mb(h.working_set_bytes),
+        h.process_count.max(1),
+        t!("Özel bellek"),
+        rf_win::memory::format_mb(h.private_bytes),
+        rf_win::memory::format_mb(h.gpu_dedicated_bytes),
+        t!("Tutamak"),
+        h.handles,
+        h.gdi_objects,
+        h.user_objects,
+    );
+    div()
+        .id("shell-health-memory-card")
+        .rounded(px(10.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.tile_bg)
+        .px_3p5()
+        .py_2p5()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(L::Cpu).size(icon::SM).text_color(p.accent))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Kabuk sağlığı ve bellek")))
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(5.))
+                                .bg(tier_col)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::white())
+                                .child(tier_lbl),
+                        ),
+                )
+                .child(div().text_xs().text_color(p.text_secondary).child(stats_line)),
+        )
+        .child(
+            div()
+                .id("shell-optimize-mem-btn")
+                .px_3()
+                .py_1p5()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(p.accent)
+                .bg(p.tile_hover)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .cursor_pointer()
+                .flex_shrink_0()
+                .child(t!("Belleği optimize et"))
+                .on_click(|_, window, cx| {
+                    let win = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        let (before, after) = cx
+                            .background_executor()
+                            .spawn(async move { rf_win::memory::optimize_shell_memory() })
+                            .await;
+                        log::info!(
+                            "settings: memory optimized {} -> {}",
+                            rf_win::memory::format_mb(before),
+                            rf_win::memory::format_mb(after)
+                        );
+                        let _ = win.update(cx, |_, window, _| window.refresh());
+                    })
+                    .detach();
+                }),
+        )
+        .into_any_element()
 }
 
 fn edge_gap_choices() -> Vec<(u8, String)> {
@@ -3177,7 +3335,7 @@ mod tests {
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave", "dock_switcher_alt_tab_location", "dock_switcher_alt_tab_windows", "dock_switcher_win_alt_tab_location", "dock_switcher_win_alt_tab_windows", "shell_virtual_desktops", "dock_vdesktop_pill"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
-        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "dock_language_hint"]);
+        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "shell_own_kbd_osd", "shell_cpl_mode", "shell_win10_acrylic", "shell_idle_memory_trim", "dock_language_hint"]);
     }
 
     /// "Reset to defaults" on a page puts back the settings one sees there: a row that moves to another page takes its reset along.
@@ -3669,12 +3827,12 @@ mod tests {
         let sections = grouped(&all).iter().filter(|(sec, rows)| !matches!(sec, Section::HyperTask | Section::Keys) && group_heading(rows[0].field).is_none()).count() + all.iter().filter(|e| group_heading(e.field).is_some()).count();
         let all: Vec<Entry> = all.into_iter().filter(dock_pages).collect();
         // (+ "What the Dock takes over": its heading and its card under the one switch, M28; + the card of the icons' menu rows;
-        // + the Glass section's line under its heading)
-        let extras = 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1;
+        // + the Glass section's line under its heading; + live Shell Health & Memory card, Milestone 7)
+        let extras = 2 + crate::dock::weather_card::cards(&p, &s).len() + 3 + 1 + 1;
         let ungrouped = 1 + sections + all.len() + extras;
         assert_eq!(page(&p, &s, None, None, None).len(), ungrouped, "every entry is a row of its own: the style is no longer drawn inside the backdrop's card");
         let off = Settings { dock_enabled: false, ..Default::default() };
-        let off_extras = 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1;
+        let off_extras = 2 + crate::dock::weather_card::cards(&p, &off).len() + 3 + 1 + 1;
         assert_eq!(page(&p, &off, None, None, None).len(), 1 + sections + all.len() + off_extras);
     }
 }

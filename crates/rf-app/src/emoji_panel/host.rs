@@ -251,13 +251,35 @@ fn fallback(generation: u64, target: isize, cx: &mut App) {
 }
 
 fn windows(view: View, generation: u64, target: isize, shared: Arc<Shared>, cx: &mut App) {
-    cx.background_executor().spawn(async move {
-        let current_target = || request_windows(generation, GENERATION.load(Ordering::Acquire), target, rf_win::window::foreground());
-        if current_target() && let Err(e) = input_panel::show_after_capture(view, current_target) && current_target() {
-            shared.panel_failed(view);
-            log::warn!("{}: Windows could not open its input panel: {e}", view.shortcut());
+    cx.spawn(async move |cx| {
+        let failed = cx
+            .background_executor()
+            .spawn(async move {
+                let current_target = || request_windows(generation, GENERATION.load(Ordering::Acquire), target, rf_win::window::foreground());
+                if current_target()
+                    && let Err(e) = input_panel::show_after_capture(view, current_target)
+                    && current_target()
+                {
+                    shared.panel_failed(view);
+                    log::warn!("{}: Windows could not open its input panel ({e}); falling back on Windows 10 if needed", view.shortcut());
+                    return Some(shared);
+                }
+                None
+            })
+            .await;
+        // Milestone 7 (Windows 10 Shell parity): on Windows 10 without Explorer, ITouchKeyboardExperienceManager
+        // is often unavailable; gracefully open RustyFiles' built-in Emoji/Clipboard panel instead of doing nothing.
+        if let Some(shared) = failed {
+            if !rf_win::osver::is_win11() {
+                let _ = cx.update(|cx| {
+                    if GENERATION.load(Ordering::Acquire) == generation {
+                        toggle(view, true, shared, cx);
+                    }
+                });
+            }
         }
-    }).detach();
+    })
+    .detach();
 }
 
 fn window_for(layout: Layout, cx: &mut App) -> Option<(WindowHandle<Panel>, isize)> {

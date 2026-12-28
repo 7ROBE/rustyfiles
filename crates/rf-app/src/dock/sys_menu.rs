@@ -605,9 +605,27 @@ impl MenuView {
         if !self.live() {
             return;
         }
+        let classic = cx
+            .try_global::<crate::settings::Settings>()
+            .is_some_and(|s| s.shell_cpl_mode == crate::settings::ShellCplPref::Classic);
         match act {
             Act::Uri(uri) => {
-                super::panel_parts::open_uri(uri);
+                // Honor Modern vs Classic Control Panel preference for Win+X system tools (Milestone 7).
+                let classic_cpl = if classic {
+                    match uri {
+                        "ms-settings:appsfeatures" => Some("appwiz.cpl"),
+                        "ms-settings:powersleep" => Some("powercfg.cpl"),
+                        "ms-settings:about" => Some("sysdm.cpl"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(cpl) = classic_cpl {
+                    Self::open_in_shell(PathBuf::from(cpl));
+                } else {
+                    super::panel_parts::open_uri(uri);
+                }
                 self.finish_chosen(cx);
             }
             Act::Open(file) => {
@@ -616,6 +634,11 @@ impl MenuView {
                 {
                     self.finish_chosen(cx);
                     cx.defer(crate::run_dialog::open);
+                    return;
+                }
+                if !classic && file.eq_ignore_ascii_case("ncpa.cpl") {
+                    super::panel_parts::open_uri("ms-settings:network");
+                    self.finish_chosen(cx);
                     return;
                 }
                 Self::open_in_shell(PathBuf::from(file));

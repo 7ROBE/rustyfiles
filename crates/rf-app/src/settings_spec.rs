@@ -528,6 +528,10 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_battery_block", Some(DockTray), Child),
     p("dock_network_speed", Some(DockTray), Top),
     p("dock_language_hint", Some(DockTray), Top),
+    p("shell_own_kbd_osd", Some(DockTray), Top),
+    p("shell_cpl_mode", Some(DockTray), Top),
+    p("shell_win10_acrylic", Some(DockTray), Top),
+    p("shell_idle_memory_trim", Some(DockTray), Top),
     // 1.3 dock/alttab
     p("shell_own_switcher", Some(DockAltTab), Hero),
     p("dock_switcher_hover_selects", Some(DockAltTab), Top),

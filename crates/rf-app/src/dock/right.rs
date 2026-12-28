@@ -1387,7 +1387,10 @@ fn tiling_pill(pal: Palette, k: f32, vertical: bool, cx: &App) -> Stateful<Div> 
             })
             .detach();
         })
-        .on_mouse_up(MouseButton::Right, |_, _, cx| {
+        .on_mouse_up(MouseButton::Right, |ev: &MouseUpEvent, _, cx| {
+            if ev.modifiers.shift {
+                return;
+            }
             cx.stop_propagation();
             crate::tiling::toggle_snap_layouts(cx);
         })

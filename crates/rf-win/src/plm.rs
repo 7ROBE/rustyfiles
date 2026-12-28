@@ -14,6 +14,12 @@ use std::time::Duration;
 
 /// The package family of Windows Settings (the `ms-settings:` links).
 pub const SETTINGS_FAMILY: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy";
+/// Common built-in Windows 10/11 Store app package families that can remain PLM-suspended without Explorer.
+pub const STORE_FAMILY: &str = "Microsoft.WindowsStore_8wekyb3d8bbwe";
+pub const PHOTOS_FAMILY: &str = "Microsoft.Windows.Photos_8wekyb3d8bbwe";
+pub const CALC_FAMILY: &str = "Microsoft.WindowsCalculator_8wekyb3d8bbwe";
+pub const CLOCK_FAMILY: &str = "Microsoft.WindowsAlarms_8wekyb3d8bbwe";
+pub const SECURITY_FAMILY: &str = "Microsoft.SecHealthUI_cw5n1h2txyewy";
 
 /// When the package is resumed after a launch: soon, and again in case the app was only being started at the first time.
 const NUDGES: [Duration; 3] = [Duration::from_millis(400), Duration::from_millis(1200), Duration::from_millis(3000)];
@@ -24,10 +30,28 @@ pub fn family_of_aumid(aumid: &str) -> Option<&str> {
     (!family.is_empty() && !app.is_empty() && family.contains('_')).then_some(family)
 }
 
-/// The package family a link opens, for the links whose app is known to start suspended.
+/// The package family a link opens, for the links whose app is known to start suspended on
+/// Windows 10 and Windows 11 when Explorer is not the shell (issue 2279 & Milestone 7).
 pub fn family_of_link(link: &str) -> Option<&'static str> {
-    let scheme = link.split_once(':')?.0;
-    scheme.eq_ignore_ascii_case("ms-settings").then_some(SETTINGS_FAMILY)
+    let scheme = link.split_once(':')?.0.trim();
+    if scheme.eq_ignore_ascii_case("ms-settings")
+        || scheme.eq_ignore_ascii_case("ms-settings-connectabledevices")
+        || scheme.eq_ignore_ascii_case("ms-availablenetworks")
+    {
+        Some(SETTINGS_FAMILY)
+    } else if scheme.eq_ignore_ascii_case("ms-windows-store") {
+        Some(STORE_FAMILY)
+    } else if scheme.eq_ignore_ascii_case("ms-photos") {
+        Some(PHOTOS_FAMILY)
+    } else if scheme.eq_ignore_ascii_case("ms-calculator") || scheme.eq_ignore_ascii_case("calculator") {
+        Some(CALC_FAMILY)
+    } else if scheme.eq_ignore_ascii_case("ms-clock") {
+        Some(CLOCK_FAMILY)
+    } else if scheme.eq_ignore_ascii_case("windowsdefender") {
+        Some(SECURITY_FAMILY)
+    } else {
+        None
+    }
 }
 
 /// After a launch of the app of package `family`: with no Explorer as the shell, its package is resumed on a thread of its own over
@@ -83,7 +107,11 @@ mod tests {
     fn only_settings_links_are_known_to_start_suspended() {
         assert_eq!(family_of_link("ms-settings:"), Some(SETTINGS_FAMILY));
         assert_eq!(family_of_link("MS-Settings:dateandtime"), Some(SETTINGS_FAMILY));
-        assert_eq!(family_of_link("ms-photos:viewer"), None);
+        assert_eq!(family_of_link("ms-settings-connectabledevices:devicediscovery"), Some(SETTINGS_FAMILY));
+        assert_eq!(family_of_link("ms-photos:viewer"), Some(PHOTOS_FAMILY));
+        assert_eq!(family_of_link("ms-windows-store://home"), Some(STORE_FAMILY));
+        assert_eq!(family_of_link("calculator:"), Some(CALC_FAMILY));
+        assert_eq!(family_of_link("windowsdefender://threat"), Some(SECURITY_FAMILY));
         assert_eq!(family_of_link(r"C:\Windows\notepad.exe"), None);
         assert_eq!(family_of_link("https://example.com"), None);
     }

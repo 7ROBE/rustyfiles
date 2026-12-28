@@ -36,6 +36,8 @@ mod convert_video_helper;
 #[cfg(windows)]
 mod cursor_blur;
 #[cfg(windows)]
+pub mod kbd_osd;
+#[cfg(windows)]
 pub mod tiling;
 mod convert_documents;
 mod aliases;
@@ -1940,13 +1942,33 @@ pub fn main() {
                     // A place of the shell (Control Panel, Fonts) goes through Explorer's own verb, which never comes back here
                     // (issue 2273: handed over as `explorer.exe ::{CLSID}`, it came back through our verb and the guard dropped it)
                     if rf_win::default_fm::is_shell_place(&arg) {
-                        rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
-                        if rf_win::default_fm::open_place_in_explorer(&arg) {
-                            rf_win::handover::trace("main: a place of the shell, opened by Explorer's own verb; this process ends");
-                            return;
+                        // In Shell mode (without explorer.exe), resolve known shell:::{CLSID} and
+                        // Control Panel links directly in Rust so Fonts/Startup open here and
+                        // Control Panel pages launch ms-settings: or control.exe cleanly.
+                        if !rf_win::shell_switch::explorer_is_shell() {
+                            let classic = settings::Settings::load_readonly()
+                                .is_some_and(|s| s.shell_cpl_mode == rf_settings::ShellCplPref::Classic);
+                            if let Some(action) = rf_win::shell_links::resolve_shell_link(&arg, classic) {
+                                match action {
+                                    rf_win::shell_links::ShellLinkAction::Folder(dir) => {
+                                        start = Some(Location::Path(dir));
+                                    }
+                                    other => {
+                                        let _ = rf_win::shell_links::execute_action(&other);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        if start.is_none() {
+                            rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
+                            if rf_win::default_fm::open_place_in_explorer(&arg) {
+                                rf_win::handover::trace("main: a place of the shell, opened by Explorer's own verb; this process ends");
+                                return;
+                            }
                         }
                     }
-                    if !rf_win::default_fm::forwarded_recently(&arg) {
+                    if start.is_none() && !rf_win::default_fm::forwarded_recently(&arg) {
                         rf_win::default_fm::note_forward(&arg);
                         rf_win::handover::trace("main: handed to Explorer, this process ends");
                         rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
@@ -1954,7 +1976,7 @@ pub fn main() {
                         return;
                     }
                 }
-                if shell_namespace {
+                if start.is_none() && shell_namespace {
                     return;
                 }
                 // a file path (or an archive type Windows browses but we don't, e.g. .cpio):

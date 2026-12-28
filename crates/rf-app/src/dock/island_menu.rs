@@ -106,6 +106,10 @@ pub enum Row {
     Shown(Status),
     /// The "Show desktop" strip after the bell, ticked while it is there.
     DesktopStrip,
+    /// The compact Virtual Desktop indicator pill (`1`, `1/2`, …) on the right island.
+    VDesktopPill,
+    /// The compact Tiling Mode indicator pill (`FLT`/`BSP`/`STK`/`COL`/`MON`) on the right island.
+    TilingPill,
     TrayCompact,
     TrayTwoRows,
     /// Every tray icon stands in the strip: no cap, nothing waits in the hidden-icons panel.
@@ -233,6 +237,8 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
             }
             if right && home {
                 v.push(Item::Separator);
+                v.push(Item::Row(Row::VDesktopPill));
+                v.push(Item::Row(Row::TilingPill));
                 v.push(Item::Row(Row::DesktopStrip));
                 if tray {
                     v.push(Item::Row(Row::TrayCompact));
@@ -793,6 +799,8 @@ impl MenuView {
             }
             Row::Hide(s) => crate::settings::update(cx, move |st| st.dock_status_hidden = status_order::with_hidden(&st.dock_status_hidden, s, false)),
             Row::DesktopStrip => crate::settings::update(cx, |st| st.dock_show_desktop = !st.dock_show_desktop),
+            Row::VDesktopPill => crate::settings::update(cx, |st| st.dock_vdesktop_pill = !st.dock_vdesktop_pill),
+            Row::TilingPill => crate::settings::update(cx, |st| st.dock_tiling_pill = !st.dock_tiling_pill),
             Row::TrayCompact => crate::settings::update(cx, |st| st.dock_tray_compact = !st.dock_tray_compact),
             Row::TrayTwoRows => crate::settings::update(cx, |st| st.dock_tray_two_rows = !st.dock_tray_two_rows),
             Row::TrayAllIcons => crate::settings::update(cx, |st| st.dock_tray_all_icons = !st.dock_tray_all_icons),
@@ -970,6 +978,8 @@ fn ticked(row: Row, cx: &App) -> Option<bool> {
     match row {
         Row::Shown(s) => Some(shown(s, cx)),
         Row::DesktopStrip => Some(st.is_some_and(|s| s.dock_show_desktop)),
+        Row::VDesktopPill => Some(st.is_some_and(|s| s.dock_vdesktop_pill)),
+        Row::TilingPill => Some(st.is_some_and(|s| s.dock_tiling_pill)),
         Row::TrayCompact => Some(st.is_some_and(|s| s.dock_tray_compact)),
         Row::TrayTwoRows => Some(st.is_some_and(|s| s.dock_tray_two_rows)),
         Row::TrayAllIcons => Some(st.is_some_and(|s| s.dock_tray_all_icons)),
@@ -988,6 +998,8 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::ShowDesktop => (Some(L::Monitor), t!("Masaüstünü göster").to_string(), Some(t!("Çift tık"))),
         Row::Shown(s) => (None, super::status_card::name(s).to_string(), None),
         Row::DesktopStrip => (None, t!("Masaüstünü göster şeridi").to_string(), None),
+        Row::VDesktopPill => (None, t!("Sanal masaüstü göstergesi").to_string(), None),
+        Row::TilingPill => (None, t!("Döşeme kipi göstergesi").to_string(), None),
         Row::TrayCompact => (None, t!("Tepsi simgeleri sık dursun").to_string(), None),
         Row::TrayTwoRows => (None, t!("Tepsi iki satırda").to_string(), None),
         Row::TrayAllIcons => (None, t!("Tüm tepsi simgeleri adada (^ paneli olmadan)").to_string(), None),
@@ -1321,7 +1333,7 @@ mod tests {
         let m = rows(&items(Spot::Glass, true, true, &offered, true));
         assert_eq!(&m[..2], [Row::TaskManager, Row::ShowDesktop]);
         assert!(m.contains(&Row::Shown(Status::Language)));
-        assert!(m.contains(&Row::TrayCompact) && m.contains(&Row::DesktopStrip) && m.contains(&Row::TrayAllIcons));
+        assert!(m.contains(&Row::TrayCompact) && m.contains(&Row::DesktopStrip) && m.contains(&Row::VDesktopPill) && m.contains(&Row::TilingPill) && m.contains(&Row::TrayAllIcons));
         assert_eq!(m.last(), Some(&Row::DockSettings));
         assert!(!super::offered(false, true).contains(&Status::Language), "one keyboard layout: no language symbol to offer");
         // a secondary monitor's right island has no symbols, tray or strip, only the dock's switches

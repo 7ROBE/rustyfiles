@@ -391,6 +391,12 @@ fn black(a: f32) -> Hsla {
     hsla(0.0, 0.0, 0.0, a)
 }
 
+/// Shared Desktop Cover image/thumbnail cache across all monitors in this process (Milestone 7):
+/// prevents spawning a duplicate 5-thread `rf-thumb` worker pool and duplicate icon/collage GPU
+/// textures for every additional display.
+struct SharedDesktopImages(Entity<ImageCache>);
+impl Global for SharedDesktopImages {}
+
 impl DesktopView {
     /// Whether the wallpaper read last is a running slideshow (the desktop's menu then offers its next picture, issue 206).
     pub(super) fn slideshow_running(&self) -> bool {
@@ -398,9 +404,15 @@ impl DesktopView {
         self.wall_src.as_ref().is_some_and(|w| w.slideshow.map_or(w.kind == rf_core::desktop::wallpaper::BackgroundKind::Slideshow, |s| s.running))
     }
 
-    /// What both kinds of view start with: the picture cache, the link to the Status Center, and the channel the worker threads report on.
+    /// What both kinds of view start with: the shared picture cache, the link to the Status Center, and the channel the worker threads report on.
     fn start(cx: &mut Context<Self>) -> (Entity<ImageCache>, mpsc::UnboundedSender<Msg>) {
-        let images = cx.new(ImageCache::new_foreground);
+        let images = if let Some(shared) = cx.try_global::<SharedDesktopImages>() {
+            shared.0.clone()
+        } else {
+            let created = cx.new(ImageCache::new_foreground);
+            cx.set_global(SharedDesktopImages(created.clone()));
+            created
+        };
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         // the file operations the desktop starts report to the Status Center, whose button and flyout belong to main windows: this
         // view shows the running one and the failures in its own strip

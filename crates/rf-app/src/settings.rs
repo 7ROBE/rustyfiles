@@ -30,6 +30,10 @@ impl SettingsExt for Settings {
         rf_win::elevate_ops::REUSE_SESSION.store(self.fileops_elevate_reuse_session, Ordering::Relaxed);
         #[cfg(windows)]
         crate::sync_file_dialogs_32bit(self.file_dialogs_32bit);
+        #[cfg(windows)]
+        rf_win::shell_links::set_prefer_classic(self.shell_cpl_mode == ShellCplPref::Classic);
+        #[cfg(windows)]
+        crate::glass_watch::set_win10_acrylic_fallback(self.shell_win10_acrylic);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
         rf_win::dock::layout::set_edge_gap(self.dock_edge_gap as f32);
         rf_win::dock::layout::set_icon_gap(self.dock_icon_gap as f32);
@@ -2132,6 +2136,26 @@ mod hidden_recent_tests {
         assert_eq!(super::effective_dock_font(&super::Settings { font: Some("   ".into()), ..Default::default() }), None);
         assert_eq!(super::effective_dock_font(&super::Settings { font: Some(" GoldmanUI ".into()), ..Default::default() }), Some("GoldmanUI".into()));
         assert_eq!(super::effective_dock_font(&super::Settings { font: Some("GoldmanUI".into()), dock_windows_font: true, ..Default::default() }), None);
+    }
+
+    #[test]
+    fn milestone7_settings_defaults_and_roundtrip() {
+        use super::{Settings, ShellCplPref};
+        let d = Settings::default();
+        assert_eq!(d.shell_cpl_mode, ShellCplPref::Modern);
+        assert!(d.shell_own_kbd_osd);
+        assert!(d.shell_win10_acrylic);
+        assert!(!d.shell_idle_memory_trim);
+        let mut s = d;
+        s.shell_cpl_mode = ShellCplPref::Classic;
+        s.shell_own_kbd_osd = false;
+        s.shell_win10_acrylic = false;
+        s.shell_idle_memory_trim = true;
+        let parsed = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert_eq!(parsed.shell_cpl_mode, ShellCplPref::Classic);
+        assert!(!parsed.shell_own_kbd_osd);
+        assert!(!parsed.shell_win10_acrylic);
+        assert!(parsed.shell_idle_memory_trim);
     }
 
     /// Measurement for the perf review (finding 3): `cargo test -p rf-app --lib settings_parse_timing --release -- --ignored --nocapture`

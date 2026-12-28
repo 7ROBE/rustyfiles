@@ -2982,6 +2982,14 @@ pub struct Settings {
     /// Crossfade duration in milliseconds when the desktop wallpaper changes or a slideshow advances (Milestone 6).
     /// 0 disables crossfade; default 550 ms.
     pub desktop_wallpaper_fade_ms: u16,
+    /// Legacy `shell:::{CLSID}` & Win+X Control Panel link routing: modern `ms-settings:` (default) vs classic `.cpl` applets (Milestone 7).
+    pub shell_cpl_mode: ShellCplPref,
+    /// Show rustyfiles' HyperGlass `Win+Space` keyboard layout switcher OSD instead of silent switching (Milestone 7).
+    pub shell_own_kbd_osd: bool,
+    /// Apply frosted Windows 10 Acrylic backdrop (`SetWindowCompositionAttribute`) on popups/flyouts when running on Windows 10 (Milestone 7).
+    pub shell_win10_acrylic: bool,
+    /// Periodically flush stale animation caches and trim idle working set in Shell mode every 5 minutes (Milestone 7, off by default).
+    pub shell_idle_memory_trim: bool,
     /// `desktop_live_wallpaper` was turned on by itself once, because Wallpaper Engine or Lively was seen running (`shell::cover`), or
     /// that was looked at and the user had it on already. Never again after that: turned off later, it is the user's choice.
     pub live_wallpaper_offered: bool,
@@ -3017,6 +3025,15 @@ pub struct Settings {
     /// The address of the Settings page shown last (`dock/look`); empty: Settings opens on the Overview.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+}
+
+/// Settings -> Dock: modern Windows Settings (`ms-settings:`) vs classic Control Panel (`.cpl`) for legacy `shell:::{CLSID}` & Win+X links (Milestone 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellCplPref {
+    #[default]
+    Modern,
+    Classic,
 }
 
 /// Settings -> Files: the number after the name of several items renamed to one name with F2 (issue 5754).
@@ -3779,6 +3796,10 @@ impl Default for Settings {
             desktop_hide_arrows: false,
             desktop_folder_2x2_previews: true,
             desktop_wallpaper_fade_ms: 550,
+            shell_cpl_mode: ShellCplPref::Modern,
+            shell_own_kbd_osd: true,
+            shell_win10_acrylic: true,
+            shell_idle_memory_trim: false,
             live_wallpaper_offered: false,
             live_wallpaper_notice_due: false,
             desktop_copy_windows: false,

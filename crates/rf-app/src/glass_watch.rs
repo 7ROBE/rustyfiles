@@ -1,11 +1,20 @@
 //! The dock retries lost glass. Popups keep their plain panel until they close.
 //! This module owns the native attachments and the dock's separate material policy.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use gpui::{Context, Task, Window, WindowBackgroundAppearance};
 use rf_ui::glass::{Phase as PopupPhase, poll_every};
 use rf_win::glass::GlassState;
+
+static WIN10_ACRYLIC_FALLBACK: AtomicBool = AtomicBool::new(true);
+
+/// Syncs `Settings::win10_acrylic_fallback` so Windows 10 popups/flyouts use frosted Acrylic via
+/// `SetWindowCompositionAttribute` whenever native HyperGlass / Win11 backdrops are unavailable.
+pub fn set_win10_acrylic_fallback(on: bool) {
+    WIN10_ACRYLIC_FALLBACK.store(on, Ordering::Relaxed);
+}
 
 /// How long to wait before trying again after the 1st, 2nd and 3rd failure. After the third retry fails the surface keeps its own fill
 /// for good (the dock's island until the dock is restarted, a popup until it closes): a glass that cannot be kept should not be
@@ -227,6 +236,9 @@ impl PopupGlass {
         let mut g = PopupGlass { hwnd, phase: PopupPhase::Failed, started: Instant::now() };
         // (respect `RUSTYFILES_NO_BACKDROP` without tying HyperGlass to Windows 11's `DWMWA_SYSTEMBACKDROP_TYPE`, see `dock/backdrop.rs`)
         if hwnd == 0 || !crate::settings::glass_available() {
+            if hwnd != 0 && WIN10_ACRYLIC_FALLBACK.load(Ordering::Relaxed) {
+                let _ = rf_win::window::set_win10_acrylic(hwnd, dark, true);
+            }
             return g;
         }
         crate::glass::set_liquid_popup(hwnd, true);
@@ -251,6 +263,9 @@ impl PopupGlass {
             log::warn!("popup glass: {why}");
             crate::glass::note_failure(&why);
             rf_win::glass::detach(hwnd); // clears the failed entry
+            if WIN10_ACRYLIC_FALLBACK.load(Ordering::Relaxed) {
+                let _ = rf_win::window::set_win10_acrylic(hwnd, dark, true);
+            }
         }
         g
     }
@@ -295,6 +310,7 @@ impl PopupGlass {
         }
         if self.hwnd != 0 {
             crate::glass::set_liquid_popup(self.hwnd, false);
+            let _ = rf_win::window::set_win10_acrylic(self.hwnd, false, false);
             self.hwnd = 0;
         }
     }

@@ -970,12 +970,8 @@ impl Actions for GpuiActions<'_> {
         crate::emoji_panel::key(key, session, self.cx);
     }
     fn next_layout(&mut self) {
-        // (a message to another program's window: off the UI thread, like the input panel)
-        self.cx.background_executor().spawn(async move {
-            if !input_panel::next_keyboard_layout() {
-                log::info!("win+space: no window in front to switch the keyboard layout of");
-            }
-        }).detach();
+        let show_osd = self.cx.try_global::<Settings>().is_none_or(|s| s.shell_own_kbd_osd);
+        crate::kbd_osd::trigger_next_layout(show_osd, self.cx);
     }
 
     fn dock_app(&mut self, n: u8) {
@@ -1469,6 +1465,32 @@ fn apply(cx: &mut App, role: Role) {
         crate::tiling::init_drag_overlay_watcher(cx);
         rf_win::tiling::sync(tiling_on, tiling_mode, tiling_gap, tiling_border, tiling_shift, tiling_replace_snap, &tiling_excl, &tiling_zones);
         rf_win::winanim::sync(anim_cfg);
+        let (cpl_classic, win10_acr, idle_trim) = cx
+            .try_global::<Settings>()
+            .map_or((false, true, false), |s| (s.shell_cpl_mode == crate::settings::ShellCplPref::Classic, s.shell_win10_acrylic, s.shell_idle_memory_trim));
+        rf_win::shell_links::set_prefer_classic(cpl_classic);
+        crate::glass_watch::set_win10_acrylic_fallback(win10_acr);
+        static STARTUP_TRIM: std::sync::Once = std::sync::Once::new();
+        STARTUP_TRIM.call_once(|| {
+            let _ = std::thread::Builder::new().name("rf-boot-memtrim".into()).spawn(|| {
+                std::thread::sleep(Duration::from_secs(12));
+                rf_win::memory::trim_working_set();
+            });
+        });
+        static IDLE_TRIM_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static IDLE_TRIM_STARTED: std::sync::Once = std::sync::Once::new();
+        IDLE_TRIM_ON.store(idle_trim, std::sync::atomic::Ordering::Relaxed);
+        if idle_trim {
+            IDLE_TRIM_STARTED.call_once(|| {
+                let _ = std::thread::Builder::new().name("rf-idle-memtrim".into()).spawn(|| loop {
+                    std::thread::sleep(Duration::from_secs(300));
+                    if IDLE_TRIM_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                        let (before, after) = rf_win::memory::optimize_shell_memory();
+                        log::debug!("idle memory trim: {} -> {}", rf_win::memory::format_mb(before), rf_win::memory::format_mb(after));
+                    }
+                });
+            });
+        }
     }
     // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);

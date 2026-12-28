@@ -882,6 +882,72 @@ mod hide_tests {
     }
 }
 
+/// Pure Windows 10 `SetWindowCompositionAttribute` accent-state & ABGR gradient selector (Milestone 7).
+/// Returns `None` on Windows 11 22H2+ (where native HyperGlass / `DWMWA_SYSTEMBACKDROP_TYPE` runs).
+pub fn win10_acrylic_policy(build: u32, dark: bool, enabled: bool) -> Option<(u32, u32)> {
+    if crate::osver::has_system_backdrops(build) {
+        return None;
+    }
+    if !enabled {
+        // ACCENT_DISABLED = 0
+        return Some((0, 0));
+    }
+    // Windows 10 1803 (build 17134)+ supports ACCENT_ENABLE_ACRYLICBLURBEHIND (4);
+    // older Windows 10 builds support ACCENT_ENABLE_BLURBEHIND (3).
+    let state = if build >= 17134 { 4 } else { 3 };
+    // ABGR tint: subtle dark charcoal or frosted light tint
+    let gradient = if dark { 0xCC_1E_1E_20 } else { 0xCC_F5_F5_F7 };
+    Some((state, gradient))
+}
+
+/// Applies or clears frosted Windows 10 Acrylic backdrop on `hwnd` via `user32!SetWindowCompositionAttribute`
+/// when running on Windows 10 / Windows 11 21H2 (builds without `DWMWA_SYSTEMBACKDROP_TYPE`).
+/// Clean no-op on Windows 11 22H2+.
+pub fn set_win10_acrylic(hwnd: isize, dark: bool, enabled: bool) -> bool {
+    let Some((accent_state, gradient_color)) = win10_acrylic_policy(crate::osver::build(), dark, enabled) else {
+        return false;
+    };
+    if hwnd == 0 {
+        return false;
+    }
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut std::ffi::c_void,
+        cb_data: usize,
+    }
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::core::{s, w};
+    let Some(func) = (unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok();
+        user32
+            .and_then(|m| GetProcAddress(m, s!("SetWindowCompositionAttribute")))
+            .map(|p| std::mem::transmute::<_, SetWcaFn>(p))
+    }) else {
+        return false;
+    };
+    let mut policy = AccentPolicy {
+        accent_state,
+        accent_flags: if accent_state == 4 { 2 } else { 0 },
+        gradient_color,
+        animation_id: 0,
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19, // WCA_ACCENT_POLICY
+        pv_data: (&mut policy as *mut AccentPolicy).cast(),
+        cb_data: std::mem::size_of::<AccentPolicy>(),
+    };
+    unsafe { func(HWND(hwnd as *mut _), &mut data) != 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,5 +960,19 @@ mod tests {
         assert_eq!(no_activate_reply(0x0201 /* WM_LBUTTONDOWN */), None);
         assert_eq!(no_activate_reply(0x0204 /* WM_RBUTTONDOWN */), None);
         assert_eq!(no_activate_reply(0), None);
+    }
+
+    #[test]
+    fn win10_acrylic_policy_targets_pre_22h2_builds_only() {
+        // Windows 10 21H2 / 22H2 (19044/19045) gets ACCENT_ENABLE_ACRYLICBLURBEHIND (4)
+        assert_eq!(win10_acrylic_policy(19045, true, true), Some((4, 0xCC_1E_1E_20)));
+        assert_eq!(win10_acrylic_policy(19044, false, true), Some((4, 0xCC_F5_F5_F7)));
+        // Older Windows 10 (16299) falls back to ACCENT_ENABLE_BLURBEHIND (3)
+        assert_eq!(win10_acrylic_policy(16299, true, true), Some((3, 0xCC_1E_1E_20)));
+        // Disabled clears accent (0)
+        assert_eq!(win10_acrylic_policy(19045, true, false), Some((0, 0)));
+        // Windows 11 22H2+ is a clean no-op
+        assert_eq!(win10_acrylic_policy(22621, true, true), None);
+        assert_eq!(win10_acrylic_policy(26300, true, true), None);
     }
 }

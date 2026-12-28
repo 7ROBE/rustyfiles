@@ -326,6 +326,8 @@ pub struct Keys {
         bool,
         bool,
     ),
+    /// Milestone 7: Control Panel routing, Win+Space OSD, Win10 Acrylic fallback, and idle memory trim.
+    pub milestone7: (crate::settings::ShellCplPref, bool, bool, bool),
 }
 
 impl Keys {
@@ -459,6 +461,12 @@ impl Keys {
                 s.shell_win_anim_speed,
                 s.shell_win_anim_hide_to_tray,
                 s.shell_win_anim_pause_fullscreen,
+            ),
+            milestone7: (
+                s.shell_cpl_mode,
+                s.shell_own_kbd_osd,
+                s.shell_win10_acrylic,
+                s.shell_idle_memory_trim,
             ),
         }
     }
@@ -678,6 +686,8 @@ pub const MENU_SETTINGS_PREFIX: &str = "\u{1}dock-menu-settings:";
 /// own: it writes the settings file, but the main rustyfiles reads that file only when it starts. Its Settings page kept showing the
 /// old value, and its next change of any setting wrote the old value back. The values travel in the message, so the main app needs
 /// no read of the file on its interface thread.
+fn default_true() -> bool { true }
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MenuSettings {
     status_hidden: Vec<String>,
@@ -693,6 +703,10 @@ pub struct MenuSettings {
     hide_recycle_bin: bool,
     hide_downloads: bool,
     show_task_manager: bool,
+    #[serde(default = "default_true")]
+    vdesktop_pill: bool,
+    #[serde(default = "default_true")]
+    tiling_pill: bool,
 }
 
 impl MenuSettings {
@@ -711,6 +725,8 @@ impl MenuSettings {
             hide_recycle_bin: s.dock_hide_recycle_bin,
             hide_downloads: s.dock_hide_downloads,
             show_task_manager: s.dock_show_task_manager,
+            vdesktop_pill: s.dock_vdesktop_pill,
+            tiling_pill: s.dock_tiling_pill,
         }
     }
 
@@ -728,6 +744,8 @@ impl MenuSettings {
         s.dock_hide_recycle_bin = self.hide_recycle_bin;
         s.dock_hide_downloads = self.hide_downloads;
         s.dock_show_task_manager = self.show_task_manager;
+        s.dock_vdesktop_pill = self.vdesktop_pill;
+        s.dock_tiling_pill = self.tiling_pill;
     }
 
     pub fn encode(&self) -> String {
@@ -783,6 +801,8 @@ mod tests {
         dock.dock_magnify = crate::settings::DockMagnify::Full;
         dock.dock_autohide = !dock.dock_autohide;
         dock.dock_labels = !dock.dock_labels;
+        dock.dock_vdesktop_pill = !dock.dock_vdesktop_pill;
+        dock.dock_tiling_pill = !dock.dock_tiling_pill;
         dock.dock_status_hidden = vec!["network".to_string()];
         let msg = MenuSettings::of(&dock).encode();
         assert!(msg.starts_with(MENU_SETTINGS_PREFIX) && !msg.contains('\n'), "one line on the pipe: {msg}");
@@ -834,7 +854,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, weather_fahrenheit: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_panel_stay_open: false, emoji_look: None, shell_clip_panel: false, clip_windows_backend: true, clip_keep_pins: false, fileops: (true, true, false), snip: (crate::settings::SnipAfterPref::Editor, false, true, false), shell_run_dialog: false, shell_run_dialog_size: 100, own_control_centre: true, volume_mixer: false, own_calendar: true, calendar_weeks: false, own_notifications: true, own_cast: true, own_project: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, tray_compact: false, tray_two_rows: false, tray_chevron_left: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, start_logo_round: false, battery_level: false, battery_block: false, network_speed: false, labels: false, pins_left: false, apps_left: false, left_centre: None, merge_left: false, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, app_menu_hidden: Vec::new(), middle_click_close: false, gap_menu: false, gap_click_at_once: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, unified: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false, false), task_manager: (false, String::new()), shell: [false; 6], desktop_only: false, corner_radius: 24, edge_gap: 4, icon_gap: 10, preview_size: 100, preview_close_ms: 300, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, thin_when_idle: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), active_accent: false, hide_volume_popup: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, preview_controls: false, switcher_per_mon: (crate::settings::SwitcherMonitorPref::Cursor, crate::settings::SwitcherScopePref::CursorMonitor, crate::settings::SwitcherMonitorPref::Primary, crate::settings::SwitcherScopePref::AllMonitors), vdesktop_and_borders: (true, true, true, "devenv.exe".into()), tiling: (true, crate::settings::TilingModePref::Floating, 8, true, true, true, true, false, true, "Taskmgr.exe, SnippingTool.exe".into(), String::new()), win_anim: (true, crate::settings::WinAnimMinimizePref::Genie, crate::settings::WinAnimOpenClosePref::ScaleFade, crate::settings::WinAnimWorkspacePref::Slide, 100, true, true) }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, weather_fahrenheit: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_panel_stay_open: false, emoji_look: None, shell_clip_panel: false, clip_windows_backend: true, clip_keep_pins: false, fileops: (true, true, false), snip: (crate::settings::SnipAfterPref::Editor, false, true, false), shell_run_dialog: false, shell_run_dialog_size: 100, own_control_centre: true, volume_mixer: false, own_calendar: true, calendar_weeks: false, own_notifications: true, own_cast: true, own_project: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, tray_compact: false, tray_two_rows: false, tray_chevron_left: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, start_logo_round: false, battery_level: false, battery_block: false, network_speed: false, labels: false, pins_left: false, apps_left: false, left_centre: None, merge_left: false, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, app_menu_hidden: Vec::new(), middle_click_close: false, gap_menu: false, gap_click_at_once: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, unified: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false, false), task_manager: (false, String::new()), shell: [false; 6], desktop_only: false, corner_radius: 24, edge_gap: 4, icon_gap: 10, preview_size: 100, preview_close_ms: 300, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, thin_when_idle: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), active_accent: false, hide_volume_popup: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, preview_controls: false, switcher_per_mon: (crate::settings::SwitcherMonitorPref::Cursor, crate::settings::SwitcherScopePref::CursorMonitor, crate::settings::SwitcherMonitorPref::Primary, crate::settings::SwitcherScopePref::AllMonitors), vdesktop_and_borders: (true, true, true, "devenv.exe".into()), tiling: (true, crate::settings::TilingModePref::Floating, 8, true, true, true, true, false, true, "Taskmgr.exe, SnippingTool.exe".into(), String::new()), win_anim: (true, crate::settings::WinAnimMinimizePref::Genie, crate::settings::WinAnimOpenClosePref::ScaleFade, crate::settings::WinAnimWorkspacePref::Slide, 100, true, true), milestone7: (crate::settings::ShellCplPref::Modern, true, true, false) }
     }
 
     #[test]

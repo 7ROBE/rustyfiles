@@ -124,7 +124,45 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
                 }
             }))
     });
-    let inner = v_flex().child(card_body(p, L::ArrowUpDown, t!("Ağ, ses, pil ve dil simgeleri").into(), Some(desc().into()), None)).children(rows);
+    let vdesktop_on = s.dock_vdesktop_pill;
+    let tiling_on = s.dock_tiling_pill;
+    let pill_row = |id: &'static str, icon_name: L, label: &'static str, shown: bool, on_toggle: Box<dyn Fn(&mut App)>| {
+        h_flex()
+            .id(id)
+            .h(px(44.))
+            .pl(px(50.))
+            .pr_4()
+            .gap_3()
+            .items_center()
+            .border_t_1()
+            .border_color(p.border)
+            .child(Icon::new(icon_name).size(icon::MD).text_color(if shown { p.text } else { p.text_secondary }))
+            .child(div().flex_1().min_w_0().text_sm().text_color(if shown { p.text } else { p.text_secondary }).child(label))
+            .child(switch(SharedString::from(format!("{id}-switch")), p, shown, move |_, cx| {
+                if live {
+                    on_toggle(cx);
+                }
+            }))
+    };
+    let vdesktop_row = pill_row(
+        "dock-status-vdesktop-pill",
+        L::Layers,
+        t!("Sanal masaüstü göstergesi"),
+        vdesktop_on,
+        Box::new(move |cx| settings::update(cx, |st| st.dock_vdesktop_pill = !vdesktop_on)),
+    );
+    let tiling_row = pill_row(
+        "dock-status-tiling-pill",
+        L::LayoutGrid,
+        t!("Döşeme kipi göstergesi"),
+        tiling_on,
+        Box::new(move |cx| settings::update(cx, |st| st.dock_tiling_pill = !tiling_on)),
+    );
+    let inner = v_flex()
+        .child(card_body(p, L::ArrowUpDown, t!("Ağ, ses, pil ve dil simgeleri").into(), Some(desc().into()), None))
+        .children(rows)
+        .child(vdesktop_row)
+        .child(tiling_row);
     shell(p).child(if live { inner } else { inner.opacity(0.55) })
 }
 
