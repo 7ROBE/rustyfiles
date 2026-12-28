@@ -174,14 +174,18 @@ pub fn eject(drive_letter: char) -> anyhow::Result<()> {
     let root = format!("{letter}:\\");
     let rw = wide(&root);
     let t = unsafe { GetDriveTypeW(PCWSTR(rw.as_ptr())) };
+    // Mounted virtual ISO/IMG/VHD/VHDX drives detach cleanly via virtdisk.dll (`DetachVirtualDisk`)
+    // so the virtual drive letter disappears completely instead of remaining as "No media in drive".
+    if matches!(t, 2 | 3 | 5) && matches!(crate::disc_mount::detach_virtual_disk_drive(letter), Ok(true)) {
+        return Ok(());
+    }
     anyhow::ensure!(may_eject(t, t == 3 && crate::drives::external_bus(letter)), crate::tr::tr("{letter}: sürücüsü çıkarılabilir değil").replace("{letter}", &letter.to_string()));
     // an external hard disk or SSD: asked of the device manager, which says who refuses; the shell's verb below answered for such
     // a disk with a box of its own and nothing a program can read (see `device_eject`)
     if t == 3 {
         return crate::device_eject::eject(letter);
     }
-    // optical / mounted virtual ISO/IMG CD-ROM: eject natively via IOCTL_STORAGE_EJECT_MEDIA
-    // so unmounting disc images works 100% Explorer-free without shell verbs.
+    // physical optical drive (CD/DVD burner): eject tray natively via IOCTL_STORAGE_EJECT_MEDIA
     if t == 5 && crate::disc_mount::eject_optical_drive(letter).is_ok() {
         return Ok(());
     }

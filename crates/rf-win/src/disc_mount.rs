@@ -47,6 +47,9 @@ const ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME: u32 = 0x0000_0004;
 
 const DETACH_VIRTUAL_DISK_FLAG_NONE: u32 = 0;
 
+const GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES: u32 = 1;
+const STORAGE_DEPENDENCY_INFO_VERSION_2: u32 = 2;
+
 /// `CTL_CODE(IOCTL_STORAGE_BASE, 0x0202, METHOD_BUFFERED, FILE_READ_ACCESS)`
 const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
 /// `CTL_CODE(IOCTL_STORAGE_BASE, 0x0420, METHOD_BUFFERED, FILE_ANY_ACCESS)`
@@ -57,6 +60,27 @@ const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
 struct VirtualStorageType {
     device_id: u32,
     vendor_id: GUID,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StorageDependencyInfoType2 {
+    dependency_type_flags: u32,
+    provider_specific_flags: u32,
+    virtual_storage_type: VirtualStorageType,
+    ancestor_level: u32,
+    dependency_device_name: *const u16,
+    host_volume_name: *const u16,
+    dependent_volume_name: *const u16,
+    dependent_volume_relative_path: *const u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StorageDependencyInfoV2Header {
+    version: u32,
+    number_entries: u32,
+    entry0: StorageDependencyInfoType2,
 }
 
 #[repr(C)]
@@ -97,11 +121,20 @@ type GetVirtualDiskPhysicalPathFn = unsafe extern "system" fn(
     disk_path: *mut u16,
 ) -> u32;
 
+type GetStorageDependencyInformationFn = unsafe extern "system" fn(
+    object_handle: HANDLE,
+    flags: u32,
+    storage_dependency_info_size: u32,
+    storage_dependency_info: *mut c_void,
+    size_used: *mut u32,
+) -> u32;
+
 struct VirtDiskApi {
     open: OpenVirtualDiskFn,
     attach: AttachVirtualDiskFn,
     detach: DetachVirtualDiskFn,
     physical_path: GetVirtualDiskPhysicalPathFn,
+    get_dependency_info: GetStorageDependencyInformationFn,
 }
 
 fn api() -> anyhow::Result<&'static VirtDiskApi> {
@@ -117,11 +150,14 @@ fn api() -> anyhow::Result<&'static VirtDiskApi> {
             .ok_or_else(|| "virtdisk.dll missing DetachVirtualDisk".to_string())?;
         let physical_path = GetProcAddress(dll, s!("GetVirtualDiskPhysicalPath"))
             .ok_or_else(|| "virtdisk.dll missing GetVirtualDiskPhysicalPath".to_string())?;
+        let get_dependency_info = GetProcAddress(dll, s!("GetStorageDependencyInformation"))
+            .ok_or_else(|| "virtdisk.dll missing GetStorageDependencyInformation".to_string())?;
         Ok(VirtDiskApi {
             open: std::mem::transmute(open),
             attach: std::mem::transmute(attach),
             detach: std::mem::transmute(detach),
             physical_path: std::mem::transmute(physical_path),
+            get_dependency_info: std::mem::transmute(get_dependency_info),
         })
     });
     res.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
@@ -452,12 +488,146 @@ pub fn unmount_disc_image(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ejects an optical or virtual mounted `.iso`/`.img` CD/DVD drive by drive letter (`'F'`) using
-/// `IOCTL_STORAGE_EJECT_MEDIA` — works natively with zero Explorer dependency and no admin rights.
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 4096 && unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) }))
+}
+
+/// Joins a `HostVolumeName` (`\\?\Volume{GUID}\` or `\\?\Volume{GUID}`) and a
+/// `DependentVolumeRelativePath` (`\Downloads\foo.iso`) into a valid Win32 backing file path. Pure.
+pub fn combine_host_volume_path(host_volume: &str, relative_path: &str) -> Option<String> {
+    let host = host_volume.trim().trim_end_matches('\\');
+    let rel = relative_path.trim();
+    if host.is_empty() || rel.is_empty() {
+        return None;
+    }
+    if rel.starts_with('\\') {
+        Some(format!("{host}{rel}"))
+    } else {
+        Some(format!("{host}\\{rel}"))
+    }
+}
+
+/// Queries `GetStorageDependencyInformation(GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, V2)` on a
+/// mounted drive letter (`'F'`) and returns `(VirtualStorageType, backing_file_path)` when the
+/// drive is backed by a Windows Virtual Disk (`.iso`, `.img`, `.vhd`, `.vhdx`).
+fn virtual_backing_for_drive(api: &VirtDiskApi, letter: char) -> Option<(VirtualStorageType, String)> {
+    let up = letter.to_ascii_uppercase();
+    if !up.is_ascii_uppercase() {
+        return None;
+    }
+    let dev = wide(&format!(r"\\.\{up}:"));
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(dev.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .ok()?;
+    let h = OwnedHandle(h);
+
+    let mut raw = vec![0u64; 1024]; // 8 KiB, 8-byte aligned
+    let mut used = 0u32;
+    let ptr = raw.as_mut_ptr().cast::<c_void>();
+    let size = (raw.len() * std::mem::size_of::<u64>()) as u32;
+    unsafe {
+        std::ptr::write(ptr.cast::<u32>(), STORAGE_DEPENDENCY_INFO_VERSION_2);
+    }
+    let rc = unsafe {
+        (api.get_dependency_info)(
+            h.0,
+            GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES,
+            size,
+            ptr,
+            &mut used,
+        )
+    };
+    if rc != ERROR_SUCCESS.0 || (used as usize) < std::mem::size_of::<StorageDependencyInfoV2Header>() {
+        return None;
+    }
+    let hdr = unsafe { std::ptr::read(ptr.cast::<StorageDependencyInfoV2Header>()) };
+    if hdr.number_entries == 0 {
+        return None;
+    }
+    let host_vol = unsafe { wide_ptr_to_string(hdr.entry0.host_volume_name) }?;
+    let rel_path = unsafe { wide_ptr_to_string(hdr.entry0.dependent_volume_relative_path) }?;
+    let full = combine_host_volume_path(&host_vol, &rel_path)?;
+    Some((hdr.entry0.virtual_storage_type, full))
+}
+
+/// Returns `true` if `letter` is a currently attached Windows Virtual Disk (`.iso`/`.img`/`.vhd`/`.vhdx`).
+pub fn is_virtual_disk_drive(letter: char) -> bool {
+    api().ok().and_then(|a| virtual_backing_for_drive(a, letter)).is_some()
+}
+
+/// Detaches a mounted virtual disc/disk drive (`.iso`, `.img`, `.vhd`, `.vhdx`) by drive letter
+/// via `GetStorageDependencyInformation` + `OpenVirtualDisk(DETACH)` + `DetachVirtualDisk`.
+///
+/// Unlike `IOCTL_STORAGE_EJECT_MEDIA` (which only unloads the disc media and leaves an empty
+/// "DVD Drive (F:) — No media in drive" behind), `DetachVirtualDisk` cleanly removes the virtual
+/// drive device and drive letter completely — matching Windows Explorer's Eject on mounted ISOs.
+/// Returns `Ok(true)` if the drive was a virtual disk and was detached, `Ok(false)` if not a virtual disk.
+pub fn detach_virtual_disk_drive(letter: char) -> anyhow::Result<bool> {
+    let up = letter.to_ascii_uppercase();
+    anyhow::ensure!(up.is_ascii_uppercase(), "Invalid drive letter: {letter}");
+    let api = api()?;
+    let Some((st, backing_path)) = virtual_backing_for_drive(api, up) else {
+        return Ok(false);
+    };
+    let path_w = wide(&backing_path);
+    let mut vh = HANDLE::default();
+    let rc = unsafe {
+        (api.open)(
+            &st as *const VirtualStorageType,
+            PCWSTR(path_w.as_ptr()),
+            VIRTUAL_DISK_ACCESS_DETACH,
+            OPEN_VIRTUAL_DISK_FLAG_NONE,
+            std::ptr::null(),
+            &mut vh,
+        )
+    };
+    if rc != ERROR_SUCCESS.0 || vh.is_invalid() || vh.0.is_null() {
+        return Err(win32_err(rc, "OpenVirtualDisk(DETACH)"));
+    }
+    let vh = OwnedHandle(vh);
+    let drc = unsafe { (api.detach)(vh.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) };
+    if drc != ERROR_SUCCESS.0 {
+        return Err(win32_err(drc, "DetachVirtualDisk"));
+    }
+    // Wait briefly for Windows PnP to remove the virtual drive letter from GetLogicalDrives()
+    let bit = 1u32 << (up as u8 - b'A');
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while (unsafe { GetLogicalDrives() } & bit) != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    Ok(true)
+}
+
+/// Ejects an optical or virtual mounted `.iso`/`.img` CD/DVD drive by drive letter (`'F'`).
+/// For mounted virtual ISOs/IMGs, calls `DetachVirtualDisk` so the virtual DVD drive disappears
+/// completely instead of staying behind as an empty "No media in drive" shell. For physical
+/// CD/DVD drives, falls back to `IOCTL_STORAGE_EJECT_MEDIA`.
 /// Blocking: call off the UI thread.
 pub fn eject_optical_drive(letter: char) -> anyhow::Result<()> {
     let up = letter.to_ascii_uppercase();
     anyhow::ensure!(up.is_ascii_uppercase(), "Invalid drive letter: {letter}");
+    if detach_virtual_disk_drive(up)? {
+        return Ok(());
+    }
     let dtype = drive_type(up);
     anyhow::ensure!(dtype == 5, "Drive {up}: is not an optical or mounted disc drive");
 
@@ -540,5 +710,18 @@ mod tests {
         assert!(mount_disc_image(Path::new(r"C:\nonexistent\test.zip")).is_err());
         assert!(mount_disc_image(Path::new(r"C:\nonexistent\test.iso")).is_err());
         assert!(eject_optical_drive('C').is_err());
+    }
+
+    #[test]
+    fn combine_host_volume_path_joins_volume_guid_and_relative_iso_path() {
+        assert_eq!(
+            combine_host_volume_path(r"\\?\Volume{1481952c-2283-4bc0-a6f6-6b74335b6108}\", r"\Downloads\ubuntu.iso"),
+            Some(r"\\?\Volume{1481952c-2283-4bc0-a6f6-6b74335b6108}\Downloads\ubuntu.iso".to_string())
+        );
+        assert_eq!(
+            combine_host_volume_path(r"\\?\Volume{abc}", r"Images\disc.img"),
+            Some(r"\\?\Volume{abc}\Images\disc.img".to_string())
+        );
+        assert_eq!(combine_host_volume_path("", r"\a.iso"), None);
     }
 }
