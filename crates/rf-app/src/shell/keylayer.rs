@@ -231,6 +231,20 @@ pub trait Actions {
     fn vdesktop_next(&mut self);
     /// Win+Ctrl+F4: close the current virtual desktop.
     fn vdesktop_close(&mut self);
+    /// Win+Z: HyperGlass Snap Layouts flyout.
+    fn toggle_snap_layouts(&mut self);
+    /// Win+Alt+Arrows (or H/J/K/L): focus tiled neighbor.
+    fn tile_focus(&mut self, dir: rf_core::tiling::Direction);
+    /// Win+Alt+Shift+Arrows (or H/J/K/L): swap tiled neighbor.
+    fn tile_swap(&mut self, dir: rf_core::tiling::Direction);
+    /// Win+Alt+Plus / Minus: resize split ratio.
+    fn tile_resize(&mut self, delta: f32);
+    /// Win+Alt+T: cycle active monitor's tiling mode.
+    fn tile_cycle_mode(&mut self);
+    /// Win+Alt+F: toggle floating on the foreground window.
+    fn tile_toggle_float(&mut self);
+    /// Win+Alt+M: toggle Monocle focus-zoom mode.
+    fn tile_toggle_monocle(&mut self);
     /// Win+Shift+S: our screen snip.
     fn start_snip(&mut self);
     /// Win+Arrows / Win+Shift+Left/Right: Aero Snap & cross-monitor window movement.
@@ -472,6 +486,66 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
                 a.vdesktop_close();
                 a.log("win+ctrl+f4: closed current virtual desktop");
             }
+        }
+        Posted::WinCombo(Combo::SnapLayouts) => {
+            if log_only {
+                a.log("win+z: would open Snap Layouts flyout (log only)");
+            } else {
+                a.toggle_snap_layouts();
+                a.log("win+z: toggled Snap Layouts flyout");
+            }
+        }
+        Posted::WinCombo(Combo::TileFocusLeft) => {
+            if !log_only { a.tile_focus(rf_core::tiling::Direction::Left); }
+            a.log("win+alt+left: tiling focus left");
+        }
+        Posted::WinCombo(Combo::TileFocusRight) => {
+            if !log_only { a.tile_focus(rf_core::tiling::Direction::Right); }
+            a.log("win+alt+right: tiling focus right");
+        }
+        Posted::WinCombo(Combo::TileFocusUp) => {
+            if !log_only { a.tile_focus(rf_core::tiling::Direction::Up); }
+            a.log("win+alt+up: tiling focus up");
+        }
+        Posted::WinCombo(Combo::TileFocusDown) => {
+            if !log_only { a.tile_focus(rf_core::tiling::Direction::Down); }
+            a.log("win+alt+down: tiling focus down");
+        }
+        Posted::WinCombo(Combo::TileSwapLeft) => {
+            if !log_only { a.tile_swap(rf_core::tiling::Direction::Left); }
+            a.log("win+alt+shift+left: tiling swap left");
+        }
+        Posted::WinCombo(Combo::TileSwapRight) => {
+            if !log_only { a.tile_swap(rf_core::tiling::Direction::Right); }
+            a.log("win+alt+shift+right: tiling swap right");
+        }
+        Posted::WinCombo(Combo::TileSwapUp) => {
+            if !log_only { a.tile_swap(rf_core::tiling::Direction::Up); }
+            a.log("win+alt+shift+up: tiling swap up");
+        }
+        Posted::WinCombo(Combo::TileSwapDown) => {
+            if !log_only { a.tile_swap(rf_core::tiling::Direction::Down); }
+            a.log("win+alt+shift+down: tiling swap down");
+        }
+        Posted::WinCombo(Combo::TileGrow) => {
+            if !log_only { a.tile_resize(0.05); }
+            a.log("win+alt+plus: tiling grow split");
+        }
+        Posted::WinCombo(Combo::TileShrink) => {
+            if !log_only { a.tile_resize(-0.05); }
+            a.log("win+alt+minus: tiling shrink split");
+        }
+        Posted::WinCombo(Combo::TileCycleMode) => {
+            if !log_only { a.tile_cycle_mode(); }
+            a.log("win+alt+t: cycled tiling mode");
+        }
+        Posted::WinCombo(Combo::TileToggleFloat) => {
+            if !log_only { a.tile_toggle_float(); }
+            a.log("win+alt+f: toggled window floating");
+        }
+        Posted::WinCombo(Combo::TileToggleMonocle) => {
+            if !log_only { a.tile_toggle_monocle(); }
+            a.log("win+alt+m: toggled monocle mode");
         }
         Posted::WinCombo(Combo::Snip) => {
             if log_only {
@@ -746,7 +820,10 @@ impl Actions for GpuiActions<'_> {
         self.cx
             .spawn(async move |cx| {
                 cx.background_executor().spawn(async move { rf_win::vdesktop::create_and_switch(&prefix); }).await;
-                cx.update(|cx| cx.refresh_windows());
+                cx.update(|cx| {
+                    crate::shell::switcher::reload_if_task_view(cx);
+                    cx.refresh_windows();
+                });
             })
             .detach();
     }
@@ -756,7 +833,10 @@ impl Actions for GpuiActions<'_> {
             .spawn(async move |cx| {
                 let switched = cx.background_executor().spawn(async move { rf_win::vdesktop::switch_prev() }).await;
                 if switched {
-                    cx.update(|cx| cx.refresh_windows());
+                    cx.update(|cx| {
+                        crate::shell::switcher::reload_if_task_view(cx);
+                        cx.refresh_windows();
+                    });
                 }
             })
             .detach();
@@ -767,7 +847,10 @@ impl Actions for GpuiActions<'_> {
             .spawn(async move |cx| {
                 let switched = cx.background_executor().spawn(async move { rf_win::vdesktop::switch_next() }).await;
                 if switched {
-                    cx.update(|cx| cx.refresh_windows());
+                    cx.update(|cx| {
+                        crate::shell::switcher::reload_if_task_view(cx);
+                        cx.refresh_windows();
+                    });
                 }
             })
             .detach();
@@ -778,8 +861,57 @@ impl Actions for GpuiActions<'_> {
             .spawn(async move |cx| {
                 let closed = cx.background_executor().spawn(async move { rf_win::vdesktop::close_current() }).await;
                 if closed {
-                    cx.update(|cx| cx.refresh_windows());
+                    cx.update(|cx| {
+                        crate::shell::switcher::reload_if_task_view(cx);
+                        cx.refresh_windows();
+                    });
                 }
+            })
+            .detach();
+    }
+
+    fn toggle_snap_layouts(&mut self) {
+        crate::tiling::toggle_snap_layouts(self.cx);
+    }
+
+    fn tile_focus(&mut self, dir: rf_core::tiling::Direction) {
+        self.cx.background_executor().spawn(async move {
+            rf_win::tiling::focus_dir(dir);
+        }).detach();
+    }
+
+    fn tile_swap(&mut self, dir: rf_core::tiling::Direction) {
+        self.cx.background_executor().spawn(async move {
+            rf_win::tiling::swap_dir(dir);
+        }).detach();
+    }
+
+    fn tile_resize(&mut self, delta: f32) {
+        self.cx.background_executor().spawn(async move {
+            rf_win::tiling::resize_focused(delta);
+        }).detach();
+    }
+
+    fn tile_cycle_mode(&mut self) {
+        self.cx
+            .spawn(async move |cx| {
+                cx.background_executor().spawn(async move { rf_win::tiling::cycle_mode_for_focused(); }).await;
+                cx.update(|cx| cx.refresh_windows());
+            })
+            .detach();
+    }
+
+    fn tile_toggle_float(&mut self) {
+        self.cx.background_executor().spawn(async move {
+            rf_win::tiling::toggle_float_focused();
+        }).detach();
+    }
+
+    fn tile_toggle_monocle(&mut self) {
+        self.cx
+            .spawn(async move |cx| {
+                cx.background_executor().spawn(async move { rf_win::tiling::toggle_monocle_for_focused(); }).await;
+                cx.update(|cx| cx.refresh_windows());
             })
             .detach();
     }
@@ -794,9 +926,14 @@ impl Actions for GpuiActions<'_> {
     }
 
     fn snap_window(&mut self, cmd: rf_core::winsnap::SnapCommand) {
+        let fg = rf_win::dock::foreground_root();
+        let wants_assist = matches!(cmd, rf_core::winsnap::SnapCommand::Left | rf_core::winsnap::SnapCommand::Right);
         self.cx.background_executor().spawn(async move {
             let _ = rf_win::winsnap::apply(cmd);
         }).detach();
+        if wants_assist {
+            crate::tiling::maybe_open_snap_assist_after_hotkey(fg, self.cx);
+        }
     }
 
     fn minimize_all(&mut self) {
@@ -1244,18 +1381,72 @@ fn apply(cx: &mut App, role: Role) {
     crate::snip::set_backup_hotkey(snip_backup, cx);
     // (Alt+` left to the program in front: issue 4712)
     let grave_left = cx.try_global::<Settings>().is_some_and(|s| s.dock_switcher_leave_grave);
-    let (own_cc, own_notes, own_cal, vdesktop_on, inv_borders, inv_borders_excl) = cx
+    let (own_cc, own_notes, own_cal, vdesktop_on, inv_borders, inv_borders_excl, tiling_cfg, anim_cfg) = cx
         .try_global::<Settings>()
-        .map_or((false, false, false, true, true, String::new()), |s| {
+        .map_or(
             (
-                s.dock_own_control_centre,
-                s.dock_own_notifications,
-                s.dock_own_calendar,
-                s.shell_virtual_desktops,
-                s.shell_invisible_borders,
-                s.shell_invisible_borders_exclude.clone(),
-            )
-        });
+                false,
+                false,
+                false,
+                true,
+                true,
+                String::new(),
+                (true, rf_core::tiling::TilingMode::Floating, 8i32, true, true, false, String::new(), String::new()),
+                rf_win::winanim::AnimConfig::default(),
+            ),
+            |s| {
+                let min_style = match s.shell_win_anim_minimize {
+                    crate::settings::WinAnimMinimizePref::Genie => rf_win::winanim::MinimizeStyle::Genie,
+                    crate::settings::WinAnimMinimizePref::Scale => rf_win::winanim::MinimizeStyle::Scale,
+                    crate::settings::WinAnimMinimizePref::Slide => rf_win::winanim::MinimizeStyle::Slide,
+                    crate::settings::WinAnimMinimizePref::Swell => rf_win::winanim::MinimizeStyle::Swell,
+                    crate::settings::WinAnimMinimizePref::Off => rf_win::winanim::MinimizeStyle::Off,
+                };
+                let oc_style = match s.shell_win_anim_open_close {
+                    crate::settings::WinAnimOpenClosePref::ScaleFade => rf_win::winanim::OpenCloseStyle::ScaleFade,
+                    crate::settings::WinAnimOpenClosePref::Slide => rf_win::winanim::OpenCloseStyle::Slide,
+                    crate::settings::WinAnimOpenClosePref::SquareShatter => rf_win::winanim::OpenCloseStyle::SquareShatter,
+                    crate::settings::WinAnimOpenClosePref::ThanosDissolve => rf_win::winanim::OpenCloseStyle::ThanosDissolve,
+                    crate::settings::WinAnimOpenClosePref::RetroTvOff => rf_win::winanim::OpenCloseStyle::RetroTvOff,
+                    crate::settings::WinAnimOpenClosePref::CyberGlitch => rf_win::winanim::OpenCloseStyle::CyberGlitch,
+                    crate::settings::WinAnimOpenClosePref::PixelMelt => rf_win::winanim::OpenCloseStyle::PixelMelt,
+                    crate::settings::WinAnimOpenClosePref::Off => rf_win::winanim::OpenCloseStyle::Off,
+                };
+                let ws_style = match s.shell_win_anim_workspace {
+                    crate::settings::WinAnimWorkspacePref::Slide => rf_win::winanim::WorkspaceStyle::Slide,
+                    crate::settings::WinAnimWorkspacePref::Fade => rf_win::winanim::WorkspaceStyle::Fade,
+                    crate::settings::WinAnimWorkspacePref::Off => rf_win::winanim::WorkspaceStyle::Off,
+                };
+                (
+                    s.dock_own_control_centre,
+                    s.dock_own_notifications,
+                    s.dock_own_calendar,
+                    s.shell_virtual_desktops,
+                    s.shell_invisible_borders,
+                    s.shell_invisible_borders_exclude.clone(),
+                    (
+                        s.shell_tiling_enabled,
+                        s.shell_tiling_default_mode.to_core(),
+                        s.shell_tiling_gap as i32,
+                        s.shell_tiling_active_border,
+                        s.shell_tiling_shift_drag,
+                        s.shell_tiling_vim_keys,
+                        s.shell_tiling_exclude.clone(),
+                        s.tiling_custom_zones.clone(),
+                    ),
+                    rf_win::winanim::AnimConfig {
+                        enabled: s.shell_win_anim_enabled,
+                        minimize: min_style,
+                        open_close: oc_style,
+                        workspace: ws_style,
+                        speed_pct: s.shell_win_anim_speed,
+                        hide_to_tray: s.shell_win_anim_hide_to_tray,
+                        pause_fullscreen: s.shell_win_anim_pause_fullscreen,
+                    },
+                )
+            },
+        );
+    let (tiling_on, tiling_mode, tiling_gap, tiling_border, tiling_shift, tiling_vim, tiling_excl, tiling_zones) = tiling_cfg;
     if role == Role::Dock {
         static VDESK_INIT: std::sync::Once = std::sync::Once::new();
         VDESK_INIT.call_once(|| {
@@ -1266,6 +1457,10 @@ fn apply(cx: &mut App, role: Role) {
         });
         rf_win::vdesktop::set_enabled(vdesktop_on);
         rf_win::winborders::sync(inv_borders, &inv_borders_excl);
+        crate::tiling::init_drag_overlay_watcher(cx);
+        rf_win::tiling::sync(tiling_on, tiling_mode, tiling_gap, tiling_border, tiling_shift, &tiling_excl, &tiling_zones);
+        crate::winanim_overlay::init_watcher(cx);
+        rf_win::winanim::sync(anim_cfg);
     }
     // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)
     let leave_digits = cx.try_global::<Settings>().is_some_and(|s| s.dock_leave_digits);
@@ -1290,6 +1485,8 @@ fn apply(cx: &mut App, role: Role) {
     shared.set_panels(dock_keys && own_cc, dock_keys && own_notes);
     shared.set_calendar_panel(dock_keys && own_cal);
     shared.set_vdesktop(role == Role::Dock && vdesktop_on && host.installed);
+    shared.set_tiling(role == Role::Dock && tiling_on && host.installed);
+    shared.set_tiling_vim(tiling_vim);
     // (the chords above each have a switch of their own: only the tap comes with `search_tap`)
     shared.set_wanted((win || search_tap) && host.installed, alt && host.installed);
     if host.installed {
@@ -1577,6 +1774,7 @@ mod tests {
         vdesk_prev: u32,
         vdesk_next: u32,
         vdesk_close: u32,
+        tiling_actions: u32,
         snips: u32,
         snaps: Vec<rf_core::winsnap::SnapCommand>,
         minimize_alls: u32,
@@ -1643,6 +1841,27 @@ mod tests {
         }
         fn vdesktop_close(&mut self) {
             self.vdesk_close += 1;
+        }
+        fn toggle_snap_layouts(&mut self) {
+            self.tiling_actions += 1;
+        }
+        fn tile_focus(&mut self, _: rf_core::tiling::Direction) {
+            self.tiling_actions += 1;
+        }
+        fn tile_swap(&mut self, _: rf_core::tiling::Direction) {
+            self.tiling_actions += 1;
+        }
+        fn tile_resize(&mut self, _: f32) {
+            self.tiling_actions += 1;
+        }
+        fn tile_cycle_mode(&mut self) {
+            self.tiling_actions += 1;
+        }
+        fn tile_toggle_float(&mut self) {
+            self.tiling_actions += 1;
+        }
+        fn tile_toggle_monocle(&mut self) {
+            self.tiling_actions += 1;
         }
 
         fn open_windows_settings(&mut self) {

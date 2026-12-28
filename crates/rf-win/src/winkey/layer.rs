@@ -92,7 +92,7 @@ pub struct KeyLayer {
     /// None while up, otherwise whether we took the first press. Repeats and release follow it.
     remote_keys: [Option<bool>; 5],
     /// The keys whose press was swallowed and whose release is still to come, indexed by `combo_slot`.
-    combo_down: [bool; 32],
+    combo_down: [bool; 48],
     /// The mask key was sent for the current Windows-key hold because a chord of ours took a key.
     combo_masked: bool,
     /// The clipboard panel's keys whose press was swallowed and whose release is still to come, indexed by `ClipKey::index`.
@@ -125,7 +125,7 @@ impl KeyLayer {
             held: Held { lwin: win_left, rwin: win_right, ..Held::default() },
             remote_win: [false; 2],
             remote_keys: [None; 5],
-            combo_down: [false; 32],
+            combo_down: [false; 48],
             combo_masked: false,
             clip_down: [None; ClipKey::ALL.len()],
             clip_once: [false; ClipKey::ALL.len()],
@@ -305,14 +305,15 @@ impl KeyLayer {
             if !self.win.any_down() {
                 self.combo_masked = false;
             }
-        } else if (win_key || self.shared.win_e_on() || self.shared.win_r_on() || self.shared.emoji_on() || self.shared.history_on() || self.shared.vdesktop_on() || self.shared.alt_on()) && !stale && !self.shared.remote_in_front() {
+        } else if (win_key || self.shared.win_e_on() || self.shared.win_r_on() || self.shared.emoji_on() || self.shared.history_on() || self.shared.vdesktop_on() || self.shared.tiling_on() || self.shared.alt_on()) && !stale && !self.shared.remote_in_front() {
             let shell_combos = win_key && self.shared.combos_on();
             let alt = k.flags & LLKHF_ALTDOWN != 0;
             let modifier_held = k.mods.shift() || k.mods.ctrl() || alt;
-            // (Win+Shift+*, Win+Ctrl+*, and Win+Alt+* each require their modifier alone)
+            // (Win+Shift+*, Win+Ctrl+*, Win+Alt+*, and Win+Alt+Shift+* each require their modifier set)
             let shift_only = k.mods.shift() && !k.mods.ctrl() && !alt;
             let ctrl_only = k.mods.ctrl() && !k.mods.shift() && !alt;
             let alt_only = alt && !k.mods.shift() && !k.mods.ctrl();
+            let alt_shift = alt && k.mods.shift() && !k.mods.ctrl();
             // A permission for one key must never enable the other, Win+Tab, Win+Space, or Win+Ctrl+V.
             use crate::shellhost::input_panel::View;
             let own_panel = !modifier_held
@@ -331,14 +332,14 @@ impl KeyLayer {
             };
             // About to decide on a chord with a Windows key believed down: ask the keyboard once.
             // If neither Windows key is down, the belief is stale, so let the typing pass.
-            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB | super::machine::VK_LEFT | super::machine::VK_RIGHT | super::machine::VK_UP | super::machine::VK_DOWN | super::machine::VK_M | super::machine::VK_P | super::machine::VK_K | super::machine::VK_SNAPSHOT)) &&
+            if k.down && !k.injected() && combo_slot(k.vk).is_some() && (panel_key || !matches!(k.vk, VK_OEM_PERIOD | VK_V | VK_SPACE | super::machine::VK_TAB | super::machine::VK_LEFT | super::machine::VK_RIGHT | super::machine::VK_UP | super::machine::VK_DOWN | super::machine::VK_M | super::machine::VK_P | super::machine::VK_K | super::machine::VK_SNAPSHOT | super::machine::VK_Z)) &&
                 self.win.any_down() && let Some(p) = &self.probe && !p.down(VK_LWIN) && !p.down(VK_RWIN) {
                 self.win.forget_held();
                 self.held.lwin = false;
                 self.held.rwin = false;
                 self.shared.set_believed(self.held.tracked());
             }
-            match self.win.feed_mods(k.vk, k.down, k.injected(), modifier_held, shift_only, ctrl_only, alt_only, panel_key) {
+            match self.win.feed_full(k.vk, k.down, k.injected(), modifier_held, shift_only, ctrl_only, alt_only, alt_shift, panel_key, self.shared.tiling_vim_on()) {
                 WinOutcome::Tap if win_key => {
                     // the mask goes in BEFORE the release is let through; in log-only mode nothing is sent
                     self.send_mask(log_only);
@@ -360,6 +361,20 @@ impl KeyLayer {
                                     | super::machine::Combo::DesktopNext
                                     | super::machine::Combo::DesktopClose
                                     | super::machine::Combo::WinAltTab
+                                    | super::machine::Combo::SnapLayouts
+                                    | super::machine::Combo::TileFocusLeft
+                                    | super::machine::Combo::TileFocusRight
+                                    | super::machine::Combo::TileFocusUp
+                                    | super::machine::Combo::TileFocusDown
+                                    | super::machine::Combo::TileSwapLeft
+                                    | super::machine::Combo::TileSwapRight
+                                    | super::machine::Combo::TileSwapUp
+                                    | super::machine::Combo::TileSwapDown
+                                    | super::machine::Combo::TileGrow
+                                    | super::machine::Combo::TileShrink
+                                    | super::machine::Combo::TileCycleMode
+                                    | super::machine::Combo::TileToggleFloat
+                                    | super::machine::Combo::TileToggleMonocle
                             )
 )
                         || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
@@ -374,6 +389,23 @@ impl KeyLayer {
                                 | super::machine::Combo::DesktopNext
                                 | super::machine::Combo::DesktopClose
                         ) && self.shared.vdesktop_on())
+                        || (matches!(
+                            c,
+                            super::machine::Combo::SnapLayouts
+                                | super::machine::Combo::TileFocusLeft
+                                | super::machine::Combo::TileFocusRight
+                                | super::machine::Combo::TileFocusUp
+                                | super::machine::Combo::TileFocusDown
+                                | super::machine::Combo::TileSwapLeft
+                                | super::machine::Combo::TileSwapRight
+                                | super::machine::Combo::TileSwapUp
+                                | super::machine::Combo::TileSwapDown
+                                | super::machine::Combo::TileGrow
+                                | super::machine::Combo::TileShrink
+                                | super::machine::Combo::TileCycleMode
+                                | super::machine::Combo::TileToggleFloat
+                                | super::machine::Combo::TileToggleMonocle
+                        ) && self.shared.tiling_on())
                         || (c == super::machine::Combo::WinAltTab && self.shared.alt_on()) =>
                 {
                     // A failed post must leave both halves of the shortcut to Windows.
@@ -747,6 +779,16 @@ fn combo_slot(vk: u32) -> Option<usize> {
         super::machine::VK_SNAPSHOT => Some(29),
         super::machine::VK_K => Some(30),
         super::machine::VK_F4 => Some(31),
+        super::machine::VK_Z => Some(32),
+        super::machine::VK_T => Some(33),
+        super::machine::VK_F => Some(34),
+        super::machine::VK_H => Some(35),
+        super::machine::VK_J => Some(36),
+        super::machine::VK_L => Some(37),
+        super::machine::VK_OEM_PLUS => Some(38),
+        super::machine::VK_OEM_MINUS => Some(39),
+        super::machine::VK_ADD => Some(40),
+        super::machine::VK_SUBTRACT => Some(41),
         _ => None,
     }
 }

@@ -573,6 +573,67 @@ pub enum SwitcherScopePref {
     AllMonitors,
 }
 
+/// Default tiling mode per (monitor, desktop) workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TilingModePref {
+    #[default]
+    Floating,
+    Bsp,
+    MasterStack,
+    Columns,
+    Monocle,
+}
+
+impl TilingModePref {
+    pub fn to_core(self) -> rf_core::tiling::TilingMode {
+        match self {
+            TilingModePref::Floating => rf_core::tiling::TilingMode::Floating,
+            TilingModePref::Bsp => rf_core::tiling::TilingMode::Bsp,
+            TilingModePref::MasterStack => rf_core::tiling::TilingMode::MasterStack,
+            TilingModePref::Columns => rf_core::tiling::TilingMode::Columns,
+            TilingModePref::Monocle => rf_core::tiling::TilingMode::Monocle,
+        }
+    }
+}
+
+/// Minimize & Restore GPU animation style (`windows-animations` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinAnimMinimizePref {
+    #[default]
+    Genie,
+    Scale,
+    Slide,
+    Swell,
+    Off,
+}
+
+/// Open, Close & Hide-to-Tray GPU animation style (`windows-animations` parity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinAnimOpenClosePref {
+    #[default]
+    ScaleFade,
+    Slide,
+    SquareShatter,
+    ThanosDissolve,
+    RetroTvOff,
+    CyberGlitch,
+    PixelMelt,
+    Off,
+}
+
+/// Virtual Desktop switch GPU animation style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WinAnimWorkspacePref {
+    #[default]
+    Slide,
+    Fade,
+    Off,
+}
+
 impl DockAppsWhere {
     /// The rule `rf_win::dock::monitors` works with, on the main screen's dock (`home`) or another's.
     pub fn rule_on(self, home: bool) -> rf_win::dock::monitors::AppsWhere {
@@ -2630,6 +2691,40 @@ pub struct Settings {
     pub shell_invisible_borders: bool,
     /// Comma-separated process names excluded from Invisible Window Borders (default: `"devenv.exe"`).
     pub shell_invisible_borders_exclude: String,
+    /// Hybrid Native Rust Window Tiling Manager (`Win+Z` Snap Layouts, Shift-drag zones, `Win+Alt+*` tiling controls). On by default.
+    pub shell_tiling_enabled: bool,
+    /// Default tiling mode per (monitor, virtual desktop) workspace (default: `Floating`, instant toggle to BSP/Master-Stack/Columns/Monocle).
+    pub shell_tiling_default_mode: TilingModePref,
+    /// Inner & outer window tiling gap in pixels (`0..=32`, default `8`).
+    pub shell_tiling_gap: u8,
+    /// Show a crisp DWM accent border on the focused tiled window while inactive windows stay borderless (coordinated with Invisible Borders).
+    pub shell_tiling_active_border: bool,
+    /// Show visual FancyZones-style drop-zone overlay when dragging windows while holding Shift.
+    pub shell_tiling_shift_drag: bool,
+    /// Show compact HyperGlass Snap Assist picker on the opposite half after `Win+Left` / `Win+Right` or Snap Layouts.
+    pub shell_snap_assist: bool,
+    /// Also allow `Win+Alt+H/J/K/L` and `Win+Alt+Shift+H/J/K/L` alongside Arrow keys for tiling focus and swap.
+    pub shell_tiling_vim_keys: bool,
+    /// Compact clickable tiling mode badge (`FLT`/`BSP`/`STK`/`COL`/`MON`) on the Dock.
+    pub dock_tiling_pill: bool,
+    /// Comma-separated `.exe` names excluded from auto-tiling (default: `"Taskmgr.exe, SnippingTool.exe"`).
+    pub shell_tiling_exclude: String,
+    /// Custom FancyZones-style drop zones edited via the Visual Zone Editor (`"x,y,w,h;..."`).
+    pub tiling_custom_zones: String,
+    /// Pure-Rust GPU Window Animations engine (`windows-animations` parity, zero DLL injection). On by default.
+    pub shell_win_anim_enabled: bool,
+    /// Minimize & Restore GPU animation style (default: `Genie`).
+    pub shell_win_anim_minimize: WinAnimMinimizePref,
+    /// Open, Close & Hide-to-Tray GPU animation style (default: `ScaleFade`; includes Square Shatter, Thanos Dissolve, Retro TV Off, Cyber Glitch, Pixel Melt).
+    pub shell_win_anim_open_close: WinAnimOpenClosePref,
+    /// Virtual Desktop switch transition style (default: `Slide`).
+    pub shell_win_anim_workspace: WinAnimWorkspacePref,
+    /// Window animation playback speed in percent (`50..=200`, default `100`).
+    pub shell_win_anim_speed: u8,
+    /// Also animate windows hiding to the system tray (default: `true`).
+    pub shell_win_anim_hide_to_tray: bool,
+    /// Automatically pause window animations while a fullscreen game or app is running (default: `true`).
+    pub shell_win_anim_pause_fullscreen: bool,
     /// The badges programs put on their taskbar buttons (a chat's unread count) are shown on their icons in the dock (off; issue 705).
     /// They come through the tray host (`rf_win::dock::badges`), so only while it runs.
     pub dock_app_badges: bool,
@@ -3554,6 +3649,23 @@ impl Default for Settings {
             dock_vdesktop_pill: true,
             shell_invisible_borders: true,
             shell_invisible_borders_exclude: "devenv.exe".to_string(),
+            shell_tiling_enabled: true,
+            shell_tiling_default_mode: TilingModePref::Floating,
+            shell_tiling_gap: 8,
+            shell_tiling_active_border: true,
+            shell_tiling_shift_drag: true,
+            shell_snap_assist: true,
+            shell_tiling_vim_keys: false,
+            dock_tiling_pill: true,
+            shell_tiling_exclude: "Taskmgr.exe, SnippingTool.exe".to_string(),
+            tiling_custom_zones: String::new(),
+            shell_win_anim_enabled: true,
+            shell_win_anim_minimize: WinAnimMinimizePref::Genie,
+            shell_win_anim_open_close: WinAnimOpenClosePref::ScaleFade,
+            shell_win_anim_workspace: WinAnimWorkspacePref::Slide,
+            shell_win_anim_speed: 100,
+            shell_win_anim_hide_to_tray: true,
+            shell_win_anim_pause_fullscreen: true,
             dock_app_badges: false,
             dock_attention_bounce: false,
             dock_ignore_attention: false,

@@ -35,6 +35,10 @@ mod convert_video;
 mod convert_video_helper;
 #[cfg(windows)]
 mod cursor_blur;
+#[cfg(windows)]
+pub mod tiling;
+#[cfg(windows)]
+pub mod winanim_overlay;
 mod convert_documents;
 mod aliases;
 mod app_icon;

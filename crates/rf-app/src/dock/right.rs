@@ -596,11 +596,11 @@ impl RightIsland {
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
             let clock = plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H);
-            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
+            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if self.mon.is_home() && tiling_pill_on(cx) { plan::TILING_PILL_EXTRA } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if tiling_pill_on(cx) { plan::TILING_PILL_EXTRA } else { 0.0 } + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(clock_w, self.content.bell)
         }
@@ -779,20 +779,23 @@ impl RightIsland {
         if self.mon.is_home() {
             let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
             // the virtual desktop pill (if shown) sits right after the bell
-            let pill_extra = if vdesktop_pill_on(cx)
-                && let Some(bell) = c.last().copied()
+            if vdesktop_pill_on(cx)
+                && let Some(prev) = c.last().copied()
             {
                 let top = (rf_win::dock::layout::SIDE_HEIGHT - plan::BUTTON) / 2.0;
-                c.push([bell[0] + bell[2] + plan::RIGHT_GAP, top, plan::VDESKTOP_PILL_W, plan::BUTTON]);
-                plan::VDESKTOP_PILL_EXTRA
-            } else {
-                0.0
-            };
-            // the "Show desktop" strip after the bell (and optional virtual desktop pill), the island's full height
+                c.push([prev[0] + prev[2] + plan::RIGHT_GAP, top, plan::VDESKTOP_PILL_W, plan::BUTTON]);
+            }
+            // the tiling mode pill (if shown) sits right after the virtual desktop pill / bell
+            if tiling_pill_on(cx)
+                && let Some(prev) = c.last().copied()
+            {
+                let top = (rf_win::dock::layout::SIDE_HEIGHT - plan::BUTTON) / 2.0;
+                c.push([prev[0] + prev[2] + plan::RIGHT_GAP, top, plan::TILING_PILL_W, plan::BUTTON]);
+            }
+            // the "Show desktop" strip after the trailing pill(s), the island's full height
             if show_desktop_on(cx)
                 && let Some(last) = c.last().copied()
             {
-                let _ = pill_extra;
                 c.push([last[0] + last[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
             }
             c
@@ -884,10 +887,11 @@ impl RightIsland {
         };
         let b = match (which, controls.get(ix).copied()) {
             (_, Some(b)) => b,
-            // (the "Show desktop" strip is not among the controls: it stands after the bell + optional virtual desktop pill, the island's full height)
+            // (the "Show desktop" strip is not among the controls: it stands after the bell + optional pills, the island's full height)
             (OwnTip::ShowDesktop, None) => {
                 let bell = controls.last().copied()?;
-                let pill_extra = if vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 };
+                let pill_extra = (if vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 })
+                    + (if tiling_pill_on(cx) { plan::TILING_PILL_EXTRA } else { 0.0 });
                 [bell[0] + bell[2] + pill_extra + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]
             }
             _ => return None,
@@ -1328,11 +1332,64 @@ fn vdesktop_pill(pal: Palette, k: f32, vertical: bool) -> Stateful<Div> {
                         if next { rf_win::vdesktop::switch_next() } else { rf_win::vdesktop::switch_prev() }
                     })
                     .await;
-                if changed {
-                    cx.update(|cx| cx.refresh_windows());
-                }
+                    if changed {
+                        cx.update(|cx| {
+                            crate::shell::switcher::reload_if_task_view(cx);
+                            cx.refresh_windows();
+                        });
+                    }
             })
             .detach();
+        })
+}
+
+/// Compact Tiling Mode indicator pill (`FLT`/`BSP`/`STK`/`COL`/`MON`) on the primary dock.
+pub(super) fn tiling_pill_on(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>()
+        .is_some_and(|s| s.dock_tiling_pill && s.shell_tiling_enabled)
+}
+
+fn tiling_pill(pal: Palette, k: f32, vertical: bool, cx: &App) -> Stateful<Div> {
+    let mode = rf_win::tiling::active_mode_for_primary();
+    let label = mode.short_badge();
+    let is_auto = mode.is_auto();
+    let accent: Hsla = gpui::rgb(cx.try_global::<super::look::Env>().map_or(0x0078D4, |e| e.accent)).into();
+    let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
+    div()
+        .id("dock-tiling-pill")
+        .when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k)).w(px(plan::TILING_PILL_W * k)).h(px(plan::BUTTON * k)))
+        .when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)).h(px(plan::TILING_PILL_W * k)).w(px(plan::BUTTON * k)))
+        .flex_shrink_0()
+        .rounded(px(8. * k))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.5 * k))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if is_auto { accent } else { pal.text().hsla() })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .child(label)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            super::tray_tip::press(cx);
+            cx.stop_propagation();
+        })
+        .on_click(|_, _, cx| {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        let primary = rf_win::dock::winmove::screens().into_iter().find(|s| s.primary).map_or(0, |s| s.handle);
+                        rf_win::tiling::cycle_mode_for_monitor(primary);
+                    })
+                    .await;
+                cx.update(|cx| cx.refresh_windows());
+            })
+            .detach();
+        })
+        .on_mouse_up(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+            crate::tiling::toggle_snap_layouts(cx);
         })
 }
 
@@ -1774,6 +1831,7 @@ impl Render for RightIsland {
                     )
                 })
                 .when(home && vdesktop_pill_on(cx), |d| d.child(vdesktop_pill(pal, k, vertical)))
+                .when(home && tiling_pill_on(cx), |d| d.child(tiling_pill(pal, k, vertical, cx)))
                 .when(home && show_desktop_on(cx), |d| {
                     d.child(
                         div()

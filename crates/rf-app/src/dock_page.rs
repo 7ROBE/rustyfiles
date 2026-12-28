@@ -17,7 +17,7 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::dock::{parts, parts_status};
 use crate::dock::size_pref::DockSizePref;
-use crate::settings::{self, DockAppsWhere, DockMagnify, DockMaximizedBackdrop, Settings, SwitcherMonitorPref, SwitcherScopePref};
+use crate::settings::{self, DockAppsWhere, DockMagnify, DockMaximizedBackdrop, Settings, SwitcherMonitorPref, SwitcherScopePref, TilingModePref, WinAnimMinimizePref, WinAnimOpenClosePref, WinAnimWorkspacePref};
 use crate::settings_spec::{Changes, Needs, RowMenu, RowState, card_for, dimmed, inert_switch, inert_value, note_line, reason_line};
 use crate::settings_view::{SliderSpec, button, card_body, dropdown, dropdown_with_disabled, hg_focus, section, shell, slider_dragged, slider_for, sw};
 use crate::t;
@@ -111,6 +111,14 @@ pub(crate) enum Control {
     SwitcherMonitor(fn(&Settings) -> SwitcherMonitorPref, fn(&mut Settings, SwitcherMonitorPref)),
     /// Which monitors' windows appear inside Alt+Tab / Win+Alt+Tab (a dropdown).
     SwitcherScope(fn(&Settings) -> SwitcherScopePref, fn(&mut Settings, SwitcherScopePref)),
+    /// Default tiling mode per (monitor, desktop) workspace (a dropdown).
+    TilingMode(fn(&Settings) -> TilingModePref, fn(&mut Settings, TilingModePref)),
+    /// Minimize/restore GPU animation style (a dropdown).
+    WinAnimMinimize(fn(&Settings) -> WinAnimMinimizePref, fn(&mut Settings, WinAnimMinimizePref)),
+    /// Open/close/hide-to-tray GPU animation style (a dropdown).
+    WinAnimOpenClose(fn(&Settings) -> WinAnimOpenClosePref, fn(&mut Settings, WinAnimOpenClosePref)),
+    /// Virtual desktop switch GPU animation style (a dropdown).
+    WinAnimWorkspace(fn(&Settings) -> WinAnimWorkspacePref, fn(&mut Settings, WinAnimWorkspacePref)),
     /// The left island's search (a dropdown).
     Search(fn(&Settings) -> crate::settings::DockSearch, fn(&mut Settings, crate::settings::DockSearch)),
     City(fn(&Settings) -> &str, fn(&mut Settings, String)),
@@ -709,7 +717,218 @@ fn look_rows() -> Vec<Entry> {
             None,
             Control::Apps(|s| &s.shell_invisible_borders_exclude, |s, v| s.shell_invisible_borders_exclude = v),
         ),
+        // ---- Hybrid Window Tiling Manager (Drop 5B)
+        e(
+            "shell-tiling-enabled",
+            "shell_tiling_enabled",
+            Look,
+            dock,
+            L::LayoutGrid,
+            t!("Pencere döşeme yöneticisi (Win+Z, Win+Alt+Oklar)"),
+            Some(t!("Saf Rust hibrit pencere döşeme yöneticisi: Win+Z yerleştirme düzenleri, Shift ile sürükleyip bölgeye bırakma ve monitör başına otomatik döşeme (BSP / Ana+Yığın / Sütunlar / Odak).")),
+            Control::Switch(|s| s.shell_tiling_enabled, |s, v| s.shell_tiling_enabled = v),
+        ),
+        e(
+            "shell-tiling-default-mode",
+            "shell_tiling_default_mode",
+            Look,
+            dock,
+            L::Columns2,
+            t!("Varsayılan döşeme kipi"),
+            Some(t!("Her monitör ve sanal masaüstünün başlangıç döşeme kipi (Win+Alt+T veya Dock rozeti ile anında değiştirilebilir).")),
+            Control::TilingMode(|s| s.shell_tiling_default_mode, |s, v| s.shell_tiling_default_mode = v),
+        ),
+        e(
+            "shell-tiling-gap",
+            "shell_tiling_gap",
+            Look,
+            dock,
+            L::MoveHorizontal,
+            t!("Döşeme pencere boşluğu"),
+            Some(t!("Döşenen pencereler arasındaki ve ekran kenarındaki boşluk (piksel).")),
+            Control::Pick(|s| s.shell_tiling_gap, |s, v| s.shell_tiling_gap = v, tiling_gap_choices),
+        ),
+        e(
+            "shell-tiling-active-border",
+            "shell_tiling_active_border",
+            Look,
+            dock,
+            L::Square,
+            t!("Döşemede etkin pencere vurgu kenarlığı"),
+            Some(t!("Otomatik döşeme açıkken odaklanan pencerede vurgu renkli kenarlık gösterir; diğer pencereler kenarlıksız kalır.")),
+            Control::Switch(|s| s.shell_tiling_active_border, |s, v| s.shell_tiling_active_border = v),
+        ),
+        e(
+            "shell-tiling-shift-drag",
+            "shell_tiling_shift_drag",
+            Look,
+            dock,
+            L::Layers,
+            t!("Shift ile sürüklerken bırakma bölgelerini göster"),
+            Some(t!("Bir pencereyi taşırken Shift tuşuna basılı tuttuğunuzda ekranda HyperGlass bırakma bölgeleri görünür; bıraktığınızda pencere o bölgeye yerleşir.")),
+            Control::Switch(|s| s.shell_tiling_shift_drag, |s, v| s.shell_tiling_shift_drag = v),
+        ),
+        e(
+            "shell-snap-assist",
+            "shell_snap_assist",
+            Look,
+            dock,
+            L::AppWindow,
+            t!("Tutturma Yardımcısı (Snap Assist)"),
+            Some(t!("Win+Sol/Sağ veya Win+Z ile bir pencereyi yarıya tutturduğunuzda kalan boş yarıyı doldurmak için diğer açık pencereleri önerir.")),
+            Control::Switch(|s| s.shell_snap_assist, |s, v| s.shell_snap_assist = v),
+        ),
+        e(
+            "shell-tiling-vim-keys",
+            "shell_tiling_vim_keys",
+            Look,
+            dock,
+            L::Keyboard,
+            t!("Döşemede H/J/K/L kısayollarını da kullan"),
+            Some(t!("Win+Alt+Oklar yanında Win+Alt+H/J/K/L ile odaklama ve Win+Alt+Shift+H/J/K/L ile pencere takası yapmayı etkinleştirir.")),
+            Control::Switch(|s| s.shell_tiling_vim_keys, |s, v| s.shell_tiling_vim_keys = v),
+        ),
+        e(
+            "dock-tiling-pill",
+            "dock_tiling_pill",
+            Look,
+            dock,
+            L::LayoutGrid,
+            t!("Dock'ta döşeme kipi rozeti"),
+            Some(t!("Sağ adada geçerli döşeme kipini (FLT/BSP/STK/COL/MON) gösterir; sol tık kipi değiştirir, sağ tık Win+Z yerleşimlerini açar.")),
+            Control::Switch(|s| s.dock_tiling_pill, |s, v| s.dock_tiling_pill = v),
+        ),
+        e(
+            "shell-tiling-exclude",
+            "shell_tiling_exclude",
+            Look,
+            dock,
+            L::ShieldAlert,
+            t!("Döşeme dışında kalan uygulamalar"),
+            None,
+            Control::Apps(|s| &s.shell_tiling_exclude, |s, v| s.shell_tiling_exclude = v),
+        ),
+        // ---- Pure-Rust GPU Window Animations Engine (Drop 5B)
+        e(
+            "shell-win-anim-enabled",
+            "shell_win_anim_enabled",
+            Look,
+            dock,
+            L::Sparkles,
+            t!("GPU pencere animasyonları"),
+            Some(t!("DLL enjeksiyonu olmadan saf Rust donanım hızlandırmalı pencere küçültme, açma, kapama ve masaüstü geçiş efektleri.")),
+            Control::Switch(|s| s.shell_win_anim_enabled, |s, v| s.shell_win_anim_enabled = v),
+        ),
+        e(
+            "shell-win-anim-minimize",
+            "shell_win_anim_minimize",
+            Look,
+            dock,
+            L::Minimize2,
+            t!("Küçültme ve geri yükleme efekti"),
+            Some(t!("Pencereler Dock'a küçültülürken ve geri açılırken oynatılan efekt (varsayılan: Genie).")),
+            Control::WinAnimMinimize(|s| s.shell_win_anim_minimize, |s, v| s.shell_win_anim_minimize = v),
+        ),
+        e(
+            "shell-win-anim-open-close",
+            "shell_win_anim_open_close",
+            Look,
+            dock,
+            L::WandSparkles,
+            t!("Açma ve kapatma efekti"),
+            Some(t!("Pencereler açılırken, kapanırken veya tepsiye gizlenirken oynatılan efekt (Ölçek+Soluklaşma, Kare Parçalanma, Thanos Tozu, Retro TV, Siber Glitch, Piksel Erimesi).")),
+            Control::WinAnimOpenClose(|s| s.shell_win_anim_open_close, |s, v| s.shell_win_anim_open_close = v),
+        ),
+        e(
+            "shell-win-anim-workspace",
+            "shell_win_anim_workspace",
+            Look,
+            dock,
+            L::Layers,
+            t!("Masaüstü geçiş efekti"),
+            Some(t!("Sanal masaüstleri arasında geçiş yaparken oynatılan efekt.")),
+            Control::WinAnimWorkspace(|s| s.shell_win_anim_workspace, |s, v| s.shell_win_anim_workspace = v),
+        ),
+        e(
+            "shell-win-anim-speed",
+            "shell_win_anim_speed",
+            Look,
+            dock,
+            L::Gauge,
+            t!("Pencere animasyonu hızı"),
+            Some(t!("GPU pencere geçiş efektlerinin oynatma hızı (%50 daha yavaş, %200 daha hızlı).")),
+            Control::Pick(|s| s.shell_win_anim_speed, |s, v| s.shell_win_anim_speed = v, win_anim_speed_choices),
+        ),
+        e(
+            "shell-win-anim-hide-to-tray",
+            "shell_win_anim_hide_to_tray",
+            Look,
+            dock,
+            L::EyeOff,
+            t!("Tepsiye gizlenirken de oynat"),
+            Some(t!("Uygulamalar kapatılmak yerine sistem tepsisine gizlendiğinde de kapatma efektini oynatır.")),
+            Control::Switch(|s| s.shell_win_anim_hide_to_tray, |s, v| s.shell_win_anim_hide_to_tray = v),
+        ),
+        e(
+            "shell-win-anim-pause-fullscreen",
+            "shell_win_anim_pause_fullscreen",
+            Look,
+            dock,
+            L::Monitor,
+            t!("Tam ekran oyunlarda animasyonları duraklat"),
+            Some(t!("Tam ekran bir oyun veya uygulama açıkken sıfır gecikme için pencere animasyonlarını kendiliğinden duraklatır.")),
+            Control::Switch(|s| s.shell_win_anim_pause_fullscreen, |s, v| s.shell_win_anim_pause_fullscreen = v),
+        ),
     ]
+}
+
+fn tiling_mode_choices() -> Vec<(TilingModePref, String)> {
+    vec![
+        (TilingModePref::Floating, t!("Serbest").into()),
+        (TilingModePref::Bsp, t!("İkili bölme (BSP)").into()),
+        (TilingModePref::MasterStack, t!("Ana + Yığın").into()),
+        (TilingModePref::Columns, t!("Sütunlar").into()),
+        (TilingModePref::Monocle, t!("Odak (Monocle)").into()),
+    ]
+}
+
+fn tiling_gap_choices() -> Vec<(u8, String)> {
+    [0u8, 4, 8, 12, 16, 24].into_iter().map(|g| (g, format!("{g} px"))).collect()
+}
+
+fn win_anim_minimize_choices() -> Vec<(WinAnimMinimizePref, String)> {
+    vec![
+        (WinAnimMinimizePref::Genie, t!("Lamba cini (Genie)").into()),
+        (WinAnimMinimizePref::Scale, t!("Ölçek").into()),
+        (WinAnimMinimizePref::Slide, t!("Kaydır").into()),
+        (WinAnimMinimizePref::Swell, t!("Şişir").into()),
+        (WinAnimMinimizePref::Off, t!("Kapalı").into()),
+    ]
+}
+
+fn win_anim_open_close_choices() -> Vec<(WinAnimOpenClosePref, String)> {
+    vec![
+        (WinAnimOpenClosePref::ScaleFade, t!("Ölçek + Soluklaşma").into()),
+        (WinAnimOpenClosePref::Slide, t!("Kaydır").into()),
+        (WinAnimOpenClosePref::SquareShatter, t!("Kare Parçalanma").into()),
+        (WinAnimOpenClosePref::ThanosDissolve, t!("Thanos Tozu").into()),
+        (WinAnimOpenClosePref::RetroTvOff, t!("Retro TV Kapanışı").into()),
+        (WinAnimOpenClosePref::CyberGlitch, t!("Siber Glitch").into()),
+        (WinAnimOpenClosePref::PixelMelt, t!("Piksel Erimesi").into()),
+        (WinAnimOpenClosePref::Off, t!("Kapalı").into()),
+    ]
+}
+
+fn win_anim_workspace_choices() -> Vec<(WinAnimWorkspacePref, String)> {
+    vec![
+        (WinAnimWorkspacePref::Slide, t!("Kaydır").into()),
+        (WinAnimWorkspacePref::Fade, t!("Soluklaşma").into()),
+        (WinAnimWorkspacePref::Off, t!("Kapalı").into()),
+    ]
+}
+
+fn win_anim_speed_choices() -> Vec<(u8, String)> {
+    [50u8, 75, 100, 125, 150, 200].into_iter().map(|v| (v, format!("%{v}"))).collect()
 }
 
 /// The rows of the Start and search page: the taskbar layout, Start, the Windows key and the Dock's search.
@@ -2045,6 +2264,10 @@ fn value_words(e: &Entry, s: &Settings) -> Option<String> {
         Control::AppsWhere(get, _) => label_of(apps_where_choices(), get(s)),
         Control::SwitcherMonitor(get, _) => label_of(switcher_monitor_choices(), get(s)),
         Control::SwitcherScope(get, _) => label_of(switcher_scope_choices(), get(s)),
+        Control::TilingMode(get, _) => label_of(tiling_mode_choices(), get(s)),
+        Control::WinAnimMinimize(get, _) => label_of(win_anim_minimize_choices(), get(s)),
+        Control::WinAnimOpenClose(get, _) => label_of(win_anim_open_close_choices(), get(s)),
+        Control::WinAnimWorkspace(get, _) => label_of(win_anim_workspace_choices(), get(s)),
         Control::Search(get, _) => label_of(search_choices(), get(s)),
         Control::Color(get, _) => Some(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
         Control::LeftWidth(get, _) => Some(left_width_label(get(s))),
@@ -2084,6 +2307,10 @@ fn reset_entry(e: &Entry, s: &mut Settings) {
         Control::AppsWhere(get, set) => set(s, get(&d)),
         Control::SwitcherMonitor(get, set) => set(s, get(&d)),
         Control::SwitcherScope(get, set) => set(s, get(&d)),
+        Control::TilingMode(get, set) => set(s, get(&d)),
+        Control::WinAnimMinimize(get, set) => set(s, get(&d)),
+        Control::WinAnimOpenClose(get, set) => set(s, get(&d)),
+        Control::WinAnimWorkspace(get, set) => set(s, get(&d)),
         Control::Search(get, set) => set(s, get(&d)),
         Control::City(get, set) | Control::Apps(get, set) | Control::Calendar(get, set) | Control::Color(get, set) | Control::StartIcon(get, set) | Control::Program(get, set) => {
             set(s, get(&d).to_string())
@@ -2453,6 +2680,10 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::AppsWhere(get, set) => dropdown(e.id, p, get(s), apps_where_choices(), set),
         Control::SwitcherMonitor(get, set) => dropdown(e.id, p, get(s), switcher_monitor_choices(), set),
         Control::SwitcherScope(get, set) => dropdown(e.id, p, get(s), switcher_scope_choices(), set),
+        Control::TilingMode(get, set) => dropdown(e.id, p, get(s), tiling_mode_choices(), set),
+        Control::WinAnimMinimize(get, set) => dropdown(e.id, p, get(s), win_anim_minimize_choices(), set),
+        Control::WinAnimOpenClose(get, set) => dropdown(e.id, p, get(s), win_anim_open_close_choices(), set),
+        Control::WinAnimWorkspace(get, set) => dropdown(e.id, p, get(s), win_anim_workspace_choices(), set),
         Control::Search(get, set) => dropdown(e.id, p, get(s), search_choices(), set),
         Control::Color(get, set) => color_picker(p, get(s), set),
         Control::City(get, set) => text_editor(
@@ -2472,6 +2703,7 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
             let (clear_id, example) = match e.id {
                 "dock-fullscreen-ignored-apps" => ("dock-fullscreen-ignored-apps-clear", "FL64.exe, Lightshot.exe"),
                 "shell-invisible-borders-exclude" => ("shell-invisible-borders-exclude-clear", "devenv.exe, obs64.exe"),
+                "shell-tiling-exclude" => ("shell-tiling-exclude-clear", "Taskmgr.exe, SnippingTool.exe"),
                 _ => ("dock-ignored-apps-clear", "chrome.exe, Spotify"),
             };
             text_editor(e.id, p, get(s), set, clear_id, e.title, None, example.to_string(), false)
@@ -2664,6 +2896,10 @@ fn inert_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::AppsWhere(get, _) => label(apps_where_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::SwitcherMonitor(get, _) => label(switcher_monitor_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::SwitcherScope(get, _) => label(switcher_scope_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
+        Control::TilingMode(get, _) => label(tiling_mode_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
+        Control::WinAnimMinimize(get, _) => label(win_anim_minimize_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
+        Control::WinAnimOpenClose(get, _) => label(win_anim_open_close_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
+        Control::WinAnimWorkspace(get, _) => label(win_anim_workspace_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Search(get, _) => label(search_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Color(get, _) => label(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
         Control::LeftWidth(get, _) => label(left_width_label(get(s))),
@@ -2923,7 +3159,7 @@ mod tests {
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
-        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low", "shell_invisible_borders", "shell_invisible_borders_exclude"]);
+        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low", "shell_invisible_borders", "shell_invisible_borders_exclude", "shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_win_anim_enabled", "shell_win_anim_minimize", "shell_win_anim_open_close", "shell_win_anim_workspace", "shell_win_anim_speed", "shell_win_anim_hide_to_tray", "shell_win_anim_pause_fullscreen"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
         assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
@@ -3081,6 +3317,10 @@ mod tests {
             Control::AppsWhere(get, set) => set(s, apps_where_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::SwitcherMonitor(get, set) => set(s, super::switcher_monitor_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::SwitcherScope(get, set) => set(s, super::switcher_scope_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::TilingMode(get, set) => set(s, super::tiling_mode_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::WinAnimMinimize(get, set) => set(s, super::win_anim_minimize_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::WinAnimOpenClose(get, set) => set(s, super::win_anim_open_close_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
+            Control::WinAnimWorkspace(get, set) => set(s, super::win_anim_workspace_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Search(get, set) => set(s, search_choices().into_iter().map(|(v, _)| v).find(|v| *v != get(s)).unwrap()),
             Control::Color(get, set) => {
                 assert_ne!(get(s), "#FFFFFF");

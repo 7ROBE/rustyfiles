@@ -276,6 +276,13 @@ pub fn apply_effect(effect: Effect, cx: &mut App) {
     let _ = active.update(cx, |v, _, cx| v.apply(effect, cx));
 }
 
+/// If Task View is currently open, reloads its window list and virtual desktop strip after an
+/// external desktop shortcut (`Win+Ctrl+Left/Right/D/F4` or Dock pill scroll).
+pub fn reload_if_task_view(cx: &mut App) {
+    let Some(active) = cx.try_global::<Active>().map(|a| a.handle) else { return };
+    let _ = active.update(cx, |v, _, cx| v.reload_for_external_desktop_change(cx));
+}
+
 /// How long the switcher waits for the chosen window to come forward. The ordinary waits of `activate` end within about half a second.
 const ACTIVATE_LIMIT: Duration = Duration::from_millis(1500);
 

@@ -64,6 +64,37 @@ fn to_image(b: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
+/// Drag payload when dragging a Task View window card onto a Virtual Desktop pill.
+#[derive(Clone)]
+struct DragCard {
+    hwnd: isize,
+    title: SharedString,
+    dark: bool,
+}
+
+struct DragCardBadge {
+    title: SharedString,
+    dark: bool,
+}
+
+impl Render for DragCardBadge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(px(8.))
+            .bg(with_alpha(theme.accent, 0.92))
+            .border_1()
+            .border_color(gpui::white())
+            .text_xs()
+            .text_color(gpui::white())
+            .max_w(px(200.))
+            .truncate()
+            .child(self.title.clone())
+    }
+}
+
 /// Logical height reserved below the cards for the Task View Virtual Desktops strip.
 pub(super) const DESKTOP_STRIP_H: f32 = 58.0;
 const DESKTOP_STRIP_MIN_W: f32 = 420.0;
@@ -299,8 +330,21 @@ impl SwitcherView {
         cx.notify();
     }
 
+    /// Reloads Task View when a global desktop shortcut (`Win+Ctrl+Left/Right/D/F4`) or Dock pill
+    /// changes the active virtual desktop while Task View is open.
+    pub fn reload_for_external_desktop_change(&mut self, cx: &mut Context<Self>) {
+        if self.show_desktop_strip && !self.closing {
+            self.reload_after_desktop_change(cx);
+        }
+    }
+
     fn switch_desktop(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.closing {
+            return;
+        }
+        // Clicking the already-active desktop pill dismisses Task View cleanly (matches Windows 11).
+        if self.desktops.iter().any(|d| d.index == index && d.active) {
+            self.finish(Closing::Cancelled, cx);
             return;
         }
         self.moving_until = Some(Instant::now() + Duration::from_millis(800));
@@ -763,7 +807,76 @@ impl SwitcherView {
 
     fn key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
-        let reaction = self.chord.feed(keys::key_down(ev.keystroke.key.as_str(), m.shift, m.alt));
+        let k = ev.keystroke.key.as_str();
+        // Inside Win+Tab Task View, allow switching/creating/closing virtual desktops directly from the keyboard:
+        // Ctrl+Left/Right (or PageUp/PageDown / [ / ]), Ctrl+D or Ctrl+N (new desktop), Ctrl+F4 (close), and digits 1..9.
+        if self.show_desktop_strip && !self.closing {
+            if m.control && !m.alt && !m.shift {
+                match k {
+                    "left" => {
+                        let prev = self.desktops.iter().find(|d| d.active).and_then(|d| d.index.checked_sub(1));
+                        if let Some(i) = prev {
+                            self.switch_desktop(i, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "right" => {
+                        let next = self.desktops.iter().find(|d| d.active).map(|d| d.index + 1).filter(|&i| i < self.desktops.len());
+                        if let Some(i) = next {
+                            self.switch_desktop(i, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "d" | "n" => {
+                        self.create_desktop(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "f4" => {
+                        if let Some(active) = self.desktops.iter().find(|d| d.active).map(|d| d.index) {
+                            if self.desktops.len() > 1 {
+                                self.close_desktop_at(active, cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if !m.control && !m.alt && !m.shift {
+                match k {
+                    "pageup" | "[" => {
+                        let prev = self.desktops.iter().find(|d| d.active).and_then(|d| d.index.checked_sub(1));
+                        if let Some(i) = prev {
+                            self.switch_desktop(i, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "pagedown" | "]" => {
+                        let next = self.desktops.iter().find(|d| d.active).map(|d| d.index + 1).filter(|&i| i < self.desktops.len());
+                        if let Some(i) = next {
+                            self.switch_desktop(i, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    d if d.len() == 1 && matches!(d.as_bytes()[0], b'1'..=b'9') => {
+                        let target = (d.as_bytes()[0] - b'1') as usize;
+                        if target < self.desktops.len() && !self.desktops[target].active {
+                            self.switch_desktop(target, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let reaction = self.chord.feed(keys::key_down(k, m.shift, m.alt));
         if let Some(effect) = reaction.effect {
             self.apply(effect, cx);
         }
@@ -881,6 +994,10 @@ impl Render for SwitcherView {
                                 .text_color(theme.text_secondary)
                                 .hover(|s| s.text_color(theme.text).border_color(theme.accent))
                         })
+                        .drag_over::<DragCard>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.35)).border_color(theme.accent))
+                        .on_drop(cx.listener(move |this, card: &DragCard, _, cx| {
+                            this.move_window_to_desktop(card.hwnd, idx, cx);
+                        }))
                         .child(label)
                         .when(can_close, |el| {
                             el.child(
@@ -1007,7 +1124,7 @@ impl Render for SwitcherView {
                 .items_center()
                 .gap(px(6.))
                 .child(div().size(lg(icon_side)).flex_shrink_0().when_some(icon, |d, img| d.child(gpui::img(img).size(lg(icon_side)))))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(font)).child(title))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(font)).child(title.clone()))
                 // The close button, in the card's upper right corner, on the selected card and on the card under the pointer.
                 // Its room is kept on every card, so that a title does not move when the selection does.
                 .child(
@@ -1048,6 +1165,10 @@ impl Render for SwitcherView {
                     .when(!is_selected, |d| d.hover(|s| s.bg(with_alpha(theme.accent, 0.10))))
                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| this.hover(i, cx)))
                     .cursor_pointer()
+                    .when(self.show_desktop_strip, |d| {
+                        let payload = DragCard { hwnd: item.hwnd, title: title.clone(), dark: self.dark };
+                        d.on_drag(payload, |p, _, _, cx| cx.new(|_| DragCardBadge { title: p.title.clone(), dark: p.dark }))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.click(i, cx)))
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| this.close_card(i, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {

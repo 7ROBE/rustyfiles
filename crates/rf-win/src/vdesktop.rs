@@ -28,6 +28,12 @@ struct State {
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static REV: AtomicU64 = AtomicU64::new(1);
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static SWITCHING: AtomicBool = AtomicBool::new(false);
+
+/// True while a desktop switch is hiding/showing windows (so window-animation hooks ignore those hides).
+pub fn is_switching() -> bool {
+    SWITCHING.load(Ordering::Acquire)
+}
 
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| Mutex::new(State { mgr: DesktopManager::new("Desktop"), journal_path: None }))
@@ -171,31 +177,36 @@ pub fn switch_to(target: usize) -> bool {
     let fg = crate::dock::foreground_root();
     let focus_in = (fg != 0 && !is_shell_window(fg)).then_some(fg);
 
-    let (plan, journal_hidden, journal_path) = {
+    let (prev_active, plan, journal_hidden, journal_path) = {
         let mut s = state().lock();
         s.mgr.prune_dead(is_alive);
+        let prev = s.mgr.active_index();
         let Some(plan) = s.mgr.plan_switch(target, &visible, focus_in) else {
             return false;
         };
         let hidden = s.mgr.all_hidden_windows();
         let path = s.journal_path.clone();
-        (plan, hidden, path)
+        (prev, plan, hidden, path)
     };
 
+    crate::winanim::emit_workspace_switch(target > prev_active);
     // Write journal BEFORE hiding so even an instant power loss can recover every window.
     write_journal(journal_path.as_deref(), &journal_hidden);
+    SWITCHING.store(true, Ordering::Release);
     for h in &plan.show {
         show_window(*h);
     }
     for h in &plan.hide {
         hide_window(*h);
     }
+    SWITCHING.store(false, Ordering::Release);
     if let Some(f) = plan.focus {
         if is_alive(f) {
             crate::window::bring_to_front_quietly(f);
         }
     }
     bump();
+    crate::tiling::on_desktop_changed();
     true
 }
 

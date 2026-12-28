@@ -174,6 +174,7 @@ pub mod rotate;
 pub mod thumb_disk;
 mod thumb_limit;
 pub mod thumbs;
+pub mod tiling;
 pub mod tray;
 pub mod tray_wire;
 pub mod trayhost;
@@ -182,6 +183,7 @@ pub mod weather;
 // the weather from Windows' location service instead of a typed city (see the module)
 pub mod weather_location;
 pub mod window;
+pub mod winanim;
 pub mod winsnap;
 pub mod winkey;
 pub mod volume;

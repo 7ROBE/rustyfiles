@@ -440,6 +440,10 @@ pub const SHOW_DESKTOP_EXTRA: f32 = RIGHT_GAP + SHOW_DESKTOP_W;
 pub const VDESKTOP_PILL_W: f32 = 30.0;
 pub const VDESKTOP_PILL_EXTRA: f32 = RIGHT_GAP + VDESKTOP_PILL_W;
 
+/// Compact clickable Tiling Mode badge (`FLT`/`BSP`/`STK`/`COL`/`MON`) beside the Virtual Desktop pill.
+pub const TILING_PILL_W: f32 = 36.0;
+pub const TILING_PILL_EXTRA: f32 = RIGHT_GAP + TILING_PILL_W;
+
 /// What `buttons` of the island's own buttons take, with the separator and its gaps after them. Nothing for none.
 pub fn status_block(buttons: usize) -> f32 {
     status_block_of(&vec![BUTTON; buttons])

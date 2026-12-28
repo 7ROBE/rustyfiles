@@ -89,6 +89,27 @@ pub enum Combo {
     DesktopClose,
     /// Win+Alt+Tab: sticky all-monitors window switcher (`alt-tab-per-monitor` parity).
     WinAltTab,
+    /// Win+Z: HyperGlass Snap Layouts flyout.
+    SnapLayouts,
+    /// Win+Alt+Arrows (or optional H/J/K/L): directional focus in the Tiling Manager.
+    TileFocusLeft,
+    TileFocusRight,
+    TileFocusUp,
+    TileFocusDown,
+    /// Win+Alt+Shift+Arrows (or optional H/J/K/L): directional swap in the Tiling Manager.
+    TileSwapLeft,
+    TileSwapRight,
+    TileSwapUp,
+    TileSwapDown,
+    /// Win+Alt+Plus / Win+Alt+Minus: resize tiling split.
+    TileGrow,
+    TileShrink,
+    /// Win+Alt+T: cycle active monitor's tiling mode.
+    TileCycleMode,
+    /// Win+Alt+F: toggle floating on the foreground window.
+    TileToggleFloat,
+    /// Win+Alt+M: toggle Monocle focus-zoom mode on the active monitor.
+    TileToggleMonocle,
 }
 
 pub const VK_E: u32 = 0x45;
@@ -99,6 +120,16 @@ pub const VK_K: u32 = 0x4B;
 pub const VK_X: u32 = 0x58;
 pub const VK_S: u32 = 0x53;
 pub const VK_V: u32 = 0x56;
+pub const VK_Z: u32 = 0x5A;
+pub const VK_T: u32 = 0x54;
+pub const VK_F: u32 = 0x46;
+pub const VK_H: u32 = 0x48;
+pub const VK_J: u32 = 0x4A;
+pub const VK_L: u32 = 0x4C;
+pub const VK_OEM_PLUS: u32 = 0xBB;
+pub const VK_OEM_MINUS: u32 = 0xBD;
+pub const VK_ADD: u32 = 0x6B;
+pub const VK_SUBTRACT: u32 = 0x6D;
 pub const VK_OEM_PERIOD: u32 = 0xBE;
 pub const VK_SPACE: u32 = 0x20;
 pub const VK_Q: u32 = 0x51;
@@ -163,6 +194,7 @@ const fn combo_of(vk: u32, input_panels: bool) -> Option<Combo> {
         VK_S | VK_Q => Some(Combo::Search),
         VK_A => Some(Combo::ControlCentre),
         VK_N => Some(Combo::Notifications),
+        VK_Z => Some(Combo::SnapLayouts),
         0x31..=0x39 => Some(Combo::App((vk - 0x31) as u8)),
         // (Win+0: the tenth app, as on Windows' taskbar; issue 2701)
         0x30 => Some(Combo::App(9)),
@@ -201,18 +233,20 @@ pub struct WinMachine {
     snip_ok: bool,
     /// Win+Ctrl+* (e.g. Win+Ctrl+V) is still possible: no Shift or Alt was held at the press, nothing but Ctrl keys pressed since.
     ctrl_ok: bool,
-    /// Win+Alt+* (e.g. Win+Alt+D) is still possible: no Shift or Ctrl was held at the press, nothing but Alt keys pressed since.
+    /// Win+Alt+* (e.g. Win+Alt+D, Win+Alt+Arrows) is still possible: no Shift or Ctrl was held at the press, nothing but Alt keys pressed since.
     alt_ok: bool,
+    /// Win+Alt+Shift+* (e.g. Win+Alt+Shift+Arrows swap) is still possible: no Ctrl held, only Alt/Shift pressed since.
+    alt_shift_ok: bool,
 }
 
 impl WinMachine {
     pub const fn new() -> WinMachine {
-        WinMachine { left: false, right: false, armed: false, clean: false, combo_ok: false, last_combo: None, snip_ok: false, ctrl_ok: false, alt_ok: false }
+        WinMachine { left: false, right: false, armed: false, clean: false, combo_ok: false, last_combo: None, snip_ok: false, ctrl_ok: false, alt_ok: false, alt_shift_ok: false }
     }
 
     /// The hook came up (or came up again) with these Windows keys already down: their releases are not taps.
     pub const fn seeded(left_down: bool, right_down: bool) -> WinMachine {
-        WinMachine { left: left_down, right: right_down, armed: false, clean: false, combo_ok: false, last_combo: None, snip_ok: false, ctrl_ok: false, alt_ok: false }
+        WinMachine { left: left_down, right: right_down, armed: false, clean: false, combo_ok: false, last_combo: None, snip_ok: false, ctrl_ok: false, alt_ok: false, alt_shift_ok: false }
     }
 
     /// A key event while the layer is NOT looking (it stands down, or the setting is off). The machine only learns which Windows keys
@@ -235,6 +269,7 @@ impl WinMachine {
         self.snip_ok = false;
         self.ctrl_ok = false;
         self.alt_ok = false;
+        self.alt_shift_ok = false;
     }
 
     /// The keyboard says no Windows key is down although this machine believed one was (a release it never saw): forget the hold, so
@@ -273,6 +308,24 @@ impl WinMachine {
         alt_only: bool,
         input_panels: bool,
     ) -> WinOutcome {
+        self.feed_full(vk, down, injected, modifier_held, shift_only, ctrl_only, alt_only, false, input_panels, false)
+    }
+
+    /// Complete modifier-aware feed adding `alt_shift` (`Win+Alt+Shift+*`) and optional `tiling_vim` (`H/J/K/L`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_full(
+        &mut self,
+        vk: u32,
+        down: bool,
+        injected: bool,
+        modifier_held: bool,
+        shift_only: bool,
+        ctrl_only: bool,
+        alt_only: bool,
+        alt_shift: bool,
+        input_panels: bool,
+        tiling_vim: bool,
+    ) -> WinOutcome {
         if injected {
             // A key another program sends (press or release) while a Windows key is held still makes the hold a chord: a hotkey
             // daemon such as whkd or PowerToys Run swallows the chord's own key and sends a dummy key (0xE8, 0xFF, VK_CONTROL) in
@@ -310,7 +363,7 @@ impl WinMachine {
                 }
                 if self.snip_ok && self.left != self.right {
                     if is_shift(vk) {
-                        // (Shift after the Windows key: not a chord of E or D any more, but still possibly Win+Shift+S)
+                        // (Shift after the Windows key: not a chord of E or D any more, but still possibly Win+Shift+S or Win+Alt+Shift+*)
                         self.combo_ok = false;
                         self.ctrl_ok = false;
                         self.alt_ok = false;
@@ -335,6 +388,7 @@ impl WinMachine {
                         self.combo_ok = false;
                         self.snip_ok = false;
                         self.alt_ok = false;
+                        self.alt_shift_ok = false;
                         return WinOutcome::Nothing;
                     }
                     if ctrl_only {
@@ -352,20 +406,56 @@ impl WinMachine {
                         }
                     }
                 }
-                if self.alt_ok && self.left != self.right {
+                if (self.alt_ok || self.alt_shift_ok) && self.left != self.right {
                     if is_alt(vk) {
                         self.combo_ok = false;
                         self.snip_ok = false;
                         self.ctrl_ok = false;
                         return WinOutcome::Nothing;
                     }
-                    if alt_only {
+                    if is_shift(vk) && self.alt_shift_ok {
+                        self.combo_ok = false;
+                        self.ctrl_ok = false;
+                        self.alt_ok = false;
+                        return WinOutcome::Nothing;
+                    }
+                    if alt_only && self.alt_ok {
                         let alted = match vk {
                             VK_D => Some(Combo::Calendar),
                             VK_TAB => Some(Combo::WinAltTab),
+                            VK_LEFT => Some(Combo::TileFocusLeft),
+                            VK_RIGHT => Some(Combo::TileFocusRight),
+                            VK_UP => Some(Combo::TileFocusUp),
+                            VK_DOWN => Some(Combo::TileFocusDown),
+                            VK_H if tiling_vim => Some(Combo::TileFocusLeft),
+                            VK_J if tiling_vim => Some(Combo::TileFocusDown),
+                            VK_K if tiling_vim => Some(Combo::TileFocusUp),
+                            VK_L if tiling_vim => Some(Combo::TileFocusRight),
+                            VK_OEM_PLUS | VK_ADD => Some(Combo::TileGrow),
+                            VK_OEM_MINUS | VK_SUBTRACT => Some(Combo::TileShrink),
+                            VK_T => Some(Combo::TileCycleMode),
+                            VK_F => Some(Combo::TileToggleFloat),
+                            VK_M => Some(Combo::TileToggleMonocle),
                             _ => None,
                         };
                         if let Some(c) = alted {
+                            self.last_combo = Some(vk);
+                            return WinOutcome::Combo(c);
+                        }
+                    }
+                    if alt_shift && self.alt_shift_ok {
+                        let swapped = match vk {
+                            VK_LEFT => Some(Combo::TileSwapLeft),
+                            VK_RIGHT => Some(Combo::TileSwapRight),
+                            VK_UP => Some(Combo::TileSwapUp),
+                            VK_DOWN => Some(Combo::TileSwapDown),
+                            VK_H if tiling_vim => Some(Combo::TileSwapLeft),
+                            VK_J if tiling_vim => Some(Combo::TileSwapDown),
+                            VK_K if tiling_vim => Some(Combo::TileSwapUp),
+                            VK_L if tiling_vim => Some(Combo::TileSwapRight),
+                            _ => None,
+                        };
+                        if let Some(c) = swapped {
                             self.last_combo = Some(vk);
                             return WinOutcome::Combo(c);
                         }
@@ -375,6 +465,7 @@ impl WinMachine {
                 self.snip_ok = false;
                 self.ctrl_ok = false;
                 self.alt_ok = false;
+                self.alt_shift_ok = false;
             }
             return WinOutcome::Nothing;
         }
@@ -397,6 +488,7 @@ impl WinMachine {
                 self.snip_ok = !modifier_held || shift_only;
                 self.ctrl_ok = !modifier_held || ctrl_only;
                 self.alt_ok = !modifier_held || alt_only;
+                self.alt_shift_ok = !modifier_held || alt_only || shift_only || alt_shift;
                 self.last_combo = None;
             } else {
                 // the second Windows key while the first is held
@@ -405,6 +497,7 @@ impl WinMachine {
                 self.snip_ok = false;
                 self.ctrl_ok = false;
                 self.alt_ok = false;
+                self.alt_shift_ok = false;
             }
             return WinOutcome::Nothing;
         }
@@ -946,5 +1039,46 @@ mod tests {
         wat.feed_mods(VK_LWIN, true, false, false, false, false, false, false);
         wat.feed_mods(VK_LMENU, true, false, false, false, false, false, false);
         assert_eq!(wat.feed_mods(VK_TAB, true, false, true, false, false, true, false), WinOutcome::Combo(Combo::WinAltTab));
+    }
+
+    #[test]
+    fn tiling_chords_and_optional_vim_keys_match() {
+        // Win+Z -> SnapLayouts
+        let mut z = WinMachine::new();
+        z.feed_full(VK_LWIN, true, false, false, false, false, false, false, false, false);
+        assert_eq!(z.feed_full(VK_Z, true, false, false, false, false, false, false, false, false), WinOutcome::Combo(Combo::SnapLayouts));
+
+        // Win+Alt+Left / T / F / M / Plus / Minus
+        for (vk, expected) in [
+            (VK_LEFT, Combo::TileFocusLeft),
+            (VK_T, Combo::TileCycleMode),
+            (VK_F, Combo::TileToggleFloat),
+            (VK_M, Combo::TileToggleMonocle),
+            (VK_OEM_PLUS, Combo::TileGrow),
+            (VK_OEM_MINUS, Combo::TileShrink),
+        ] {
+            let mut m = WinMachine::new();
+            m.feed_full(VK_LWIN, true, false, false, false, false, false, false, false, false);
+            m.feed_full(VK_LMENU, true, false, false, false, false, false, false, false, false);
+            assert_eq!(m.feed_full(vk, true, false, true, false, false, true, false, false, false), WinOutcome::Combo(expected));
+        }
+
+        // Win+Alt+Shift+Right -> TileSwapRight
+        let mut sw = WinMachine::new();
+        sw.feed_full(VK_LWIN, true, false, false, false, false, false, false, false, false);
+        sw.feed_full(VK_LMENU, true, false, false, false, false, false, false, false, false);
+        sw.feed_full(VK_LSHIFT, true, false, true, false, false, true, false, false, false);
+        assert_eq!(sw.feed_full(VK_RIGHT, true, false, true, false, false, false, true, false, false), WinOutcome::Combo(Combo::TileSwapRight));
+
+        // Optional HJKL gated by tiling_vim
+        let mut v_off = WinMachine::new();
+        v_off.feed_full(VK_LWIN, true, false, false, false, false, false, false, false, false);
+        v_off.feed_full(VK_LMENU, true, false, false, false, false, false, false, false, false);
+        assert_eq!(v_off.feed_full(VK_H, true, false, true, false, false, true, false, false, false), WinOutcome::Nothing);
+
+        let mut v_on = WinMachine::new();
+        v_on.feed_full(VK_LWIN, true, false, false, false, false, false, false, false, true);
+        v_on.feed_full(VK_LMENU, true, false, false, false, false, false, false, false, true);
+        assert_eq!(v_on.feed_full(VK_H, true, false, true, false, false, true, false, false, true), WinOutcome::Combo(Combo::TileFocusLeft));
     }
 }

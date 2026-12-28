@@ -122,6 +122,10 @@ pub struct Shared {
     calendar_on: AtomicBool,
     /// Win+Ctrl+D/Left/Right/F4 are ours: drives rustyfiles' Explorer-free Virtual Desktops engine.
     vdesktop_on: AtomicBool,
+    /// Win+Z and Win+Alt+* tiling chords are ours: drives rustyfiles' Hybrid Tiling Manager.
+    tiling_on: AtomicBool,
+    /// Optional Win+Alt+H/J/K/L and Win+Alt+Shift+H/J/K/L Vim-style tiling keys.
+    tiling_vim_on: AtomicBool,
     /// The low 48 bits hold the panel deadline in ms (zero when closed). The high 16 bits
     /// distinguish an emoji session from the clipboard list, whose lease the heartbeat renews.
     clip_until: AtomicU64,
@@ -180,6 +184,8 @@ impl Shared {
             panels_on: AtomicU8::new(0),
             calendar_on: AtomicBool::new(false),
             vdesktop_on: AtomicBool::new(false),
+            tiling_on: AtomicBool::new(false),
+            tiling_vim_on: AtomicBool::new(false),
             task_manager_on: AtomicBool::new(false),
             volume_on: AtomicBool::new(false),
             grave_left: AtomicBool::new(false),
@@ -357,6 +363,22 @@ impl Shared {
 
     pub fn set_vdesktop(&self, on: bool) {
         self.vdesktop_on.store(on, Ordering::Relaxed);
+    }
+
+    pub fn tiling_on(&self) -> bool {
+        self.tiling_on.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tiling(&self, on: bool) {
+        self.tiling_on.store(on, Ordering::Relaxed);
+    }
+
+    pub fn tiling_vim_on(&self) -> bool {
+        self.tiling_vim_on.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tiling_vim(&self, on: bool) {
+        self.tiling_vim_on.store(on, Ordering::Relaxed);
     }
 
     pub fn task_manager_on(&self) -> bool {
