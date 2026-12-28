@@ -1,4 +1,4 @@
-//! Native HyperGlass Windows System Settings Hub (`rf-app`, Milestone 9 — Drop 9A).
+//! Native HyperGlass Windows System Settings Hub (`rf-app`, Milestone 9 — Drop 9A + Drop 9B).
 //!
 //! Standalone, natively draggable (`rf_ui::title_bar::window_options`) HyperGlass window replacing
 //! Microsoft's Windows Settings app (`ms-settings:`, `Win+I`, Start Settings gear, `Win+X` system
@@ -6,7 +6,7 @@
 //! an explicit **"Open in Windows Settings"** escape hatch on every page and a toggle
 //! (`Settings::shell_own_sys_settings`, default on) to revert at any time.
 //!
-//! **Drop 9A pages:**
+//! **Drop 9A + 9B pages (all 8 native):**
 //! - **Display (`display`):** Interactive multi-monitor drag-and-drop layout canvas with magnetic
 //!   edge snapping & Apply Layout, primary display switcher, live Resolution & Refresh Rate (Hz)
 //!   pickers, live per-monitor DPI Scaling, Orientation, HDR toggle, Night Light toggle + Kelvin
@@ -19,9 +19,17 @@
 //! - **Personalization (`personalization`):** Apps & System Dark/Light theme switches, Transparency
 //!   effects toggle, Windows Accent color palette + Titlebar accent switch, and live Wallpaper
 //!   file browser & Fit mode selector (`Fill`/`Fit`/`Stretch`/`Tile`/`Center`/`Span`).
-//! - **Drop 9B previews** (**Apps**, **Storage**, **Network**, **Time & Language**) appear in the
-//!   sidebar with quick jump actions to Windows Settings until Drop 9B ships their native views.
+//! - **Installed Apps (`apps`):** Unified fast search across Win32/MSI + MSIX/Store apps with
+//!   sizes, versions, install dates, Modify/Uninstall, open install folder, and leftover folder scan.
+//! - **Storage (`storage`):** Per-drive capacity bars, per-drive Recycle Bin max-size quotas, and
+//!   one-click Temp / Windows Update Cache / Shader Cache / Recycle Bin cleanup.
+//! - **Network (`network`):** Adapters table (IPv4/IPv6/MAC/Gateway/DNS/Speed), 1-click DNS
+//!   switcher (DHCP / Cloudflare / Google / Quad9 / AdGuard / Custom), System Proxy editor, saved
+//!   Wi-Fi profiles with revealable keys, and RAS VPN connect/disconnect.
+//! - **Time & Defaults (`datetime`):** Live clock, 24h/12h format switch, searchable Windows Time
+//!   Zone picker, NTP sync, and common file-extension Default Apps viewer/changer.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -32,6 +40,9 @@ use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 use rf_win::sys_settings::{
     self, DisplayOrientation, DisplaySnapshot, MonitorConfig, PersonalizationSnapshot, PowerSnapshot,
     SoundSnapshot, WallpaperFit,
+};
+use rf_win::sys_settings_b::{
+    self, AppKind, CleanupBucketId, DateTimeSnapshot, InstalledApp, NetworkSnapshot, StorageSnapshot,
 };
 use rf_win::sysstatus::nightlight::{self, NightLightState};
 
@@ -108,6 +119,10 @@ impl SettingsPage {
             | "themes"
             | "colors"
             | "lockscreen" => Some(Self::Personalization),
+            "appsfeatures" | "installed-apps" | "appsfeatures-app" => Some(Self::Apps),
+            "storagesense" | "storagepolicies" | "savelocations" => Some(Self::Storage),
+            "network" | "network-status" | "network-ethernet" | "network-proxy" | "network-vpn" => Some(Self::Network),
+            "dateandtime" | "regionlanguage" | "defaultapps" => Some(Self::DateTime),
             _ => None,
         }
     }
@@ -158,16 +173,16 @@ impl SettingsPage {
             Self::Sound => t!("Çıkış ve giriş cihazları, biçim ve uygulama ses karıştırıcısı"),
             Self::Power => t!("Güç planları, pil durumu ve ekran/uyku zaman aşımı"),
             Self::Personalization => t!("Koyu/Açık mod, saydamlık, vurgu rengi ve duvar kağıdı"),
-            Self::Apps => t!("Yüklü uygulamalar ve varsayılan uygulamalar (Drop 9B'de geliyor)"),
-            Self::Storage => t!("Disk kullanımı ve depolama temizliği (Drop 9B'de geliyor)"),
-            Self::Network => t!("Wi-Fi, Ethernet, DNS ve Proxy ayarları (Drop 9B'de geliyor)"),
-            Self::DateTime => t!("Tarih, saat dilimi ve bölge ayarları (Drop 9B'de geliyor)"),
+            Self::Apps => t!("Yüklü Win32 ve Mağaza uygulamaları, kaldırma ve kalıntı kontrolü"),
+            Self::Storage => t!("Disk kapasitesi, geçici dosya temizliği ve Geri Dönüşüm Kutusu limitleri"),
+            Self::Network => t!("Bağdaştırıcılar, DNS değiştirici, Proxy, Wi-Fi anahtarları ve VPN"),
+            Self::DateTime => t!("Saat dilimi, NTP senkronizasyonu, 24 saat biçimi ve varsayılan uygulamalar"),
         }
     }
 
-    /// Whether Drop 9A implements this page natively inside the hub (vs. Drop 9B bridge card).
+    /// All 8 hub pages are now implemented natively (Drop 9A + Drop 9B).
     pub fn is_native(self) -> bool {
-        matches!(self, Self::Display | Self::Sound | Self::Power | Self::Personalization)
+        true
     }
 
     fn search_keywords(self) -> &'static str {
@@ -337,6 +352,36 @@ const NIGHT_LIGHT_PRESETS: &[(u32, &str)] = &[
     (1600, "Candle (1600K)"),
 ];
 
+const DNS_PRESETS: &[(&str, Option<&str>, Option<&str>)] = &[
+    ("DHCP (Auto)", None, None),
+    ("Cloudflare (1.1.1.1)", Some("1.1.1.1"), Some("1.0.0.1")),
+    ("Google (8.8.8.8)", Some("8.8.8.8"), Some("8.8.4.4")),
+    ("Quad9 (9.9.9.9)", Some("9.9.9.9"), Some("149.112.112.112")),
+    ("AdGuard (94.140.14.14)", Some("94.140.14.14"), Some("94.140.15.15")),
+];
+
+const RECYCLE_QUOTA_MB_OPTIONS: &[(u32, &str)] = &[
+    (1024, "1 GB"),
+    (4096, "4 GB"),
+    (10240, "10 GB"),
+    (25600, "25 GB"),
+    (51200, "50 GB"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppFilter {
+    All,
+    Win32,
+    Msix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppSort {
+    Name,
+    SizeDesc,
+    DateDesc,
+}
+
 // ============================================================================ View State
 
 struct PendingDisplayConfirm {
@@ -382,6 +427,33 @@ struct SysSettingsHub {
     // Personalization state
     pers: PersonalizationSnapshot,
 
+    // Drop 9B — Apps state
+    apps: Vec<InstalledApp>,
+    apps_search_input: Entity<InputState>,
+    apps_search_query: String,
+    apps_filter: AppFilter,
+    apps_sort: AppSort,
+    app_leftovers: Option<(String, Vec<PathBuf>)>,
+
+    // Drop 9B — Storage state
+    storage: StorageSnapshot,
+    cleaning_bucket: Option<CleanupBucketId>,
+
+    // Drop 9B — Network state
+    network: NetworkSnapshot,
+    selected_adapter: usize,
+    dns_custom_input: Entity<InputState>,
+    proxy_server_input: Entity<InputState>,
+    proxy_bypass_input: Entity<InputState>,
+    revealed_wifi_keys: HashMap<String, String>,
+
+    // Drop 9B — DateTime & Default Apps state
+    datetime: DateTimeSnapshot,
+    tz_search_input: Entity<InputState>,
+    tz_search_query: String,
+    editing_default_ext: Option<String>,
+    ext_handlers: Vec<rf_win::openwith::App>,
+
     // Loading flags & window chrome
     loading: bool,
     focus: FocusHandle,
@@ -395,9 +467,27 @@ impl SysSettingsHub {
     fn new(page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ayarlarda ara…")));
-        let sub = cx.subscribe(&search_input, |this, state, ev: &InputEvent, cx| {
+        let apps_search_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama veya yayımcı ara…")));
+        let dns_custom_input = cx.new(|cx| InputState::new(window, cx).placeholder("1.1.1.1, 1.0.0.1"));
+        let proxy_server_input = cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1:8080"));
+        let proxy_bypass_input = cx.new(|cx| InputState::new(window, cx).placeholder("localhost;127.0.0.1;<local>"));
+        let tz_search_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Saat dilimi ara…")));
+
+        let sub_nav = cx.subscribe(&search_input, |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.search_query = state.read(cx).value().trim().to_string();
+                cx.notify();
+            }
+        });
+        let sub_apps = cx.subscribe(&apps_search_input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.apps_search_query = state.read(cx).value().trim().to_string();
+                cx.notify();
+            }
+        });
+        let sub_tz = cx.subscribe(&tz_search_input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.tz_search_query = state.read(cx).value().trim().to_string();
                 cx.notify();
             }
         });
@@ -432,12 +522,31 @@ impl SysSettingsHub {
             sound: SoundSnapshot::default(),
             power: PowerSnapshot::default(),
             pers: PersonalizationSnapshot::default(),
+            apps: Vec::new(),
+            apps_search_input,
+            apps_search_query: String::new(),
+            apps_filter: AppFilter::All,
+            apps_sort: AppSort::Name,
+            app_leftovers: None,
+            storage: StorageSnapshot::default(),
+            cleaning_bucket: None,
+            network: NetworkSnapshot::default(),
+            selected_adapter: 0,
+            dns_custom_input,
+            proxy_server_input,
+            proxy_bypass_input,
+            revealed_wifi_keys: HashMap::new(),
+            datetime: DateTimeSnapshot::default(),
+            tz_search_input,
+            tz_search_query: String::new(),
+            editing_default_ext: None,
+            ext_handlers: Vec::new(),
             loading: true,
             focus,
             frame_dark: None,
             acrylic_seen: crate::theme::properties_acrylic(),
             glass: Default::default(),
-            _subs: vec![sub],
+            _subs: vec![sub_nav, sub_apps, sub_tz],
         };
         hub.refresh_active_page(cx);
         hub
@@ -501,8 +610,37 @@ impl SysSettingsHub {
                         cx.notify();
                     });
                 }
-                _ => {
+                SettingsPage::Apps => {
+                    let apps = cx.background_executor().spawn(async { sys_settings_b::list_installed_apps() }).await;
                     let _ = this.update(cx, |me, cx| {
+                        me.apps = apps;
+                        me.loading = false;
+                        cx.notify();
+                    });
+                }
+                SettingsPage::Storage => {
+                    let storage = cx.background_executor().spawn(async { sys_settings_b::read_storage_snapshot() }).await;
+                    let _ = this.update(cx, |me, cx| {
+                        me.storage = storage;
+                        me.loading = false;
+                        cx.notify();
+                    });
+                }
+                SettingsPage::Network => {
+                    let net = cx.background_executor().spawn(async { sys_settings_b::read_network_snapshot() }).await;
+                    let _ = this.update(cx, |me, cx| {
+                        me.network = net;
+                        if me.selected_adapter >= me.network.adapters.len() {
+                            me.selected_adapter = 0;
+                        }
+                        me.loading = false;
+                        cx.notify();
+                    });
+                }
+                SettingsPage::DateTime => {
+                    let dt = cx.background_executor().spawn(async { sys_settings_b::read_datetime_and_defaults() }).await;
+                    let _ = this.update(cx, |me, cx| {
+                        me.datetime = dt;
                         me.loading = false;
                         cx.notify();
                     });
@@ -2062,24 +2200,1107 @@ impl SysSettingsHub {
         content.into_any_element()
     }
 
-    // ------------------------------------------------------------------ Drop 9B Bridge Card
+    // ------------------------------------------------------------------ Drop 9B Actions
 
-    fn render_drop9b_placeholder(&self, page: SettingsPage, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let uri = page.windows_uri();
-        self.card(page.label(), Some(page.subtitle()), page.icon(), p)
+    fn uninstall_app(&mut self, app: InstalledApp, modify: bool, cx: &mut Context<Self>) {
+        let name = app.name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::launch_uninstall(&app, modify) })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => {
+                    me.set_status(
+                        format!(
+                            "{}: {name}",
+                            if modify { t!("Değiştirme başlatıldı") } else { t!("Kaldırma başlatıldı") }
+                        ),
+                        false,
+                        cx,
+                    );
+                    me.refresh_active_page(cx);
+                }
+                Err(e) => me.set_status(format!("{name}: {e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn scan_app_leftovers(&mut self, app: InstalledApp, cx: &mut Context<Self>) {
+        let name = app.name.clone();
+        cx.spawn(async move |this, cx| {
+            let paths = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::find_app_leftovers(&app) })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if paths.is_empty() {
+                    me.set_status(format!("{name}: {}", t!("Kalıntı klasör bulunamadı.")), false, cx);
+                    me.app_leftovers = None;
+                } else {
+                    me.app_leftovers = Some((name, paths));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clean_bucket(&mut self, id: CleanupBucketId, cx: &mut Context<Self>) {
+        self.cleaning_bucket = Some(id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::clean_storage_bucket(id) })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                me.cleaning_bucket = None;
+                match res {
+                    Ok((freed, count)) => {
+                        me.set_status(
+                            format!(
+                                "{} {} ({count} {})",
+                                rf_win::sys_util::format_bytes_iec(freed),
+                                t!("temizlendi"),
+                                t!("öğe")
+                            ),
+                            false,
+                            cx,
+                        );
+                        me.refresh_active_page(cx);
+                    }
+                    Err(e) => me.set_status(format!("{}: {e:#}", t!("Temizleme başarısız")), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn update_recycle_quota(&mut self, guid: String, max_mb: u32, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::set_recycle_max_mb(&guid, max_mb) })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => {
+                    me.set_status(t!("Geri Dönüşüm Kutusu sınırı güncellendi."), false, cx);
+                    me.refresh_active_page(cx);
+                }
+                Err(e) => me.set_status(format!("{e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn apply_dns_preset(
+        &mut self,
+        adapter_name: String,
+        primary: Option<String>,
+        secondary: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    sys_settings_b::set_adapter_dns(&adapter_name, primary.as_deref(), secondary.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => {
+                    me.set_status(t!("DNS ayarları uygulandı."), false, cx);
+                    me.refresh_active_page(cx);
+                }
+                Err(e) => me.set_status(format!("{e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn save_proxy(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let server = self.proxy_server_input.read(cx).value().trim().to_string();
+        let server_eff = if server.is_empty() { self.network.proxy.server.clone() } else { server };
+        let bypass = self.proxy_bypass_input.read(cx).value().trim().to_string();
+        let bypass_eff = if bypass.is_empty() { self.network.proxy.bypass.clone() } else { bypass };
+        self.network.proxy.enabled = enabled;
+        self.network.proxy.server = server_eff.clone();
+        self.network.proxy.bypass = bypass_eff.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::set_proxy_settings(enabled, &server_eff, &bypass_eff) })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => me.set_status(t!("Proxy ayarları kaydedildi."), false, cx),
+                Err(e) => me.set_status(format!("{e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn reveal_wifi_key(&mut self, guid: String, ssid: String, cx: &mut Context<Self>) {
+        let ssid_key = ssid.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::reveal_wifi_password(&guid, &ssid) })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(pw) => {
+                    me.revealed_wifi_keys.insert(ssid_key, pw);
+                    cx.notify();
+                }
+                Err(e) => me.set_status(format!("{e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_vpn(&mut self, name: String, connect: bool, cx: &mut Context<Self>) {
+        let label = name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::toggle_vpn_profile(&name, connect) })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => {
+                    me.set_status(
+                        format!("{label}: {}", if connect { t!("Bağlandı") } else { t!("Bağlantı kesildi") }),
+                        false,
+                        cx,
+                    );
+                    me.refresh_active_page(cx);
+                }
+                Err(e) => me.set_status(format!("{label}: {e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn set_timezone(&mut self, tz_id: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::set_time_zone(&tz_id) })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => {
+                    me.set_status(t!("Saat dilimi güncellendi."), false, cx);
+                    me.refresh_active_page(cx);
+                }
+                Err(e) => me.set_status(format!("{e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn sync_ntp_now(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async { sys_settings_b::sync_windows_time() }).await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => {
+                    me.set_status(t!("Saat internet sunucusuyla eşitlendi."), false, cx);
+                    me.refresh_active_page(cx);
+                }
+                Err(e) => me.set_status(format!("{e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_clock_24h(&mut self, use_24h: bool, cx: &mut Context<Self>) {
+        self.datetime.use_24h = use_24h;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys_settings_b::set_clock_24h(use_24h) })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => {
+                    me.set_status(t!("Saat biçimi güncellendi."), false, cx);
+                    me.refresh_active_page(cx);
+                }
+                Err(e) => me.set_status(format!("{e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn load_ext_handlers(&mut self, ext: String, cx: &mut Context<Self>) {
+        self.editing_default_ext = Some(ext.clone());
+        self.ext_handlers.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_executor()
+                .spawn(async move {
+                    let p = rf_win::openwith::picker_apps(&ext);
+                    let mut all = p.recommended;
+                    all.extend(p.others);
+                    all
+                })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                me.ext_handlers = apps;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_default_handler(&mut self, ext: String, handler_id: String, handler_name: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rf_win::openwith::set_default_for_ext(&ext, &handler_id, None) })
+                .await;
+            let _ = this.update(cx, |me, cx| match res {
+                Ok(()) => {
+                    me.editing_default_ext = None;
+                    me.set_status(format!("{handler_name} {}", t!("varsayılan olarak ayarlandı.")), false, cx);
+                    me.refresh_active_page(cx);
+                }
+                Err(e) => me.set_status(format!("{e:#}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------ Page 5: Installed Apps
+
+    fn render_apps_page(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut content = v_flex().gap_3();
+
+        let q = self.apps_search_query.to_ascii_lowercase();
+        let mut filtered: Vec<&InstalledApp> = self
+            .apps
+            .iter()
+            .filter(|a| match self.apps_filter {
+                AppFilter::All => true,
+                AppFilter::Win32 => a.kind == AppKind::Win32,
+                AppFilter::Msix => a.kind == AppKind::Msix,
+            })
+            .filter(|a| {
+                q.is_empty()
+                    || a.name.to_ascii_lowercase().contains(&q)
+                    || a.publisher.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        match self.apps_sort {
+            AppSort::Name => filtered.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())),
+            AppSort::SizeDesc => filtered.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.name.cmp(&b.name))),
+            AppSort::DateDesc => filtered.sort_by(|a, b| b.install_date.cmp(&a.install_date).then_with(|| a.name.cmp(&b.name))),
+        }
+
+        let total_shown = filtered.len();
+        let total_all = self.apps.len();
+
+        // Filter & Search bar card
+        let toolbar = self
+            .card(
+                t!("Yüklü Uygulamalar"),
+                Some(t!("Win32/MSI ve Microsoft Store (MSIX) uygulamalarını arayın, kaldırın veya kalıntılarını denetleyin.")),
+                L::AppWindow,
+                p,
+            )
+            .child(crate::text_menu::input(&self.apps_search_input))
             .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                self.pill_button("apps-flt-all", format!("{} ({total_all})", t!("Tümü")), self.apps_filter == AppFilter::All, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apps_filter = AppFilter::All;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.pill_button("apps-flt-win32", "Win32 / MSI", self.apps_filter == AppFilter::Win32, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apps_filter = AppFilter::Win32;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.pill_button("apps-flt-msix", "Store / MSIX", self.apps_filter == AppFilter::Msix, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apps_filter = AppFilter::Msix;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().text_xs().text_color(p.text_secondary).child(t!("Sırala:")))
+                            .child(
+                                self.pill_button("apps-sort-name", t!("Ad"), self.apps_sort == AppSort::Name, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apps_sort = AppSort::Name;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.pill_button("apps-sort-size", t!("Boyut"), self.apps_sort == AppSort::SizeDesc, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apps_sort = AppSort::SizeDesc;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.pill_button("apps-sort-date", t!("Tarih"), self.apps_sort == AppSort::DateDesc, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apps_sort = AppSort::DateDesc;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        content = content.child(toolbar);
+
+        // Leftover folder inspector panel (when triggered)
+        if let Some((ref app_name, ref paths)) = self.app_leftovers {
+            let mut lcard = v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(theme::RADIUS)
+                .bg(p.accent.opacity(0.12))
+                .border_1()
+                .border_color(p.accent.opacity(0.5))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{app_name} — {}", t!("İlişkili klasörler"))),
+                        )
+                        .child(
+                            self.pill_button("apps-leftover-close", t!("Kapat"), false, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.app_leftovers = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            for (idx, path) in paths.iter().enumerate() {
+                let open_path = path.clone();
+                lcard = lcard.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.text_secondary).child(path.to_string_lossy().into_owned()))
+                        .child(
+                            self.pill_button(ElementId::Name(format!("app-lo-open-{idx}").into()), t!("Klasörü aç"), false, p)
+                                .on_click(cx.listener(move |_, _, _, _| {
+                                    let p_open = open_path.clone();
+                                    std::thread::spawn(move || {
+                                        let _ = rf_win::shell::open(&p_open);
+                                    });
+                                })),
+                        ),
+                );
+            }
+            content = content.child(lcard);
+        }
+
+        // App rows (capped at 120 rendered rows for instant 60fps scrolling; narrow with search)
+        let mut list = v_flex().gap_1p5();
+        if filtered.is_empty() {
+            list = list.child(
                 div()
+                    .p_4()
+                    .rounded(theme::RADIUS)
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border)
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(t!("Bu kategori Drop 9B ile yerel HyperGlass olarak eklenecek. Şimdilik doğrudan Windows Ayarları sayfasına geçebilirsiniz.")),
+                    .child(t!("Eşleşen uygulama bulunamadı.")),
+            );
+        } else {
+            if total_shown > 120 {
+                list = list.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(format!("{} / {total_shown} ({})", 120, t!("daha fazlası için arayın"))),
+                );
+            }
+            for (i, app) in filtered.into_iter().take(120).enumerate() {
+                let app_uninst = app.clone();
+                let app_mod = app.clone();
+                let app_left = app.clone();
+                let has_modify = app.kind == AppKind::Win32 && !app.modify_cmd.is_empty();
+                let badge = if app.kind == AppKind::Msix { "MSIX" } else { "Win32" };
+                let meta_parts: Vec<String> = [
+                    (!app.publisher.is_empty()).then(|| app.publisher.clone()),
+                    (!app.version.is_empty()).then(|| format!("v{}", app.version)),
+                    (app.size_bytes > 0).then(|| rf_win::sys_util::format_bytes_iec(app.size_bytes)),
+                    (!app.install_date.is_empty()).then(|| app.install_date.clone()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+
+                list = list.child(
+                    h_flex()
+                        .p_3()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.card_bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(app.name.clone()))
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(p.hover)
+                                                .text_size(px(10.))
+                                                .text_color(p.text_secondary)
+                                                .child(badge),
+                                        ),
+                                )
+                                .child(div().text_xs().text_color(p.text_secondary).truncate().child(meta_parts.join(" · "))),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(
+                                    self.pill_button(ElementId::Name(format!("app-lo-{i}").into()), t!("Klasörler"), false, p)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.scan_app_leftovers(app_left.clone(), cx))),
+                                )
+                                .when(has_modify, |row| {
+                                    row.child(
+                                        self.pill_button(ElementId::Name(format!("app-mod-{i}").into()), t!("Değiştir"), false, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| this.uninstall_app(app_mod.clone(), true, cx))),
+                                    )
+                                })
+                                .child(
+                                    self.pill_button(ElementId::Name(format!("app-uninst-{i}").into()), t!("Kaldır"), false, p)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.uninstall_app(app_uninst.clone(), false, cx))),
+                                ),
+                        ),
+                );
+            }
+        }
+        content = content.child(list);
+        content.into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Page 6: Storage & Disk Cleanup
+
+    fn render_storage_page(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut content = v_flex().gap_3();
+
+        // Drives overview + per-drive Recycle Bin quota card
+        let mut drives_card = self.card(
+            t!("Sürücüler ve Geri Dönüşüm Kutusu Sınırları"),
+            Some(t!("Disk doluluk oranları ve sürücü başına Geri Dönüşüm Kutusu maksimum boyutu.")),
+            L::HardDrive,
+            p,
+        );
+        for (i, d) in self.storage.drives.iter().enumerate() {
+            let bar_col: Hsla = if d.used_pct >= 90 {
+                rgb(0xEF4444).into()
+            } else if d.used_pct >= 75 {
+                rgb(0xF59E0B).into()
+            } else {
+                p.accent
+            };
+            let title = if d.label.is_empty() {
+                format!("Local Disk ({}:)", d.letter)
+            } else {
+                format!("{} ({}:)", d.label, d.letter)
+            };
+            let frac = (d.used_pct as f32 / 100.0).clamp(0.0, 1.0);
+            let mut drive_box = v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(theme::RADIUS_SM)
+                .bg(p.window_bg.opacity(0.45))
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                                .child(div().text_xs().text_color(p.text_secondary).child(d.fs.clone())),
+                        )
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(format!(
+                            "{} / {} ({}% · {} {})",
+                            rf_win::sys_util::format_bytes_iec(d.used_bytes),
+                            rf_win::sys_util::format_bytes_iec(d.total_bytes),
+                            d.used_pct,
+                            rf_win::sys_util::format_bytes_iec(d.free_bytes),
+                            t!("boş")
+                        ))),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(8.))
+                        .rounded_full()
+                        .bg(p.hover)
+                        .overflow_hidden()
+                        .child(div().h_full().w(relative(frac)).rounded_full().bg(bar_col)),
+                );
+
+            if let Some(ref guid) = d.volume_guid {
+                let cur_mb = d.recycle_max_mb.unwrap_or(0);
+                let mut q_row = h_flex().flex_wrap().gap_1p5().items_center().child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(format!("{}:", t!("Geri Dönüşüm Kutusu sınırı"))),
+                );
+                for (qi, &(mb, lbl)) in RECYCLE_QUOTA_MB_OPTIONS.iter().enumerate() {
+                    let g_clone = guid.clone();
+                    let active = cur_mb == mb;
+                    q_row = q_row.child(
+                        self.pill_button(ElementId::Name(format!("rb-q-{i}-{qi}").into()), lbl, active, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.update_recycle_quota(g_clone.clone(), mb, cx))),
+                    );
+                }
+                drive_box = drive_box.child(q_row);
+            }
+            drives_card = drives_card.child(drive_box);
+        }
+        content = content.child(drives_card);
+
+        // Disk Cleanup buckets card
+        let reclaim_summary = format!(
+            "{}: {} · {}: {}",
+            t!("Temizlenebilir toplam"),
+            rf_win::sys_util::format_bytes_iec(self.storage.total_reclaimable_bytes),
+            t!("İndirilenler"),
+            rf_win::sys_util::format_bytes_iec(self.storage.downloads_bytes)
+        );
+        let mut clean_card = self
+            .card(
+                t!("Geçici Dosyalar ve Disk Temizleme"),
+                Some(t!("Kullanımda olan dosyalar güvenle atlanır; temizlik anında yer açar.")),
+                L::Trash,
+                p,
+            )
+            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(reclaim_summary));
+
+        for (i, b) in self.storage.buckets.iter().enumerate() {
+            let (lbl, desc) = match b.id {
+                CleanupBucketId::UserTemp => (t!("Kullanıcı Geçici Dosyaları (%TEMP%)"), t!("Uygulamaların bıraktığı geçici kurulum ve önbellek dosyaları.")),
+                CleanupBucketId::WindowsTemp => (t!("Windows Geçici Dosyaları"), t!("C:\\Windows\\Temp altındaki sistem geçici dosyaları.")),
+                CleanupBucketId::WindowsUpdateCache => (t!("Windows Update İndirme Önbelleği"), t!("Kurulumu tamamlanmış eski güncelleme paketleri.")),
+                CleanupBucketId::ShaderCache => (t!("DirectX Gölgelendirici Önbelleği"), t!("Oyunlar ve uygulamalar tarafından yeniden oluşturulabilen GPU önbelleği.")),
+                CleanupBucketId::RecycleBin => (t!("Geri Dönüşüm Kutusu"), t!("Tüm sürücülerdeki silinmiş öğeleri kalıcı olarak boşaltır.")),
+            };
+            let busy = self.cleaning_bucket == Some(b.id);
+            let bid = b.id;
+            clean_card = clean_card.child(
+                h_flex()
+                    .p_3()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.window_bg.opacity(0.45))
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(lbl))
+                            .child(div().text_xs().text_color(p.text_secondary).child(desc)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                v_flex()
+                                    .items_end()
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(rf_win::sys_util::format_bytes_iec(b.bytes)))
+                                    .child(div().text_size(px(10.)).text_color(p.text_secondary).child(format!("{} {}", b.files, t!("öğe")))),
+                            )
+                            .child(
+                                self.pill_button(
+                                    ElementId::Name(format!("clean-btn-{i}").into()),
+                                    if busy { t!("Temizleniyor…") } else { t!("Temizle") },
+                                    b.bytes > 0 && !busy,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !busy {
+                                        this.clean_bucket(bid, cx);
+                                    }
+                                })),
+                            ),
+                    ),
+            );
+        }
+        content = content.child(clean_card);
+        content.into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Page 7: Network & Adapters
+
+    fn render_network_page(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut content = v_flex().gap_3();
+
+        // Adapters & DNS card
+        let mut adapter_card = self.card(
+            t!("Ağ Bağdaştırıcıları ve DNS"),
+            Some(t!("Aktif bağlantıları inceleyin ve tek tıkla DNS sunucusunu değiştirin.")),
+            L::Network,
+            p,
+        );
+
+        let mut ad_tabs = h_flex().flex_wrap().gap_1p5();
+        for (i, a) in self.network.adapters.iter().enumerate() {
+            let sel = i == self.selected_adapter;
+            let dot = if a.up { "● " } else { "○ " };
+            ad_tabs = ad_tabs.child(
+                self.pill_button(
+                    ElementId::Name(format!("net-ad-{i}").into()),
+                    format!("{dot}{}", a.name),
+                    sel,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_adapter = i;
+                    cx.notify();
+                })),
+            );
+        }
+        adapter_card = adapter_card.child(ad_tabs);
+
+        if let Some(a) = self.network.adapters.get(self.selected_adapter) {
+            let speed_txt = a.speed_mbps.map(|s| format!("{s} Mbps")).unwrap_or_else(|| "—".into());
+            let dns_txt = if a.dns.is_empty() { "—".into() } else { a.dns.join(", ") };
+            let kv = |k: &'static str, v: String| {
+                h_flex()
+                    .justify_between()
+                    .py(px(3.))
+                    .border_b_1()
+                    .border_color(p.divider)
+                    .text_xs()
+                    .child(div().text_color(p.text_secondary).child(k))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(v))
+            };
+            adapter_card = adapter_card
+                .child(
+                    v_flex()
+                        .p_3()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.window_bg.opacity(0.45))
+                        .border_1()
+                        .border_color(p.border)
+                        .child(kv(t!("Aygıt"), a.description.clone()))
+                        .child(kv("IPv4", if a.ipv4.is_empty() { "—".into() } else { a.ipv4.clone() }))
+                        .child(kv("IPv6", if a.ipv6.is_empty() { "—".into() } else { a.ipv6.clone() }))
+                        .child(kv(t!("Ağ geçidi"), if a.gateway.is_empty() { "—".into() } else { a.gateway.clone() }))
+                        .child(kv("DNS", dns_txt))
+                        .child(kv("MAC", if a.mac.is_empty() { "—".into() } else { a.mac.clone() }))
+                        .child(kv(t!("Bağlantı hızı"), speed_txt)),
+                )
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text_secondary).child(t!("Hızlı IPv4 DNS değiştirici")));
+
+            let mut dns_row = h_flex().flex_wrap().gap_1p5();
+            for (di, &(lbl, p1, p2)) in DNS_PRESETS.iter().enumerate() {
+                let active = match p1 {
+                    Some(ip) => a.dns.iter().any(|d| d == ip),
+                    None => false,
+                };
+                let ad_name = a.name.clone();
+                let s1 = p1.map(str::to_string);
+                let s2 = p2.map(str::to_string);
+                dns_row = dns_row.child(
+                    self.pill_button(ElementId::Name(format!("dns-p-{di}").into()), lbl, active, p)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_dns_preset(ad_name.clone(), s1.clone(), s2.clone(), cx);
+                        })),
+                );
+            }
+            adapter_card = adapter_card.child(dns_row);
+
+            let ad_custom = a.name.clone();
+            adapter_card = adapter_card.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().child(crate::text_menu::input(&self.dns_custom_input)))
+                    .child(
+                        self.pill_button("dns-custom-apply", t!("Özel DNS uygula"), true, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let raw = this.dns_custom_input.read(cx).value().trim().to_string();
+                                let mut parts = raw.split([',', ' ', ';']).map(str::trim).filter(|s| !s.is_empty());
+                                if let Some(first) = parts.next() {
+                                    let second = parts.next().map(str::to_string);
+                                    this.apply_dns_preset(ad_custom.clone(), Some(first.to_string()), second, cx);
+                                }
+                            })),
+                    ),
+            );
+        }
+        content = content.child(adapter_card);
+
+        // System Proxy card
+        let proxy_on = self.network.proxy.enabled;
+        let proxy_card = self
+            .card(
+                t!("Sistem Proxy Sunucusu"),
+                Some(t!("Windows ve tarayıcılar için manuel HTTP/HTTPS proxy ayarlarını yönetin.")),
+                L::Globe,
+                p,
             )
             .child(
-                h_flex().child(
-                    self.pill_button("hub-open-win-bridge", t!("Windows Ayarları'nda aç"), true, p)
-                        .on_click(cx.listener(move |_, _, _, _| open_in_windows_settings(uri))),
-                ),
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t!("Proxy sunucusu kullan")))
+                            .child(div().text_xs().text_color(p.text_secondary).child(if self.network.proxy.server.is_empty() {
+                                t!("Sunucu tanımlı değil").to_string()
+                            } else {
+                                format!("{}: {}", t!("Geçerli"), self.network.proxy.server)
+                            })),
+                    )
+                    .child(
+                        self.toggle_switch("net-proxy-toggle", proxy_on, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.save_proxy(!proxy_on, cx))),
+                    ),
             )
-            .into_any_element()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(crate::text_menu::input(&self.proxy_server_input)))
+                    .child(div().flex_1().child(crate::text_menu::input(&self.proxy_bypass_input)))
+                    .child(
+                        self.pill_button("net-proxy-save", t!("Kaydet"), true, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.save_proxy(proxy_on, cx))),
+                    ),
+            );
+        content = content.child(proxy_card);
+
+        // Saved Wi-Fi Profiles & Keys card
+        if !self.network.wifi_profiles.is_empty() {
+            let mut wifi_card = self.card(
+                t!("Kayıtlı Wi-Fi Ağları"),
+                Some(t!("Kayıtlı Wi-Fi profillerini görün ve güvenlik anahtarını tek tıkla kopyalayın.")),
+                L::Wifi,
+                p,
+            );
+            for (i, prof) in self.network.wifi_profiles.iter().enumerate() {
+                let revealed = self.revealed_wifi_keys.get(&prof.ssid).cloned();
+                let guid = prof.interface_guid.clone();
+                let ssid = prof.ssid.clone();
+                let pw_copy = revealed.clone();
+                wifi_card = wifi_card.child(
+                    h_flex()
+                        .p_2p5()
+                        .justify_between()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.window_bg.opacity(0.45))
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            v_flex()
+                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(prof.ssid.clone()))
+                                .when_some(revealed, |v, pw| {
+                                    v.child(div().text_xs().text_color(p.accent).child(pw))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .when_some(pw_copy, |r, pw| {
+                                    r.child(
+                                        self.pill_button(ElementId::Name(format!("wifi-cp-{i}").into()), t!("Kopyala"), false, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(pw.clone()));
+                                                this.set_status(t!("Wi-Fi parolası kopyalandı."), false, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    self.pill_button(ElementId::Name(format!("wifi-key-{i}").into()), t!("Parolayı göster"), false, p)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reveal_wifi_key(guid.clone(), ssid.clone(), cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+            content = content.child(wifi_card);
+        }
+
+        // VPN Profiles card
+        let mut vpn_card = self.card(
+            "VPN",
+            Some(t!("Windows RAS VPN profillerine doğrudan bağlanın veya bağlantıyı kesin.")),
+            L::ShieldCheck,
+            p,
+        );
+        if self.network.vpn_profiles.is_empty() {
+            vpn_card = vpn_card.child(div().text_xs().text_color(p.text_secondary).child(t!("Kayıtlı Windows VPN profili bulunamadı.")));
+        } else {
+            for (i, vpn) in self.network.vpn_profiles.iter().enumerate() {
+                let name = vpn.name.clone();
+                let conn = vpn.connected;
+                vpn_card = vpn_card.child(
+                    h_flex()
+                        .p_2p5()
+                        .justify_between()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.window_bg.opacity(0.45))
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            v_flex()
+                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(vpn.name.clone()))
+                                .child(div().text_xs().text_color(p.text_secondary).child(if conn { t!("Bağlı") } else { t!("Bağlı değil") })),
+                        )
+                        .child(
+                            self.pill_button(
+                                ElementId::Name(format!("vpn-btn-{i}").into()),
+                                if conn { t!("Bağlantıyı kes") } else { t!("Bağlan") },
+                                !conn,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_vpn(name.clone(), !conn, cx))),
+                        ),
+                );
+            }
+        }
+        content = content.child(vpn_card);
+
+        content.into_any_element()
+    }
+
+    // ------------------------------------------------------------------ Page 8: Date/Time & Default Apps
+
+    fn render_datetime_page(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut content = v_flex().gap_3();
+        let dt = &self.datetime;
+
+        // Clock, Format & NTP card
+        let use_24h = dt.use_24h;
+        let clock_card = self
+            .card(
+                t!("Tarih, Saat ve NTP Senkronizasyonu"),
+                Some(t!("Yerel sistem saati, 24 saat biçimi ve internet zaman sunucusu.")),
+                L::Clock,
+                p,
+            )
+            .child(
+                h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.accent.opacity(0.12))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.45))
+                    .child(
+                        v_flex()
+                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child(dt.local_time_str.clone()))
+                            .child(div().text_xs().text_color(p.text_secondary).child(format!("{} · {}", dt.local_date_str, dt.current_tz_display))),
+                    )
+                    .child(
+                        v_flex()
+                            .items_end()
+                            .gap_1p5()
+                            .child(
+                                self.pill_button("dt-ntp-sync", t!("Şimdi eşitle"), true, p)
+                                    .on_click(cx.listener(|this, _, _, cx| this.sync_ntp_now(cx))),
+                            )
+                            .child(div().text_size(px(10.)).text_color(p.text_secondary).child(format!("NTP: {}", dt.ntp_server))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t!("24 saat biçimi kullan")))
+                    .child(
+                        self.toggle_switch("dt-24h-toggle", use_24h, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_clock_24h(!use_24h, cx))),
+                    ),
+            );
+        content = content.child(clock_card);
+
+        // Searchable Time Zone picker card
+        let tz_q = self.tz_search_query.to_ascii_lowercase();
+        let matching_tzs: Vec<&sys_settings_b::TimeZoneEntry> = dt
+            .timezones
+            .iter()
+            .filter(|z| {
+                tz_q.is_empty()
+                    || z.display.to_ascii_lowercase().contains(&tz_q)
+                    || z.id.to_ascii_lowercase().contains(&tz_q)
+            })
+            .take(12)
+            .collect();
+
+        let mut tz_card = self
+            .card(
+                t!("Saat Dilimi"),
+                Some(t!("İstediğiniz saat dilimini arayın ve tek tıkla geçiş yapın.")),
+                L::Globe,
+                p,
+            )
+            .child(crate::text_menu::input(&self.tz_search_input));
+
+        let mut tz_list = v_flex().gap_1();
+        for (i, tz) in matching_tzs.into_iter().enumerate() {
+            let active = tz.id.eq_ignore_ascii_case(&dt.current_tz_id);
+            let tz_id = tz.id.clone();
+            tz_list = tz_list.child(
+                h_flex()
+                    .id(ElementId::Name(format!("tz-row-{i}").into()))
+                    .px_3()
+                    .py_1p5()
+                    .justify_between()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(if active { p.accent.opacity(0.14) } else { p.window_bg.opacity(0.4) })
+                    .border_1()
+                    .border_color(if active { p.accent } else { p.border })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_timezone(tz_id.clone(), cx)))
+                    .child(div().text_xs().font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).child(tz.display.clone()))
+                    .when(active, |r| r.child(Icon::new(L::Check).size(px(13.)).text_color(p.accent))),
+            );
+        }
+        tz_card = tz_card.child(tz_list);
+        content = content.child(tz_card);
+
+        // Default Apps (common file extensions) card
+        let mut def_card = self.card(
+            t!("Varsayılan Uygulamalar"),
+            Some(t!("Yaygın dosya türlerinin varsayılan uygulamalarını görüntüleyin ve değiştirin.")),
+            L::Layers,
+            p,
+        );
+        for (i, row) in dt.default_exts.iter().enumerate() {
+            let ext_str = row.ext.clone();
+            let editing = self.editing_default_ext.as_deref() == Some(row.ext.as_str());
+            let mut ext_box = v_flex()
+                .p_2p5()
+                .gap_2()
+                .rounded(theme::RADIUS_SM)
+                .bg(p.window_bg.opacity(0.45))
+                .border_1()
+                .border_color(if editing { p.accent } else { p.border })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(p.accent.opacity(0.16))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.accent)
+                                        .child(row.ext.clone()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(row.category))
+                                        .child(div().text_xs().text_color(p.text_secondary).truncate().child(row.current_app.clone())),
+                                ),
+                        )
+                        .child(
+                            self.pill_button(
+                                ElementId::Name(format!("def-chg-{i}").into()),
+                                if editing { t!("Kapat") } else { t!("Değiştir") },
+                                editing,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if editing {
+                                    this.editing_default_ext = None;
+                                    cx.notify();
+                                } else {
+                                    this.load_ext_handlers(ext_str.clone(), cx);
+                                }
+                            })),
+                        ),
+                );
+
+            if editing {
+                let mut h_row = h_flex().flex_wrap().gap_1p5();
+                if self.ext_handlers.is_empty() {
+                    h_row = h_row.child(div().text_xs().text_color(p.text_secondary).child(t!("Kayıtlı uygulama aranıyor…")));
+                } else {
+                    for (hi, h) in self.ext_handlers.iter().take(10).enumerate() {
+                        let ext_c = row.ext.clone();
+                        let hid = h.id.clone();
+                        let hname = h.name.clone();
+                        h_row = h_row.child(
+                            self.pill_button(ElementId::Name(format!("def-h-{i}-{hi}").into()), h.name.clone(), false, p)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_default_handler(ext_c.clone(), hid.clone(), hname.clone(), cx);
+                                })),
+                        );
+                    }
+                }
+                ext_box = ext_box.child(h_row);
+            }
+            def_card = def_card.child(ext_box);
+        }
+        content = content.child(def_card);
+
+        content.into_any_element()
     }
 }
 
@@ -2252,7 +3473,10 @@ impl Render for SysSettingsHub {
             SettingsPage::Sound => self.render_sound_page(&p, cx),
             SettingsPage::Power => self.render_power_page(&p, cx),
             SettingsPage::Personalization => self.render_personalization_page(&p, cx),
-            other => self.render_drop9b_placeholder(other, &p, cx),
+            SettingsPage::Apps => self.render_apps_page(&p, cx),
+            SettingsPage::Storage => self.render_storage_page(&p, cx),
+            SettingsPage::Network => self.render_network_page(&p, cx),
+            SettingsPage::DateTime => self.render_datetime_page(&p, cx),
         };
 
         let mut right = v_flex()
@@ -2408,6 +3632,11 @@ mod tests {
         assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:apps-volume"), Some(SettingsPage::Sound));
         assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:powersleep"), Some(SettingsPage::Power));
         assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:personalization"), Some(SettingsPage::Personalization));
+        assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:appsfeatures"), Some(SettingsPage::Apps));
+        assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:storagesense"), Some(SettingsPage::Storage));
+        assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:network"), Some(SettingsPage::Network));
+        assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:dateandtime"), Some(SettingsPage::DateTime));
+        assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:defaultapps"), Some(SettingsPage::DateTime));
         // Unhandled Windows-only pages cleanly fall through to Microsoft Settings
         assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:windowsupdate"), None);
         assert_eq!(SettingsPage::from_ms_settings_uri("ms-settings:privacy-location"), None);
