@@ -13668,10 +13668,51 @@ impl FolderView {
             } else {
                 [("drives", t!("Sürücüler"), local), ("drives_removable", "", removable), ("drives_network", "", network_drives)]
             };
+            let mut map_btn_added = false;
             for (((key, title, cards), roots), names) in groups.into_iter().zip(drive_roots).zip(drive_names) {
                 if cards.is_empty() || !shown(key) {
                     continue;
                 }
+                let show_map_btn = !map_btn_added && (!split_drives || key == "drives_network" || key == "drives_local");
+                if show_map_btn {
+                    map_btn_added = true;
+                }
+                let heading: AnyElement = if show_map_btn && !title.is_empty() {
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(section(title))
+                        .child(
+                            h_flex()
+                                .id("home-map-network-drive")
+                                .px_2p5()
+                                .py_1()
+                                .gap_1p5()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(p.hover)
+                                .border_1()
+                                .border_color(p.border)
+                                .items_center()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.selection).border_color(p.accent).text_color(p.text))
+                                .child(Icon::new(L::Network).size(px(13.)).text_color(p.accent))
+                                .child(t!("Ağ sürücüsüne bağlan"))
+                                .on_click(|_, _, cx| {
+                                    let own = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_drive_dialogs);
+                                    if own {
+                                        crate::drive_dialogs::open_map_drive(cx);
+                                    } else {
+                                        cx.background_executor().spawn(async { rf_win::network::map_drive_dialog(0); }).detach();
+                                    }
+                                }),
+                        )
+                        .into_any_element()
+                } else {
+                    section(title).into_any_element()
+                };
                 if drives_list {
                     // one column, so the arrow keys go up and down the rows
                     nav.push(HomeGroup { cols: 1, items: roots, names, kind: drive_kind(key) });
@@ -13692,12 +13733,12 @@ impl FolderView {
                         .child(head(t!("Dosya sistemi"), DL_FS, false).pl_2());
                     // (as wide as its columns: the header's line stopped nowhere on a wide window)
                     let table_w = DL_NAME + DL_BAR + 2. * DL_SIZE + DL_FS + 24. + 5. * 12. + 16.;
-                    drive_sections.push(v_flex().gap_2().child(section(title)).child(v_flex().max_w(px(table_w)).gap_0p5().child(header).children(cards)).into_any_element());
+                    drive_sections.push(v_flex().gap_2().child(heading).child(v_flex().max_w(px(table_w)).gap_0p5().child(header).children(cards)).into_any_element());
                     continue;
                 }
                 nav.push(HomeGroup { cols: tile_cols(avail, 240., 340., 12.) as usize, items: roots, names, kind: drive_kind(key) });
                 drive_sections.push(
-                    v_flex().gap_4().child(section(title)).child(div().grid().grid_cols(tile_cols(avail, 240., 340., 12.)).gap_3().children(cards)).into_any_element(),
+                    v_flex().gap_4().child(heading).child(div().grid().grid_cols(tile_cols(avail, 240., 340., 12.)).gap_3().children(cards)).into_any_element(),
                 );
             }
         }

@@ -363,6 +363,7 @@ pub struct Sources {
     _notices: Task<()>,
     _ops: Option<gpui::Subscription>,
     _audio: Subscription,
+    _mic: Subscription,
     _watch: Subscription,
     _power: Subscription,
     _bluetooth: Subscription,
@@ -421,6 +422,19 @@ pub fn start(cx: &mut App) -> Sources {
             let _ = audio_tx.unbounded_send(Event::Push(Activity::Volume { level: snap.volume, muted: snap.muted }));
         }
     });
+    let mic_tx = tx.clone();
+    let last_mic_muted = std::sync::Mutex::new(None::<bool>);
+    let mic_sub = audio::subscribe_input(move |snap| {
+        if !snap.available {
+            return;
+        }
+        let mut prev = last_mic_muted.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = prev.is_some_and(|was| was != snap.muted);
+        *prev = Some(snap.muted);
+        if changed {
+            let _ = mic_tx.unbounded_send(Event::Push(Activity::Microphone { muted: snap.muted }));
+        }
+    });
     let power_tx = tx.clone();
     let last_power = std::sync::Mutex::new(None::<BatterySnapshot>);
     let power_sub = power::subscribe(move |now| {
@@ -472,6 +486,24 @@ pub fn start(cx: &mut App) -> Sources {
     let last_brightness = std::sync::Mutex::new(None::<u32>);
     let watch = hyperwatch::start(move |signal| match signal {
         hyperwatch::Signal::UserKey => note_key(),
+        hyperwatch::Signal::MediaKey(_vk) => {
+            note_key();
+            // Instant HyperIsland media feedback when a hardware Play/Pause/Prev/Next key is pressed.
+            if let Some(p) = player() {
+                if let Some(snap) = Some(media::read_once()).filter(|s| s.session.is_some()) {
+                    if let Some(sess) = snap.session {
+                        let _ = watch_tx.unbounded_send(Event::Push(music_of(&sess)));
+                    }
+                } else if !p.app.is_empty() {
+                    let _ = watch_tx.unbounded_send(Event::Push(Activity::Music {
+                        title: p.app.clone(),
+                        artist: String::new(),
+                        app: p.app,
+                        playing: p.playing,
+                    }));
+                }
+            }
+        }
         hyperwatch::Signal::LockKey(vk) => {
             if LOCK_KEYS.load(Ordering::Relaxed) {
                 tell_lock(vk, watch_tx.clone());
@@ -502,7 +534,7 @@ pub fn start(cx: &mut App) -> Sources {
             }
         })
     });
-    Sources { _pipe: server, _notices: notices, _ops: ops, _audio: audio_sub, _watch: watch, _power: power_sub, _bluetooth: bt_sub, media: media_watch, _pump: pump }
+    Sources { _pipe: server, _notices: notices, _ops: ops, _audio: audio_sub, _mic: mic_sub, _watch: watch, _power: power_sub, _bluetooth: bt_sub, media: media_watch, _pump: pump }
 }
 
 #[cfg(test)]

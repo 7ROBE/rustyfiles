@@ -1,80 +1,84 @@
 //! Native HyperGlass Drive Dialogs (`rf-app`, Milestone 8):
-//! - **Format Drive (`--format-drive=E`):** Filesystem selector (`NTFS`/`exFAT`/`FAT32`),
-//!   Allocation unit selector, Volume label, Quick Format toggle, strict protection blocking
-//!   Windows' OS/C: drive, and two-step destructive confirmation.
-//! - **Map / Disconnect Network Drive (`--map-drive`):** Free drive letter picker (`Z:`..`D:`),
-//!   SMB UNC path (`\\server\share`) with clickable live LAN server suggestions, optional
-//!   credentials, persistent reconnect toggle, and a Mapped Drives list with 1-click Disconnect.
+//! - **Format Drive (`--format-drive=<letter>`):** Natively draggable live HyperGlass window with
+//!   volume capacity bar, NTFS / exFAT / FAT32, allocation unit size, volume label, Quick Format,
+//!   system-drive protection, and 2-step confirmation.
+//! - **Map / Disconnect Network Drive (`--map-drive`):** Natively draggable live HyperGlass window
+//!   with free drive-letter picker, UNC path input, live LAN SMB neighbor quick-fill chips,
+//!   Reconnect at sign-in, optional credentials, and 1-click Disconnect for mapped drives.
 
 use gpui::*;
 use rf_ui::input::InputState;
+use rf_ui::tokens::{caption, icon, space, typography};
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 use rf_win::drive_tools::{
     self, FormatFs, FormatOptions, MappedDrive, VolumeInfo,
 };
 
-use crate::glass_watch::{self, PopupGlass};
 use crate::t;
-use crate::theme::Palette as ThemePalette;
+use crate::theme::{self, Palette};
 
 pub const FORMAT_ARG_PREFIX: &str = "--format-drive=";
 pub const MAP_DRIVE_ARG: &str = "--map-drive";
 
-fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
-    c.a = a;
-    c
-}
-
 fn fmt_bytes(b: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
-    if b as f64 >= GB {
-        format!("{:.1} GB", b as f64 / GB)
+    let f = b as f64;
+    if f >= GB {
+        format!("{:.1} GB", f / GB)
+    } else if f >= MB {
+        format!("{:.0} MB", f / MB)
     } else {
-        format!("{:.0} MB", b as f64 / MB)
+        format!("{b} B")
     }
 }
 
-// ============================================================================ Format Drive
+fn title_bar_width(viewport_w: Pixels, rem: Pixels) -> Pixels {
+    let controls = caption::START + caption::BUTTON * 3.;
+    (viewport_w - controls - space::LG.to_pixels(rem)).max(caption::MIN_TITLE)
+}
+
+// ============================================================================ Format Drive Dialog
 
 struct ActiveFormat {
-    handle: WindowHandle<FormatDriveView>,
+    window: AnyWindowHandle,
 }
 impl Global for ActiveFormat {}
 
 pub fn close_format(cx: &mut App) {
-    let Some(h) = cx.try_global::<ActiveFormat>().map(|a| a.handle) else { return };
+    let Some(win) = cx.try_global::<ActiveFormat>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveFormat>();
-    let _ = h.update(cx, |v, window, _| {
-        v.popup = None;
-        window.remove_window();
-    });
+    let _ = win.update(cx, |_, window, _| window.remove_window());
 }
 
-/// Opens the native HyperGlass Format Drive dialog for drive `letter` (e.g. `'E'`).
+/// Opens the natively draggable HyperGlass Format Drive window for drive `letter` (e.g. `'E'`).
 pub fn open_format(letter: char, cx: &mut App) {
     close_format(cx);
-    let dark = rf_win::accent::system_is_dark();
-    let display = cx.primary_display().map(|d| d.id());
+    let display = cx
+        .active_window()
+        .and_then(|w| w.update(cx, |_, w, cx| w.display(cx).map(|d| d.id())).ok())
+        .flatten()
+        .or_else(|| cx.primary_display().map(|d| d.id()));
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(440.), px(468.)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(456.), px(452.)), cx))),
         display_id: display,
-        titlebar: None,
-        focus: true,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: true,
         is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
+        window_background: crate::theme::properties_material(),
+        ..rf_ui::title_bar::window_options()
     };
-    let Ok(handle) = cx.open_window_sync(opts, move |window, cx| {
-        cx.new(|cx| FormatDriveView::new(letter.to_ascii_uppercase(), dark, window, cx))
-    }) else {
-        return;
-    };
-    cx.set_global(ActiveFormat { handle });
+    match rf_ui::root::open(opts, cx, move |window, cx| {
+        let hwnd = crate::look::window::hwnd_of(window);
+        if hwnd != 0 {
+            crate::glass::keep_out_of_capture(hwnd);
+            rf_win::window::bring_to_front(hwnd);
+        }
+        cx.new(|cx| FormatDriveView::new(letter.to_ascii_uppercase(), window, cx))
+    }) {
+        Ok((win, _)) => {
+            cx.set_global(ActiveFormat { window: win });
+        }
+        Err(e) => log::warn!("format drive dialog: could not open window: {e:#}"),
+    }
 }
 
 const ALLOC_CHOICES: &[(Option<u32>, &str)] = &[
@@ -85,7 +89,6 @@ const ALLOC_CHOICES: &[(Option<u32>, &str)] = &[
 ];
 
 struct FormatDriveView {
-    hwnd: isize,
     letter: char,
     info: Option<VolumeInfo>,
     loading: bool,
@@ -97,23 +100,23 @@ struct FormatDriveView {
     status: Option<(bool, String)>,
     label_input: Entity<InputState>,
     focus: FocusHandle,
-    dark: bool,
-    popup: Option<PopupGlass>,
-    _watch: Option<Task<()>>,
+    frame_dark: Option<bool>,
+    acrylic_seen: bool,
+    glass: crate::glass_watch::WindowGlass,
 }
 
 impl FormatDriveView {
-    fn new(letter: char, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let hwnd = crate::look::window::hwnd_of(window);
-        if hwnd != 0 {
-            rf_win::window::set_dark_mode(hwnd, dark);
-            rf_win::switcher::mark_shell_window(hwnd);
-            rf_win::window::bring_to_front(hwnd);
-        }
+    fn new(letter: char, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let label_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Birim etiketi")));
         let focus = cx.focus_handle();
-        let popup = (hwnd != 0).then(|| PopupGlass::start_dock_panel_thin_rim(hwnd, dark, 1.0));
-        let _watch = popup.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
+        window.on_window_should_close(cx, |_, cx| {
+            if cx.has_global::<ActiveFormat>() {
+                cx.remove_global::<ActiveFormat>();
+            }
+            true
+        });
+        window.focus(&focus, cx);
+        window.activate_window();
 
         cx.spawn_in(window, async move |this, cx| {
             let info = cx.background_executor().spawn(async move { drive_tools::inspect_volume(letter) }).await;
@@ -137,7 +140,6 @@ impl FormatDriveView {
         .detach();
 
         Self {
-            hwnd,
             letter,
             info: None,
             loading: true,
@@ -149,9 +151,9 @@ impl FormatDriveView {
             status: None,
             label_input,
             focus,
-            dark,
-            popup,
-            _watch,
+            frame_dark: None,
+            acrylic_seen: crate::theme::properties_acrylic(),
+            glass: Default::default(),
         }
     }
 
@@ -193,290 +195,339 @@ impl FormatDriveView {
 }
 
 impl Render for FormatDriveView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.06) } else { with_alpha(gpui::black(), 0.05) };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut p = Palette::for_window(window).on_material(crate::theme::properties_material(), window);
+        let hwnd = crate::look::window::hwnd_of(window);
+        if crate::glass::shown(hwnd) {
+            p.card_bg = p.hover;
+        }
+        if self.frame_dark != Some(p.dark) {
+            self.frame_dark = Some(p.dark);
+            if hwnd != 0 {
+                rf_win::window::set_dark_mode(hwnd, p.dark);
+            }
+        }
+        let acrylic = crate::theme::properties_acrylic();
+        if self.acrylic_seen != acrylic {
+            self.acrylic_seen = acrylic;
+            window.set_background_appearance(crate::theme::properties_material());
+        }
+        self.glass.sync(
+            crate::theme::window_glass(),
+            p.dark,
+            crate::theme::properties_material(),
+            window,
+            cx,
+            |v: &mut FormatDriveView| &mut v.glass,
+        );
+
+        let title = format!("{} ({}:)", t!("Sürücüyü biçimlendir"), self.letter);
+        window.set_window_title(&title);
+        let bar_w = title_bar_width(window.viewport_size().width, window.rem_size());
+
         let protected = self.info.as_ref().is_some_and(|i| i.protected);
-        let subtitle = match &self.info {
-            Some(v) => format!(
-                "{}: · {} · {}",
-                v.letter,
-                fmt_bytes(v.total_bytes),
-                if v.filesystem.is_empty() { "RAW" } else { v.filesystem.as_str() }
-            ),
-            None if self.loading => t!("Yükleniyor…").to_string(),
-            None => format!("{}:", self.letter),
+        let danger: Hsla = rgb(0xDC2626).into();
+        let (used_frac, cap_summary) = match &self.info {
+            Some(v) if v.total_bytes > 0 => {
+                let used = v.total_bytes.saturating_sub(v.free_bytes);
+                let frac = (used as f32 / v.total_bytes as f32).clamp(0.0, 1.0);
+                let fs_s = if v.filesystem.is_empty() { "RAW" } else { v.filesystem.as_str() };
+                (frac, format!("{} / {} · {fs_s}", fmt_bytes(used), fmt_bytes(v.total_bytes)))
+            }
+            Some(v) => (0.0, format!("{}: · {}", v.letter, if v.filesystem.is_empty() { "RAW" } else { v.filesystem.as_str() })),
+            None if self.loading => (0.0, t!("Yükleniyor…").to_string()),
+            None => (0.0, format!("{}:", self.letter)),
         };
 
         v_flex()
             .id("hyperglass-format-drive")
             .size_full()
-            .rounded(px(16.))
-            .bg(fill)
-            .border_1()
-            .border_color(border)
-            .text_color(theme.text)
-            .p(px(18.))
-            .gap(px(12.))
+            .bg(p.window_bg)
+            .text_color(p.text)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    cx.defer(close_format);
+                    window.remove_window();
                 }
             }))
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
+                p.title_bar(
+                    theme::TITLEBAR_H,
+                    typography::CAPTION.apply(
                         h_flex()
-                            .gap_2p5()
-                            .items_center()
-                            .child(Icon::new(L::HardDrive).size(px(18.)).text_color(theme.accent))
+                            .w(bar_w)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap(space::SM)
+                            .child(Icon::new(L::HardDrive).size(icon::SM).text_color(p.accent))
+                            .child(div().flex_1().min_w_0().truncate().child(title.clone())),
+                    ),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .px_4()
+                    .pt_2()
+                    .pb_3()
+                    .gap_3()
+                    // Volume overview card with live capacity bar
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .gap_2()
+                            .rounded(theme::RADIUS)
+                            .bg(p.card_bg)
+                            .border_1()
+                            .border_color(p.border)
                             .child(
-                                v_flex()
-                                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(format!("{} ({}:)", t!("Sürücüyü biçimlendir"), self.letter)))
-                                    .child(div().text_xs().text_color(theme.text_secondary).child(subtitle)),
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{}:", self.letter)))
+                                    .child(div().text_xs().text_color(p.text_secondary).child(cap_summary)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(p.border)
+                                    .overflow_hidden()
+                                    .child(div().h_full().w(relative(used_frac)).rounded_full().bg(p.accent)),
+                            ),
+                    )
+                    .when(protected, |d| {
+                        d.child(
+                            h_flex()
+                                .p_2p5()
+                                .gap_2()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(danger.opacity(0.16))
+                                .border_1()
+                                .border_color(danger)
+                                .items_center()
+                                .child(Icon::new(L::ShieldAlert).size(px(16.)).text_color(danger))
+                                .child(div().text_xs().child(t!("Sistem sürücüsü biçimlendirilemez."))),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text_secondary).child(t!("Dosya sistemi")))
+                            .child(
+                                h_flex().gap_2().children(FormatFs::ALL.iter().copied().enumerate().map(|(i, fs)| {
+                                    let on = self.fs == fs;
+                                    div()
+                                        .id(("fmt-fs", i))
+                                        .flex_1()
+                                        .h(px(32.))
+                                        .rounded(theme::RADIUS_SM)
+                                        .border_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .when(on, |d| d.bg(p.accent.opacity(0.22)).border_color(p.accent).text_color(p.text))
+                                        .when(!on, |d| d.bg(p.card_bg).border_color(p.border).text_color(p.text_secondary).hover(|s| s.bg(p.hover).text_color(p.text)))
+                                        .child(fs.cli_name())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fs = fs;
+                                            this.confirming = false;
+                                            cx.notify();
+                                        }))
+                                })),
                             ),
                     )
                     .child(
-                        div()
-                            .id("format-close")
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(wash))
-                            .child(Icon::new(L::X).size(px(14.)).text_color(theme.text_secondary))
-                            .on_click(|_, _, cx| cx.defer(close_format)),
-                    ),
-            )
-            .when(protected, |d| {
-                d.child(
-                    h_flex()
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(10.))
-                        .bg(with_alpha(theme.danger, 0.18))
-                        .border_1()
-                        .border_color(theme.danger)
-                        .child(Icon::new(L::ShieldAlert).size(px(16.)).text_color(theme.danger))
-                        .child(div().text_xs().child(t!("Windows sistem sürücüsü güvenlik nedeniyle biçimlendirilemez."))),
-                )
-            })
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(div().text_xs().text_color(theme.text_secondary).child(t!("Dosya sistemi")))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .children(FormatFs::ALL.into_iter().map(|fs| {
-                                let on = self.fs == fs;
-                                div()
-                                    .id(("fmt-fs", fs as usize))
-                                    .flex_1()
-                                    .py_1p5()
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .text_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .when(on, |d| d.bg(with_alpha(theme.accent, 0.22)).border_color(theme.accent))
-                                    .when(!on, |d| d.bg(wash).border_color(border))
-                                    .child(fs.cli_name())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.fs = fs;
-                                        this.confirming = false;
-                                        cx.notify();
-                                    }))
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(div().text_xs().text_color(theme.text_secondary).child(t!("Ayırma birimi boyutu")))
-                    .child(
-                        h_flex()
+                        v_flex()
                             .gap_1p5()
-                            .children(ALLOC_CHOICES.iter().enumerate().map(|(i, (_, lbl))| {
-                                let on = self.alloc_idx == i;
-                                div()
-                                    .id(("fmt-alloc", i))
-                                    .flex_1()
-                                    .py_1()
-                                    .rounded(px(7.))
-                                    .border_1()
-                                    .text_center()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .when(on, |d| d.bg(with_alpha(theme.accent, 0.22)).border_color(theme.accent))
-                                    .when(!on, |d| d.bg(wash).border_color(border))
-                                    .child(*lbl)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.alloc_idx = i;
-                                        cx.notify();
-                                    }))
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(div().text_xs().text_color(theme.text_secondary).child(t!("Birim etiketi")))
-                    .child(
-                        div()
-                            .h(px(34.))
-                            .px_2p5()
-                            .rounded(px(8.))
-                            .bg(wash)
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .items_center()
-                            .child(div().w_full().child(crate::text_menu::input(&self.label_input).appearance(false))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .id("fmt-quick-toggle")
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .size(px(18.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(if self.quick { theme.accent } else { border })
-                            .bg(if self.quick { theme.accent } else { transparent_black() })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(self.quick, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(gpui::white()))),
+                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text_secondary).child(t!("Ayırma birimi boyutu")))
+                            .child(
+                                h_flex().gap_1p5().children(ALLOC_CHOICES.iter().enumerate().map(|(i, &(_, lbl))| {
+                                    let on = self.alloc_idx == i;
+                                    div()
+                                        .id(("fmt-alloc", i))
+                                        .flex_1()
+                                        .h(px(30.))
+                                        .rounded(theme::RADIUS_SM)
+                                        .border_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .when(on, |d| d.bg(p.accent.opacity(0.22)).border_color(p.accent).font_weight(FontWeight::SEMIBOLD).text_color(p.text))
+                                        .when(!on, |d| d.bg(p.card_bg).border_color(p.border).text_color(p.text_secondary).hover(|s| s.bg(p.hover).text_color(p.text)))
+                                        .child(lbl)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.alloc_idx = i;
+                                            cx.notify();
+                                        }))
+                                })),
+                            ),
                     )
-                    .child(div().text_sm().child(t!("Hızlı biçimlendir")))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.quick = !this.quick;
-                        cx.notify();
-                    })),
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.text_secondary).child(t!("Birim etiketi")))
+                            .child(crate::text_menu::input(&self.label_input)),
+                    )
+                    .child(
+                        h_flex()
+                            .id("fmt-quick")
+                            .gap_2()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quick = !this.quick;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(18.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(if self.quick { p.accent } else { p.border })
+                                    .bg(if self.quick { p.accent } else { p.card_bg })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(self.quick, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
+                            )
+                            .child(div().text_sm().child(t!("Hızlı biçimlendir"))),
+                    )
+                    .when(self.confirming, |d| {
+                        d.child(
+                            h_flex()
+                                .p_2p5()
+                                .gap_2()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(danger.opacity(0.16))
+                                .border_1()
+                                .border_color(danger)
+                                .items_center()
+                                .child(Icon::new(L::TriangleAlert).size(px(15.)).text_color(danger))
+                                .child(div().text_xs().child(t!("UYARI: Bu sürücüdeki TÜM veriler silinecek. Onaylamak için tekrar Başlat'a tıklayın."))),
+                        )
+                    })
+                    .when_some(self.status.clone(), |d, (ok, msg)| {
+                        let c: Hsla = if ok { rgb(0x22C55E).into() } else { danger };
+                        d.child(div().text_xs().text_color(c).child(msg))
+                    }),
             )
-            .when(self.confirming, |d| {
-                d.child(
-                    div()
-                        .p_2p5()
-                        .rounded(px(8.))
-                        .bg(with_alpha(theme.danger, 0.16))
-                        .border_1()
-                        .border_color(theme.danger)
-                        .text_xs()
-                        .child(t!("Uyarı: Bu sürücüdeki tüm veriler kalıcı olarak silinecek. Devam etmek için tekrar tıklayın.")),
-                )
-            })
-            .when_some(self.status.clone(), |d, (ok, msg)| {
-                let col: Hsla = if ok { rgb(0x22C55E).into() } else { theme.danger };
-                d.child(div().text_xs().text_color(col).child(msg))
-            })
             .child(
                 h_flex()
-                    .mt_auto()
+                    .px_4()
+                    .py_3()
                     .justify_end()
                     .gap_2()
+                    .border_t_1()
+                    .border_color(p.divider)
                     .child(
                         div()
                             .id("fmt-cancel")
-                            .px_4()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(wash)
+                            .min_w(px(84.))
+                            .h(px(32.))
+                            .px_3()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.hover)
                             .border_1()
-                            .border_color(border)
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_sm()
                             .cursor_pointer()
+                            .hover(|s| s.bg(p.dialog_button_hover()))
                             .child(t!("Kapat"))
-                            .on_click(|_, _, cx| cx.defer(close_format)),
+                            .on_click(|_, window, _| window.remove_window()),
                     )
                     .child(
                         div()
                             .id("fmt-start")
+                            .min_w(px(100.))
+                            .h(px(32.))
                             .px_4()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(if self.confirming { theme.danger } else { theme.accent })
-                            .text_color(gpui::white())
+                            .rounded(theme::RADIUS_SM)
+                            .bg(if self.confirming { danger } else { p.accent })
+                            .text_color(if self.confirming { gpui::white() } else { p.accent_text })
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .when(!protected && !self.running && self.info.is_some(), |d| d.cursor_pointer())
-                            .when(protected || self.running || self.info.is_none(), |d| d.opacity(0.45))
+                            .when(protected || self.running, |d| d.opacity(0.45))
+                            .when(!protected && !self.running, |d| {
+                                d.cursor_pointer()
+                                    .when(!self.confirming, |b| b.hover(|s| p.dialog_primary_hover(s)))
+                                    .when(self.confirming, |b| b.hover(move |s| s.bg(danger.opacity(0.88))))
+                                    .on_click(cx.listener(|this, _, _, cx| this.start_format(cx)))
+                            })
                             .child(if self.running {
                                 t!("Biçimlendiriliyor…")
                             } else if self.confirming {
-                                t!("Evet, biçimlendir")
+                                t!("Biçimlendirmeyi onayla")
                             } else {
                                 t!("Başlat")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.start_format(cx))),
+                            }),
                     ),
             )
     }
 }
 
-// ============================================================================ Map Network Drive
+// ============================================================================ Map / Disconnect Network Drive
 
 struct ActiveMapDrive {
-    handle: WindowHandle<MapDriveView>,
+    window: AnyWindowHandle,
 }
 impl Global for ActiveMapDrive {}
 
 pub fn close_map_drive(cx: &mut App) {
-    let Some(h) = cx.try_global::<ActiveMapDrive>().map(|a| a.handle) else { return };
+    let Some(win) = cx.try_global::<ActiveMapDrive>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveMapDrive>();
-    let _ = h.update(cx, |v, window, _| {
-        v.popup = None;
-        window.remove_window();
-    });
+    let _ = win.update(cx, |_, window, _| window.remove_window());
 }
 
-/// Opens our HyperGlass Map / Disconnect Network Drive dialog (or Windows' dialog when opted out).
+/// Opens the natively draggable HyperGlass Map / Disconnect Network Drive window.
 pub fn open_map_drive(cx: &mut App) {
     close_map_drive(cx);
-    let dark = rf_win::accent::system_is_dark();
-    let display = cx.primary_display().map(|d| d.id());
+    let display = cx
+        .active_window()
+        .and_then(|w| w.update(cx, |_, w, cx| w.display(cx).map(|d| d.id())).ok())
+        .flatten()
+        .or_else(|| cx.primary_display().map(|d| d.id()));
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(512.), px(536.)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(540.), px(564.)), cx))),
         display_id: display,
-        titlebar: None,
-        focus: true,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: true,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
+        window_min_size: Some(size(px(460.), px(460.))),
+        window_background: crate::theme::properties_material(),
+        ..rf_ui::title_bar::window_options()
     };
-    let Ok(handle) = cx.open_window_sync(opts, move |window, cx| {
-        cx.new(|cx| MapDriveView::new(dark, window, cx))
-    }) else {
-        return;
-    };
-    cx.set_global(ActiveMapDrive { handle });
+    match rf_ui::root::open(opts, cx, move |window, cx| {
+        let hwnd = crate::look::window::hwnd_of(window);
+        if hwnd != 0 {
+            crate::glass::keep_out_of_capture(hwnd);
+            rf_win::window::bring_to_front(hwnd);
+        }
+        cx.new(|cx| MapDriveView::new(window, cx))
+    }) {
+        Ok((win, _)) => {
+            cx.set_global(ActiveMapDrive { window: win });
+        }
+        Err(e) => log::warn!("map drive dialog: could not open window: {e:#}"),
+    }
 }
 
 struct MapDriveView {
-    hwnd: isize,
     free_letters: Vec<char>,
-    letter_idx: usize,
+    selected_letter: usize,
     mapped: Vec<MappedDrive>,
     lan_hosts: Vec<String>,
-    persistent: bool,
+    reconnect: bool,
     use_creds: bool,
     busy: bool,
     status: Option<(bool, String)>,
@@ -484,34 +535,32 @@ struct MapDriveView {
     user_input: Entity<InputState>,
     pass_input: Entity<InputState>,
     focus: FocusHandle,
-    dark: bool,
-    popup: Option<PopupGlass>,
-    _watch: Option<Task<()>>,
+    frame_dark: Option<bool>,
+    acrylic_seen: bool,
+    glass: crate::glass_watch::WindowGlass,
 }
 
 impl MapDriveView {
-    fn new(dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let hwnd = crate::look::window::hwnd_of(window);
-        if hwnd != 0 {
-            rf_win::window::set_dark_mode(hwnd, dark);
-            rf_win::switcher::mark_shell_window(hwnd);
-            rf_win::window::bring_to_front(hwnd);
-        }
-        let unc_input = cx.new(|cx| InputState::new(window, cx).placeholder(r"\\sunucu\paylaşım"));
-        let user_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Kullanıcı adı")));
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let unc_input = cx.new(|cx| InputState::new(window, cx).placeholder(r"\\server\share"));
+        let user_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Kullanıcı adı (isteğe bağlı)")));
         let pass_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Parola")).masked(true));
         let focus = cx.focus_handle();
-        let popup = (hwnd != 0).then(|| PopupGlass::start_dock_panel_thin_rim(hwnd, dark, 1.0));
-        let _watch = popup.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
+        window.on_window_should_close(cx, |_, cx| {
+            if cx.has_global::<ActiveMapDrive>() {
+                cx.remove_global::<ActiveMapDrive>();
+            }
+            true
+        });
         unc_input.update(cx, |s, cx| s.focus(window, cx));
+        window.activate_window();
 
-        let mut this = Self {
-            hwnd,
-            free_letters: vec!['Z'],
-            letter_idx: 0,
+        let mut view = Self {
+            free_letters: Vec::new(),
+            selected_letter: 0,
             mapped: Vec::new(),
             lan_hosts: Vec::new(),
-            persistent: true,
+            reconnect: true,
             use_creds: false,
             busy: false,
             status: None,
@@ -519,23 +568,25 @@ impl MapDriveView {
             user_input,
             pass_input,
             focus,
-            dark,
-            popup,
-            _watch,
+            frame_dark: None,
+            acrylic_seen: crate::theme::properties_acrylic(),
+            glass: Default::default(),
         };
-        this.reload_state(window, cx);
-        this
+        view.refresh_drives(cx);
+        view
     }
 
-    fn reload_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
+    fn refresh_drives(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
             let (free, mapped) = cx
                 .background_executor()
                 .spawn(async { (drive_tools::free_drive_letters(), drive_tools::list_mapped_drives()) })
                 .await;
             let _ = this.update(cx, |me, cx| {
-                me.free_letters = if free.is_empty() { vec!['Z'] } else { free };
-                me.letter_idx = me.letter_idx.min(me.free_letters.len().saturating_sub(1));
+                me.free_letters = free;
+                if me.selected_letter >= me.free_letters.len() {
+                    me.selected_letter = 0;
+                }
                 me.mapped = mapped;
                 cx.notify();
             });
@@ -544,8 +595,8 @@ impl MapDriveView {
                 .spawn(async {
                     rf_win::network::discover_smb_neighbors(&|| false)
                         .into_iter()
-                        .take(6)
-                        .map(|(_, unc)| format!("{}\\", unc.trim_end_matches('\\')))
+                        .map(|(name, _)| name)
+                        .take(8)
                         .collect::<Vec<_>>()
                 })
                 .await;
@@ -557,32 +608,41 @@ impl MapDriveView {
         .detach();
     }
 
-    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let letter = self.free_letters.get(self.letter_idx).copied().unwrap_or('Z');
-        let unc = self.unc_input.read(cx).value().to_string();
-        let user = self.use_creds.then(|| self.user_input.read(cx).value().to_string());
-        let pass = self.use_creds.then(|| self.pass_input.read(cx).value().to_string());
-        let persistent = self.persistent;
+        let Some(&letter) = self.free_letters.get(self.selected_letter) else {
+            self.status = Some((false, t!("Kullanılabilir sürücü harfi yok.").to_string()));
+            cx.notify();
+            return;
+        };
+        let unc = self.unc_input.read(cx).value().trim().to_string();
+        if let Err(e) = drive_tools::validate_unc_path(&unc) {
+            self.status = Some((false, e.to_string()));
+            cx.notify();
+            return;
+        }
+        let user = self.use_creds.then(|| self.user_input.read(cx).value().trim().to_string()).filter(|s| !s.is_empty());
+        let pass = self.use_creds.then(|| self.pass_input.read(cx).value().to_string()).filter(|s| !s.is_empty());
+        let reconnect = self.reconnect;
         self.busy = true;
         self.status = None;
         cx.notify();
 
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    drive_tools::map_network_drive(letter, &unc, user.as_deref(), pass.as_deref(), persistent)
+                    drive_tools::map_network_drive(letter, &unc, user.as_deref(), pass.as_deref(), reconnect)
                 })
                 .await;
-            let _ = this.update_in(cx, |me, window, cx| {
+            let _ = this.update(cx, |me, cx| {
                 me.busy = false;
                 match res {
                     Ok(()) => {
                         me.status = Some((true, format!("{letter}: {}", t!("bağlandı."))));
-                        me.reload_state(window, cx);
+                        me.refresh_drives(cx);
                     }
                     Err(e) => {
                         me.status = Some((false, e.to_string()));
@@ -594,24 +654,24 @@ impl MapDriveView {
         .detach();
     }
 
-    fn disconnect(&mut self, letter: char, window: &mut Window, cx: &mut Context<Self>) {
+    fn disconnect(&mut self, letter: char, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.status = None;
         cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { drive_tools::disconnect_network_drive(letter, true) })
+                .spawn(async move { drive_tools::disconnect_network_drive(letter, false) })
                 .await;
-            let _ = this.update_in(cx, |me, window, cx| {
+            let _ = this.update(cx, |me, cx| {
                 me.busy = false;
                 match res {
                     Ok(()) => {
                         me.status = Some((true, format!("{letter}: {}", t!("bağlantısı kesildi."))));
-                        me.reload_state(window, cx);
+                        me.refresh_drives(cx);
                     }
                     Err(e) => {
                         me.status = Some((false, e.to_string()));
@@ -625,273 +685,318 @@ impl MapDriveView {
 }
 
 impl Render for MapDriveView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.06) } else { with_alpha(gpui::black(), 0.05) };
-        let cur_letter = self.free_letters.get(self.letter_idx).copied().unwrap_or('Z');
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut p = Palette::for_window(window).on_material(crate::theme::properties_material(), window);
+        let hwnd = crate::look::window::hwnd_of(window);
+        if crate::glass::shown(hwnd) {
+            p.card_bg = p.hover;
+        }
+        if self.frame_dark != Some(p.dark) {
+            self.frame_dark = Some(p.dark);
+            if hwnd != 0 {
+                rf_win::window::set_dark_mode(hwnd, p.dark);
+            }
+        }
+        let acrylic = crate::theme::properties_acrylic();
+        if self.acrylic_seen != acrylic {
+            self.acrylic_seen = acrylic;
+            window.set_background_appearance(crate::theme::properties_material());
+        }
+        self.glass.sync(
+            crate::theme::window_glass(),
+            p.dark,
+            crate::theme::properties_material(),
+            window,
+            cx,
+            |v: &mut MapDriveView| &mut v.glass,
+        );
+        let title = t!("Ağ sürücüsüne bağlan");
+        window.set_window_title(title);
+        let bar_w = title_bar_width(window.viewport_size().width, window.rem_size());
+        let cur_letter = self.free_letters.get(self.selected_letter).copied().unwrap_or('Z');
+        let danger: Hsla = rgb(0xDC2626).into();
 
         v_flex()
             .id("hyperglass-map-drive")
             .size_full()
-            .rounded(px(16.))
-            .bg(fill)
-            .border_1()
-            .border_color(border)
-            .text_color(theme.text)
-            .p(px(18.))
-            .gap(px(10.))
+            .bg(p.window_bg)
+            .text_color(p.text)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    cx.defer(close_map_drive);
-                } else if ev.keystroke.key == "enter" {
-                    cx.stop_propagation();
-                    this.connect(window, cx);
+                    window.remove_window();
                 }
             }))
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
+                p.title_bar(
+                    theme::TITLEBAR_H,
+                    typography::CAPTION.apply(
+                        h_flex()
+                            .w(bar_w)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap(space::SM)
+                            .child(Icon::new(L::Network).size(icon::SM).text_color(p.accent))
+                            .child(div().flex_1().min_w_0().truncate().child(title)),
+                    ),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .pt_2()
+                    .pb_3()
+                    .gap_3()
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_2p5()
                             .items_center()
-                            .child(Icon::new(L::Network).size(px(17.)).text_color(theme.accent))
-                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("Ağ sürücüsüne bağlan"))),
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Sürücü")))
+                                    .child(
+                                        h_flex()
+                                            .id("map-letter-cycle")
+                                            .w(px(74.))
+                                            .h(px(34.))
+                                            .px_2p5()
+                                            .rounded(theme::RADIUS_SM)
+                                            .bg(p.card_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .justify_between()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.hover))
+                                            .child(div().text_sm().font_weight(FontWeight::BOLD).child(format!("{cur_letter}:")))
+                                            .child(Icon::new(L::ChevronDown).size(px(13.)).text_color(p.text_secondary))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.free_letters.is_empty() {
+                                                    this.selected_letter = (this.selected_letter + 1) % this.free_letters.len();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Klasör (UNC yolu)")))
+                                    .child(crate::text_menu::input(&self.unc_input)),
+                            ),
                     )
+                    .when(!self.lan_hosts.is_empty(), |d| {
+                        d.child(
+                            h_flex().gap_1p5().flex_wrap().items_center().children(self.lan_hosts.iter().enumerate().map(|(i, host)| {
+                                let unc_prefix = format!("\\\\{host}\\");
+                                let lbl = host.clone();
+                                div()
+                                    .id(("lan-chip", i))
+                                    .px_2p5()
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                                    .child(lbl)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let v = unc_prefix.clone();
+                                        this.unc_input.update(cx, |s, cx| {
+                                            s.set_value(v, window, cx);
+                                            s.focus(window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                            })),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .id("map-reconnect")
+                                    .gap_1p5()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reconnect = !this.reconnect;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(if self.reconnect { p.accent } else { p.border })
+                                            .bg(if self.reconnect { p.accent } else { p.card_bg })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(self.reconnect, |d| d.child(Icon::new(L::Check).size(px(11.)).text_color(p.accent_text))),
+                                    )
+                                    .child(div().text_xs().child(t!("Oturum açılışında yeniden bağlan"))),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("map-creds")
+                                    .gap_1p5()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.use_creds = !this.use_creds;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(if self.use_creds { p.accent } else { p.border })
+                                            .bg(if self.use_creds { p.accent } else { p.card_bg })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(self.use_creds, |d| d.child(Icon::new(L::Check).size(px(11.)).text_color(p.accent_text))),
+                                    )
+                                    .child(div().text_xs().child(t!("Farklı kimlik bilgileri kullan"))),
+                            ),
+                    )
+                    .when(self.use_creds, |d| {
+                        d.child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(crate::text_menu::input(&self.user_input)))
+                                .child(div().flex_1().child(crate::text_menu::input(&self.pass_input))),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .gap_1p5()
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(t!("Bağlı ağ sürücüleri")))
+                            .child(
+                                div()
+                                    .id("mapped-list-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .rounded(theme::RADIUS)
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .p_2()
+                                    .child(if self.mapped.is_empty() {
+                                        div().py_6().text_center().text_xs().text_color(p.text_secondary).child(t!("Bağlı ağ sürücüsü yok.")).into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .gap_1p5()
+                                            .children(self.mapped.iter().enumerate().map(|(i, m)| {
+                                                let l = m.letter;
+                                                let remote = m.remote.clone();
+                                                h_flex()
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .rounded(theme::RADIUS_SM)
+                                                    .bg(p.hover)
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .min_w_0()
+                                                            .items_center()
+                                                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(p.accent).child(format!("{l}:")))
+                                                            .child(div().text_xs().truncate().child(remote)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("unmap", i))
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .rounded(theme::RADIUS_SM)
+                                                            .bg(danger.opacity(0.16))
+                                                            .text_color(danger)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(danger.opacity(0.28)))
+                                                            .child(t!("Bağlantıyı kes"))
+                                                            .on_click(cx.listener(move |this, _, _, cx| this.disconnect(l, cx))),
+                                                    )
+                                            }))
+                                            .into_any_element()
+                                    }),
+                            ),
+                    )
+                    .when_some(self.status.clone(), |d, (ok, msg)| {
+                        let c: Hsla = if ok { rgb(0x22C55E).into() } else { danger };
+                        d.child(div().text_xs().text_color(c).child(msg))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(p.divider)
                     .child(
                         div()
-                            .id("map-drive-close")
-                            .size(px(28.))
-                            .rounded(px(7.))
+                            .id("map-close-btn")
+                            .min_w(px(84.))
+                            .h(px(32.))
+                            .px_3()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.hover)
+                            .border_1()
+                            .border_color(p.border)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(wash))
-                            .child(Icon::new(L::X).size(px(14.)).text_color(theme.text_secondary))
-                            .on_click(|_, _, cx| cx.defer(close_map_drive)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .id("map-drive-letter-cycle")
-                            .h(px(34.))
-                            .px_3()
-                            .gap_1p5()
-                            .rounded(px(8.))
-                            .bg(with_alpha(theme.accent, 0.20))
-                            .border_1()
-                            .border_color(theme.accent)
                             .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .items_center()
                             .cursor_pointer()
-                            .child(format!("{cur_letter}:"))
-                            .child(Icon::new(L::ChevronDown).size(px(12.)).text_color(theme.accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.free_letters.is_empty() {
-                                    this.letter_idx = (this.letter_idx + 1) % this.free_letters.len();
-                                    cx.notify();
-                                }
-                            })),
+                            .hover(|s| s.bg(p.dialog_button_hover()))
+                            .child(t!("Kapat"))
+                            .on_click(|_, window, _| window.remove_window()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(34.))
-                            .px_2p5()
-                            .rounded(px(8.))
-                            .bg(wash)
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .items_center()
-                            .child(div().w_full().child(crate::text_menu::input(&self.unc_input).appearance(false))),
-                    ),
-            )
-            .when(!self.lan_hosts.is_empty(), |d| {
-                d.child(
-                    h_flex()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .children(self.lan_hosts.clone().into_iter().enumerate().map(|(i, host)| {
-                            let h_set = host.clone();
-                            div()
-                                .id(("map-lan-host", i))
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(6.))
-                                .bg(wash)
-                                .border_1()
-                                .border_color(border)
-                                .text_xs()
-                                .cursor_pointer()
-                                .child(host)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let val = h_set.clone();
-                                    this.unc_input.update(cx, |s, cx| s.set_value(val, window, cx));
-                                }))
-                        })),
-                )
-            })
-            .child(
-                h_flex()
-                    .gap_4()
-                    .child(
-                        h_flex()
-                            .id("map-persist-toggle")
-                            .gap_1p5()
-                            .items_center()
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .size(px(16.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if self.persistent { theme.accent } else { border })
-                                    .bg(if self.persistent { theme.accent } else { transparent_black() })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(self.persistent, |d| d.child(Icon::new(L::Check).size(px(11.)).text_color(gpui::white()))),
-                            )
-                            .child(div().text_xs().child(t!("Oturum açıldığında yeniden bağlan")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.persistent = !this.persistent;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .id("map-creds-toggle")
-                            .gap_1p5()
-                            .items_center()
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .size(px(16.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if self.use_creds { theme.accent } else { border })
-                                    .bg(if self.use_creds { theme.accent } else { transparent_black() })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(self.use_creds, |d| d.child(Icon::new(L::Check).size(px(11.)).text_color(gpui::white()))),
-                            )
-                            .child(div().text_xs().child(t!("Farklı kimlik bilgileri kullan")))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.use_creds = !this.use_creds;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(self.use_creds, |d| {
-                d.child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(32.))
-                                .px_2()
-                                .rounded(px(7.))
-                                .bg(wash)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .child(div().w_full().child(crate::text_menu::input(&self.user_input).appearance(false))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(32.))
-                                .px_2()
-                                .rounded(px(7.))
-                                .bg(wash)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .child(div().w_full().child(crate::text_menu::input(&self.pass_input).appearance(false))),
-                        ),
-                )
-            })
-            .when_some(self.status.clone(), |d, (ok, msg)| {
-                let col: Hsla = if ok { rgb(0x22C55E).into() } else { theme.danger };
-                d.child(div().text_xs().text_color(col).child(msg))
-            })
-            .child(
-                h_flex()
-                    .justify_end()
                     .child(
                         div()
                             .id("map-connect-btn")
+                            .min_w(px(108.))
+                            .h(px(32.))
                             .px_4()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(theme.accent)
-                            .text_color(gpui::white())
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.accent)
+                            .text_color(p.accent_text)
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .when(!self.busy, |d| d.cursor_pointer())
                             .when(self.busy, |d| d.opacity(0.45))
-                            .child(t!("Bağlan"))
-                            .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
+                            .when(!self.busy, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| p.dialog_primary_hover(s))
+                                    .on_click(cx.listener(|this, _, _, cx| this.connect(cx)))
+                            })
+                            .child(if self.busy { t!("Bağlanıyor…") } else { t!("Bağlan") }),
                     ),
-            )
-            .child(div().h(px(1.)).w_full().bg(border))
-            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme.text_secondary).child(t!("Bağlı ağ sürücüleri")))
-            .child(
-                div()
-                    .id("mapped-drives-list")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .when(self.mapped.is_empty(), |d| {
-                        d.child(div().py_4().text_center().text_xs().text_color(theme.text_secondary).child(t!("Bağlı ağ sürücüsü yok")))
-                    })
-                    .children(self.mapped.clone().into_iter().enumerate().map(|(i, m)| {
-                        let letter = m.letter;
-                        h_flex()
-                            .id(("mapped-row", i))
-                            .h(px(36.))
-                            .px_2p5()
-                            .gap_2()
-                            .rounded(px(8.))
-                            .bg(wash)
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(div().w(px(28.)).text_sm().font_weight(FontWeight::BOLD).text_color(theme.accent).child(format!("{letter}:")))
-                            .child(div().flex_1().min_w_0().text_xs().truncate().child(m.remote))
-                            .child(
-                                div()
-                                    .id(("unmap-btn", i))
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .bg(with_alpha(theme.danger, 0.16))
-                                    .border_1()
-                                    .border_color(with_alpha(theme.danger, 0.45))
-                                    .text_xs()
-                                    .text_color(theme.danger)
-                                    .cursor_pointer()
-                                    .child(t!("Bağlantıyı kes"))
-                                    .on_click(cx.listener(move |this, _, window, cx| this.disconnect(letter, window, cx))),
-                            )
-                    })),
             )
     }
 }

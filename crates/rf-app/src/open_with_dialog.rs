@@ -1,64 +1,70 @@
 //! Native HyperGlass "Open With" App Picker (`rf-app`, Milestone 8).
 //!
-//! Zero-idle: no window exists while closed. Replaces Windows' legacy `OpenWith.exe` dialog across
-//! File Explorer context menus, Desktop Cover, Start Menu, DirectLook, HyperSearch, and CLI
-//! (`rustyfiles --open-with <file>`), gated by `Settings::shell_own_open_with` (default `true`).
-//! Lists Recommended & Other registered handlers (`rf_win::openwith::picker_apps`) with icons,
-//! live search, `Choose an app on your PC…` browse picker, and **`Just once`** / **`Always`** buttons.
+//! Replaces Windows' legacy `OpenWith.exe` dialog with a fast, natively draggable, live HyperGlass
+//! window (`--open-with <path>`) showing recommended apps, other registered apps, instant search,
+//! "Choose an app on your PC…" `.exe` browse, and **"Just once"** vs **"Always"** association
+//! (`rf_win::openwith`). Toggleable via `Settings::shell_own_open_with`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::*;
 use rf_ui::input::{InputEvent, InputState};
+use rf_ui::tokens::{caption, icon, space, typography};
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 use rf_win::openwith::{self, App as OwApp};
 
-use crate::glass_watch::{self, PopupGlass};
 use crate::t;
-use crate::theme::Palette as ThemePalette;
+use crate::theme::{self, Palette};
 
 pub const LAUNCH_ARG: &str = "--open-with";
 
-const WIN_W: f32 = 448.0;
-const WIN_H: f32 = 560.0;
+const WIN_W: f32 = 480.0;
+const WIN_H: f32 = 544.0;
+const MIN_W: f32 = 400.0;
+const MIN_H: f32 = 420.0;
 
 struct ActiveOpenWith {
-    handle: WindowHandle<OpenWithView>,
+    window: AnyWindowHandle,
 }
 impl Global for ActiveOpenWith {}
 
 pub fn close(cx: &mut App) {
-    let Some(active) = cx.try_global::<ActiveOpenWith>().map(|a| a.handle) else { return };
+    let Some(win) = cx.try_global::<ActiveOpenWith>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveOpenWith>();
-    let _ = active.update(cx, |v, window, _| {
-        v.popup = None;
-        window.remove_window();
-    });
+    let _ = win.update(cx, |_, window, _| window.remove_window());
 }
 
-/// Opens the HyperGlass "Open With" picker if `Settings::shell_own_open_with` is enabled,
-/// otherwise falls back to Windows' built-in `OpenWith.exe` off the UI thread.
+/// Opens either RustyFiles' HyperGlass "Open With" picker or Windows' built-in `OpenWith.exe`,
+/// depending on `Settings::shell_own_open_with`.
 pub fn open_or_windows(path: PathBuf, cx: &mut App) {
-    let use_ours = cx
+    let own = cx
         .try_global::<crate::settings::Settings>()
-        .map_or(true, |s| s.shell_own_open_with);
-    if use_ours {
+        .is_none_or(|s| s.shell_own_open_with);
+    if own {
         open(path, cx);
     } else {
-        std::thread::spawn(move || {
-            let _ = rf_win::shell::open_with(&path);
-        });
+        cx.background_executor()
+            .spawn(async move {
+                let _ = rf_win::shell::open_with(&path);
+            })
+            .detach();
     }
 }
 
-/// Background-thread helper (used when no GPUI `&mut App` is in hand): checks `shell_own_open_with`
-/// and launches `rustyfiles.exe --open-with <path>` or Windows' `OpenWith.exe`.
+/// Non-GPUI helper for background threads (e.g., DirectLook / shell menus): launches
+/// `rustyfiles.exe --open-with <path>` when enabled, otherwise calls Windows' `OpenWith.exe`.
 pub fn open_or_windows_bg(path: PathBuf) {
-    let use_ours = crate::settings::Settings::load_readonly().map_or(true, |s| s.shell_own_open_with);
-    if use_ours {
+    use crate::settings::SettingsExt as _;
+    let own = crate::settings::Settings::load().shell_own_open_with;
+    if own {
         if let Ok(exe) = std::env::current_exe() {
-            if std::process::Command::new(exe).arg(LAUNCH_ARG).arg(&path).spawn().is_ok() {
+            if std::process::Command::new(exe)
+                .arg(LAUNCH_ARG)
+                .arg(&path)
+                .spawn()
+                .is_ok()
+            {
                 return;
             }
         }
@@ -66,30 +72,34 @@ pub fn open_or_windows_bg(path: PathBuf) {
     let _ = rf_win::shell::open_with(&path);
 }
 
-/// Opens (or replaces) the centered HyperGlass "Open With" window for `path`.
+/// Opens (or replaces) the centered, natively draggable HyperGlass "Open With" window for `path`.
 pub fn open(path: PathBuf, cx: &mut App) {
     close(cx);
-    let dark = rf_win::accent::system_is_dark();
-    let display = cx.primary_display().map(|d| d.id());
+    let display = cx
+        .active_window()
+        .and_then(|w| w.update(cx, |_, w, cx| w.display(cx).map(|d| d.id())).ok())
+        .flatten()
+        .or_else(|| cx.primary_display().map(|d| d.id()));
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(WIN_W), px(WIN_H)), cx))),
         display_id: display,
-        titlebar: None,
-        focus: true,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: true,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
+        window_min_size: Some(size(px(MIN_W), px(MIN_H))),
+        window_background: crate::theme::properties_material(),
+        ..rf_ui::title_bar::window_options()
     };
-    let Ok(handle) = cx.open_window_sync(opts, move |window, cx| {
-        cx.new(|cx| OpenWithView::new(path, dark, window, cx))
-    }) else {
-        return;
-    };
-    cx.set_global(ActiveOpenWith { handle });
+    match rf_ui::root::open(opts, cx, move |window, cx| {
+        let hwnd = crate::look::window::hwnd_of(window);
+        if hwnd != 0 {
+            crate::glass::keep_out_of_capture(hwnd);
+            rf_win::window::bring_to_front(hwnd);
+        }
+        cx.new(|cx| OpenWithView::new(path, window, cx))
+    }) {
+        Ok((win, _)) => {
+            cx.set_global(ActiveOpenWith { window: win });
+        }
+        Err(e) => log::warn!("open with dialog: could not open window: {e:#}"),
+    }
 }
 
 #[derive(Clone)]
@@ -106,7 +116,6 @@ fn shell_icon_to_image(ic: &rf_win::ctxmenu::ShellIcon) -> Option<Arc<RenderImag
         return None;
     }
     let mut bgra = ic.bgra.clone();
-    // GPUI RenderImage expects BGRA pixels in image::RgbaImage container on Windows D3D11.
     let img = image::RgbaImage::from_raw(ic.width, ic.height, std::mem::take(&mut bgra))?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(img)])))
 }
@@ -137,16 +146,14 @@ pub fn filter_indices(names: &[&str], query: &str) -> Vec<usize> {
         .collect()
 }
 
-fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
-    c.a = a;
-    c
+fn title_bar_width(viewport_w: Pixels, rem: Pixels) -> Pixels {
+    let controls = caption::START + caption::BUTTON * 3.;
+    (viewport_w - controls - space::LG.to_pixels(rem)).max(caption::MIN_TITLE)
 }
 
 struct OpenWithView {
-    hwnd: isize,
     path: PathBuf,
     ext: String,
-    dark: bool,
     loading: bool,
     browsing: bool,
     rows: Vec<PickerRow>,
@@ -154,19 +161,14 @@ struct OpenWithView {
     error: Option<String>,
     search: Entity<InputState>,
     focus: FocusHandle,
-    popup: Option<PopupGlass>,
-    _watch: Option<Task<()>>,
+    frame_dark: Option<bool>,
+    acrylic_seen: bool,
+    glass: crate::glass_watch::WindowGlass,
     _subs: Vec<Subscription>,
 }
 
 impl OpenWithView {
-    fn new(path: PathBuf, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let hwnd = crate::look::window::hwnd_of(window);
-        if hwnd != 0 {
-            rf_win::window::set_dark_mode(hwnd, dark);
-            rf_win::switcher::mark_shell_window(hwnd);
-            rf_win::window::bring_to_front(hwnd);
-        }
+    fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ext = openwith::ext_for_items(std::slice::from_ref(&path)).unwrap_or_default();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Uygulama ara…")));
         let focus = cx.focus_handle();
@@ -176,9 +178,14 @@ impl OpenWithView {
                 cx.notify();
             }
         });
-        let popup = (hwnd != 0).then(|| PopupGlass::start_dock_panel_thin_rim(hwnd, dark, 1.0));
-        let _watch = popup.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
+        window.on_window_should_close(cx, |_, cx| {
+            if cx.has_global::<ActiveOpenWith>() {
+                cx.remove_global::<ActiveOpenWith>();
+            }
+            true
+        });
         search.update(cx, |s, cx| s.focus(window, cx));
+        window.activate_window();
 
         let ext_load = ext.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -209,10 +216,8 @@ impl OpenWithView {
         .detach();
 
         Self {
-            hwnd,
             path,
             ext,
-            dark,
             loading: true,
             browsing: false,
             rows: Vec::new(),
@@ -220,8 +225,9 @@ impl OpenWithView {
             error: None,
             search,
             focus,
-            popup,
-            _watch,
+            frame_dark: None,
+            acrylic_seen: crate::theme::properties_acrylic(),
+            glass: Default::default(),
             _subs: vec![sub],
         }
     }
@@ -244,7 +250,7 @@ impl OpenWithView {
             return;
         }
         self.browsing = true;
-        let owner = self.hwnd;
+        let owner = crate::look::window::hwnd_of(window);
         let title = t!("Bu bilgisayarda uygulama seç").to_string();
         let progs = t!("Programlar").to_string();
         let all = t!("Tüm dosyalar").to_string();
@@ -257,21 +263,28 @@ impl OpenWithView {
                 .await;
             let _ = this.update(cx, |me, cx| {
                 me.browsing = false;
-                if let Some(exe) = picked {
-                    let name = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.display().to_string());
-                    let id = exe.to_string_lossy().into_owned();
-                    let row = PickerRow {
-                        name,
-                        id,
-                        exe_path: Some(exe),
-                        recommended: true,
-                        icon: None,
-                    };
-                    me.rows.insert(0, row);
-                    me.selected = Some(0);
-                }
-                if me.hwnd != 0 {
-                    rf_win::window::bring_to_front(me.hwnd);
+                if let Some(exe_path) = picked {
+                    let id = exe_path.to_string_lossy().into_owned();
+                    let name = exe_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| id.clone());
+                    if let Some(pos) = me.rows.iter().position(|r| r.id.eq_ignore_ascii_case(&id)) {
+                        me.selected = Some(pos);
+                    } else {
+                        me.rows.insert(
+                            0,
+                            PickerRow {
+                                name,
+                                id,
+                                exe_path: Some(exe_path),
+                                recommended: true,
+                                icon: None,
+                            },
+                        );
+                        me.selected = Some(0);
+                    }
+                    me.error = None;
                 }
                 cx.notify();
             });
@@ -279,235 +292,296 @@ impl OpenWithView {
         .detach();
     }
 
-    fn launch(&mut self, always: bool, cx: &mut Context<Self>) {
+    fn launch_selected(&mut self, always: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(idx) = self.selected else { return };
         let Some(row) = self.rows.get(idx).cloned() else { return };
-        let path = self.path.clone();
+        let file = self.path.clone();
         let ext = self.ext.clone();
-        self.error = None;
+        let ext_for_default = ext.clone();
+        let row_id = row.id.clone();
+        let row_name = row.name.clone();
+        let exe_path = row.exe_path.clone();
 
-        cx.spawn(async move |this, cx| {
-            let res: anyhow::Result<()> = cx
-                .background_executor()
-                .spawn(async move {
-                    if always && !ext.is_empty() {
-                        let _ = openwith::set_default_for_ext(&ext, &row.id, row.exe_path.as_deref());
+        if cx.has_global::<ActiveOpenWith>() {
+            cx.remove_global::<ActiveOpenWith>();
+        }
+        window.remove_window();
+
+        cx.background_executor()
+            .spawn(async move {
+                if always && !ext_for_default.is_empty() {
+                    if let Err(e) = openwith::set_default_for_ext(
+                        &ext_for_default,
+                        &row_id,
+                        exe_path.as_deref(),
+                    ) {
+                        log::warn!("openwith: set_default_for_ext failed: {e:#}");
                     }
-                    if let Some(exe) = row.exe_path.as_deref() {
-                        openwith::invoke_exe(exe, &[path])
-                    } else if !ext.is_empty() {
-                        rf_win::sta::call(std::time::Duration::from_secs(10), move || {
-                            openwith::invoke(&ext, &row.id, &[path]).map_err(|e| e.to_string())
-                        })
-                        .ok_or_else(|| anyhow::anyhow!("Timed out invoking app"))?
-                        .map_err(|e| anyhow::anyhow!(e))
-                    } else {
-                        rf_win::shell::open(&path)
-                    }
-                })
-                .await;
-            match res {
-                Ok(()) => {
-                    let _ = cx.update(close);
                 }
-                Err(e) => {
-                    let _ = this.update(cx, |me, cx| {
-                        me.error = Some(e.to_string());
-                        cx.notify();
-                    });
+                let res = if let Some(ref exe) = exe_path {
+                    openwith::invoke_exe(exe, std::slice::from_ref(&file))
+                } else if !ext.is_empty() {
+                    openwith::invoke(&ext, &row_id, std::slice::from_ref(&file))
+                } else {
+                    rf_win::shell::open_with(&file)
+                };
+                if let Err(e) = res {
+                    log::warn!("openwith: launch failed for {}: {e:#}", row_name);
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let vis = self.visible_indices(cx);
+        if vis.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let cur_pos = self.selected.and_then(|s| vis.iter().position(|&v| v == s)).unwrap_or(0);
+        let next_pos = (cur_pos as isize + delta).rem_euclid(vis.len() as isize) as usize;
+        self.selected = Some(vis[next_pos]);
+        cx.notify();
     }
 }
 
 impl Render for OpenWithView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.06) } else { with_alpha(gpui::black(), 0.05) };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut p = Palette::for_window(window).on_material(crate::theme::properties_material(), window);
+        let hwnd = crate::look::window::hwnd_of(window);
+        if crate::glass::shown(hwnd) {
+            p.card_bg = p.hover;
+        }
+        if self.frame_dark != Some(p.dark) {
+            self.frame_dark = Some(p.dark);
+            if hwnd != 0 {
+                rf_win::window::set_dark_mode(hwnd, p.dark);
+            }
+        }
+        let acrylic = crate::theme::properties_acrylic();
+        if self.acrylic_seen != acrylic {
+            self.acrylic_seen = acrylic;
+            window.set_background_appearance(crate::theme::properties_material());
+        }
+        self.glass.sync(
+            crate::theme::window_glass(),
+            p.dark,
+            crate::theme::properties_material(),
+            window,
+            cx,
+            |v: &mut OpenWithView| &mut v.glass,
+        );
+        let title = t!("Birlikte aç");
+        window.set_window_title(title);
 
-        let fname = self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.path.display().to_string());
+        let bar_w = title_bar_width(window.viewport_size().width, window.rem_size());
+        let file_name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.to_string_lossy().into_owned());
+        let subtitle = if self.ext.is_empty() {
+            file_name
+        } else {
+            format!("{file_name} · {}", self.ext.to_ascii_uppercase())
+        };
+
         let vis = self.visible_indices(cx);
-        let has_sel = self.selected.is_some();
+        let can_always = !self.ext.is_empty() && self.selected.is_some();
+        let can_once = self.selected.is_some();
+
+        let rec_indices: Vec<usize> = vis.iter().copied().filter(|&i| self.rows[i].recommended).collect();
+        let other_indices: Vec<usize> = vis.iter().copied().filter(|&i| !self.rows[i].recommended).collect();
+
+        let render_row = |i: usize, row: &PickerRow, picked: bool, cx: &mut Context<Self>| {
+            let icon_el: AnyElement = match &row.icon {
+                Some(img) => gpui::img(img.clone()).size(px(22.)).flex_shrink_0().into_any_element(),
+                None => div()
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .bg(p.accent.opacity(0.18))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(Icon::new(L::AppWindow).size(px(13.)).text_color(p.accent))
+                    .into_any_element(),
+            };
+            h_flex()
+                .id(("ow-app", i))
+                .h(px(40.))
+                .px_2p5()
+                .gap_2p5()
+                .rounded(theme::RADIUS_SM)
+                .border_1()
+                .items_center()
+                .cursor_pointer()
+                .when(picked, |d| d.bg(p.accent.opacity(0.20)).border_color(p.accent))
+                .when(!picked, |d| d.border_color(transparent_black()).hover(|s| s.bg(p.hover).border_color(p.border)))
+                .child(icon_el)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(if picked { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .truncate()
+                        .child(row.name.clone()),
+                )
+                .when(picked, |d| d.child(Icon::new(L::Check).size(px(14.)).text_color(p.accent)))
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    this.selected = Some(i);
+                    if ev.click_count() >= 2 {
+                        this.launch_selected(false, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }))
+        };
+
+        let mut list = v_flex().gap(px(3.)).p_1p5();
+        if self.loading {
+            list = list.child(
+                div()
+                    .py_8()
+                    .text_center()
+                    .text_sm()
+                    .text_color(p.text_secondary)
+                    .child(t!("Uygulamalar yükleniyor…")),
+            );
+        } else if vis.is_empty() {
+            list = list.child(
+                div()
+                    .py_8()
+                    .text_center()
+                    .text_sm()
+                    .text_color(p.text_secondary)
+                    .child(t!("Eşleşen uygulama bulunamadı.")),
+            );
+        } else {
+            if !rec_indices.is_empty() {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .pt_1()
+                        .pb_0p5()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child(t!("Önerilen uygulamalar")),
+                );
+                for idx in rec_indices {
+                    list = list.child(render_row(idx, &self.rows[idx], self.selected == Some(idx), cx));
+                }
+            }
+            if !other_indices.is_empty() {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .pb_0p5()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_secondary)
+                        .child(t!("Diğer uygulamalar")),
+                );
+                for idx in other_indices {
+                    list = list.child(render_row(idx, &self.rows[idx], self.selected == Some(idx), cx));
+                }
+            }
+        }
 
         v_flex()
             .id("hyperglass-open-with")
             .size_full()
-            .rounded(px(16.))
-            .bg(fill)
-            .border_1()
-            .border_color(border)
-            .text_color(theme.text)
-            .p(px(16.))
-            .gap(px(10.))
+            .bg(p.window_bg)
+            .text_color(p.text)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
                         cx.stop_propagation();
-                        cx.defer(close);
-                    }
-                    "enter" => {
-                        cx.stop_propagation();
-                        this.launch(false, cx);
-                    }
-                    "down" => {
-                        cx.stop_propagation();
-                        let vis = this.visible_indices(cx);
-                        if !vis.is_empty() {
-                            let pos = this.selected.and_then(|s| vis.iter().position(|&v| v == s)).map_or(0, |p| (p + 1) % vis.len());
-                            this.selected = Some(vis[pos]);
-                            cx.notify();
-                        }
+                        window.remove_window();
                     }
                     "up" => {
                         cx.stop_propagation();
-                        let vis = this.visible_indices(cx);
-                        if !vis.is_empty() {
-                            let pos = this
-                                .selected
-                                .and_then(|s| vis.iter().position(|&v| v == s))
-                                .map_or(vis.len() - 1, |p| (p + vis.len() - 1) % vis.len());
-                            this.selected = Some(vis[pos]);
-                            cx.notify();
-                        }
+                        this.move_selection(-1, cx);
+                    }
+                    "down" => {
+                        cx.stop_propagation();
+                        this.move_selection(1, cx);
+                    }
+                    "enter" => {
+                        cx.stop_propagation();
+                        this.launch_selected(false, window, cx);
                     }
                     _ => {}
                 }
             }))
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        v_flex()
+                p.title_bar(
+                    theme::TITLEBAR_H,
+                    typography::CAPTION.apply(
+                        h_flex()
+                            .w(bar_w)
                             .min_w_0()
-                            .flex_1()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(Icon::new(L::AppWindow).size(px(16.)).text_color(theme.accent))
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Birlikte aç")))
-                                    .when(!self.ext.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(5.))
-                                                .bg(with_alpha(theme.accent, 0.20))
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.accent)
-                                                .child(self.ext.clone()),
-                                        )
-                                    }),
-                            )
-                            .child(div().text_xs().text_color(theme.text_secondary).truncate().child(fname)),
-                    )
+                            .overflow_hidden()
+                            .gap(space::SM)
+                            .child(Icon::new(L::AppWindow).size(icon::SM).text_color(p.accent))
+                            .child(div().flex_1().min_w_0().truncate().child(format!("{title} — {subtitle}"))),
+                    ),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .pt_2()
+                    .pb_3()
+                    .gap_2p5()
+                    .child(crate::text_menu::input(&self.search))
                     .child(
                         div()
-                            .id("open-with-close")
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(wash))
-                            .child(Icon::new(L::X).size(px(14.)).text_color(theme.text_secondary))
-                            .on_click(|_, _, cx| cx.defer(close)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .h(px(34.))
-                    .px_2p5()
-                    .gap_2()
-                    .rounded(px(8.))
-                    .bg(wash)
-                    .border_1()
-                    .border_color(border)
-                    .items_center()
-                    .child(Icon::new(L::Search).size(px(14.)).text_color(theme.text_secondary))
-                    .child(div().flex_1().child(crate::text_menu::input(&self.search).appearance(false))),
-            )
-            .child(
-                div()
-                    .id("open-with-list")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .when(self.loading, |d| {
-                        d.child(div().py_6().text_center().text_xs().text_color(theme.text_secondary).child(t!("Yükleniyor…")))
-                    })
-                    .when(!self.loading && vis.is_empty(), |d| {
-                        d.child(div().py_6().text_center().text_xs().text_color(theme.text_secondary).child(t!("Eşleşen uygulama bulunamadı")))
-                    })
-                    .children(vis.into_iter().map(|idx| {
-                        let row = &self.rows[idx];
-                        let sel = self.selected == Some(idx);
-                        let icon_el: AnyElement = match row.icon.clone() {
-                            Some(img) => gpui::img(img).size(px(20.)).flex_shrink_0().into_any_element(),
-                            None => Icon::new(L::AppWindow).size(px(18.)).text_color(theme.text_secondary).into_any_element(),
-                        };
-                        h_flex()
-                            .id(("open-with-row", idx))
-                            .h(px(40.))
-                            .px_2p5()
-                            .gap_2p5()
-                            .rounded(px(8.))
+                            .id("ow-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .rounded(theme::RADIUS)
+                            .bg(p.card_bg)
                             .border_1()
-                            .items_center()
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .when(sel, |d| d.bg(with_alpha(theme.accent, 0.20)).border_color(theme.accent))
-                            .when(!sel, |d| d.bg(wash).border_color(transparent_black()).hover(|s| s.border_color(border)))
-                            .child(icon_el)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().text_sm().truncate().child(row.name.clone()))
-                                    .when(row.recommended, |d| {
-                                        d.child(div().text_size(px(10.)).text_color(theme.text_secondary).child(t!("Önerilen")))
-                                    }),
-                            )
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                this.selected = Some(idx);
-                                cx.notify();
-                                if ev.click_count() >= 2 {
-                                    this.launch(false, cx);
-                                }
-                            }))
-                    })),
+                            .border_color(p.border)
+                            .child(list),
+                    )
+                    .when_some(self.error.clone(), |d, err| {
+                        d.child(div().text_xs().text_color(rgb(0xEF4444)).child(err))
+                    }),
             )
-            .when_some(self.error.clone(), |d, err| {
-                d.child(div().text_xs().text_color(theme.danger).child(err))
-            })
             .child(
                 h_flex()
+                    .px_4()
+                    .py_3()
                     .justify_between()
                     .items_center()
-                    .pt_1()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(p.divider)
                     .child(
-                        h_flex()
-                            .id("open-with-browse")
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_1p5()
-                            .rounded(px(8.))
-                            .bg(wash)
+                        div()
+                            .id("ow-browse")
+                            .h(px(32.))
+                            .px_3()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.hover)
                             .border_1()
-                            .border_color(border)
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
                             .text_xs()
                             .cursor_pointer()
-                            .child(Icon::new(L::FolderOpen).size(px(13.)).text_color(theme.text_secondary))
+                            .hover(|s| s.bg(p.dialog_button_hover()))
+                            .child(Icon::new(L::FolderOpen).size(px(13.)).text_color(p.text_secondary))
                             .child(t!("Bilgisayardan seç…"))
                             .on_click(cx.listener(|this, _, window, cx| this.browse_exe(window, cx))),
                     )
@@ -516,33 +590,43 @@ impl Render for OpenWithView {
                             .gap_2()
                             .child(
                                 div()
-                                    .id("open-with-once")
-                                    .px_3p5()
-                                    .py_1p5()
-                                    .rounded(px(8.))
-                                    .bg(wash)
+                                    .id("ow-once")
+                                    .h(px(32.))
+                                    .px_3()
+                                    .rounded(theme::RADIUS_SM)
+                                    .bg(p.hover)
                                     .border_1()
-                                    .border_color(border)
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
                                     .text_sm()
-                                    .when(has_sel, |d| d.cursor_pointer())
-                                    .when(!has_sel, |d| d.opacity(0.45))
-                                    .child(t!("Yalnızca bir kez"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.launch(false, cx))),
+                                    .when(!can_once, |d| d.opacity(0.45))
+                                    .when(can_once, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.bg(p.dialog_button_hover()))
+                                            .on_click(cx.listener(|this, _, window, cx| this.launch_selected(false, window, cx)))
+                                    })
+                                    .child(t!("Yalnızca bir kez")),
                             )
                             .child(
                                 div()
-                                    .id("open-with-always")
+                                    .id("ow-always")
+                                    .h(px(32.))
                                     .px_4()
-                                    .py_1p5()
-                                    .rounded(px(8.))
-                                    .bg(theme.accent)
-                                    .text_color(gpui::white())
+                                    .rounded(theme::RADIUS_SM)
+                                    .bg(p.accent)
+                                    .text_color(p.accent_text)
+                                    .flex()
+                                    .items_center()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .when(has_sel, |d| d.cursor_pointer())
-                                    .when(!has_sel, |d| d.opacity(0.45))
-                                    .child(t!("Her zaman"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.launch(true, cx))),
+                                    .when(!can_always, |d| d.opacity(0.45))
+                                    .when(can_always, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| p.dialog_primary_hover(s))
+                                            .on_click(cx.listener(|this, _, window, cx| this.launch_selected(true, window, cx)))
+                                    })
+                                    .child(t!("Her zaman")),
                             ),
                     ),
             )
@@ -554,10 +638,11 @@ mod tests {
     use super::filter_indices;
 
     #[test]
-    fn filters_app_names_case_insensitively() {
-        let names = ["Notepad", "Visual Studio Code", "Paint"];
+    fn filter_indices_matches_case_insensitively() {
+        let names = ["Notepad", "Visual Studio Code", "RustyFiles"];
         assert_eq!(filter_indices(&names, ""), vec![0, 1, 2]);
         assert_eq!(filter_indices(&names, "code"), vec![1]);
-        assert_eq!(filter_indices(&names, "PAI"), vec![2]);
+        assert_eq!(filter_indices(&names, "NOTE"), vec![0]);
+        assert!(filter_indices(&names, "zzz").is_empty());
     }
 }

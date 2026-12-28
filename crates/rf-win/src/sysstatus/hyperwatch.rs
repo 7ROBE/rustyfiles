@@ -22,12 +22,19 @@ use super::Subscription;
 /// What the watch tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
-    /// A volume or media key went down.
+    /// A volume key went down (`VK_VOLUME_MUTE` / `DOWN` / `UP`).
     UserKey,
+    /// A media transport key went down (`VK_MEDIA_NEXT_TRACK` / `PREV_TRACK` / `STOP` / `PLAY_PAUSE`).
+    MediaKey(u16),
     /// The laptop panel's brightness is now this percentage.
     PanelBrightness(u32),
     /// Caps Lock, Num Lock or Scroll Lock went down (its virtual-key code). Not a volume or media key.
     LockKey(u16),
+}
+
+/// Whether a virtual-key code is a media transport key (`Next`, `Prev`, `Stop`, `Play/Pause`). Pure.
+pub fn is_media_key(vk: u16) -> bool {
+    (0xB0..=0xB3).contains(&vk)
 }
 
 /// Whether a virtual-key code is one of the volume and media keys. Pure.
@@ -111,7 +118,7 @@ impl Drop for HookUp {
 pub fn key_from_hook(vk: u32, down: bool) {
     let Ok(vk) = u16::try_from(vk) else { return };
     if down && is_user_key(vk) {
-        post(WM_HOOK_KEY, 0);
+        post(WM_HOOK_KEY, usize::from(vk));
     } else if down && is_lock_key(vk) {
         post(WM_HOOK_LOCK, usize::from(vk));
     }
@@ -226,7 +233,9 @@ unsafe extern "system" fn proc(hwnd: windows::Win32::Foundation::HWND, msg: u32,
                 let kb = unsafe { raw.data.keyboard };
                 // (a key going down, not its release)
                 if kb.Flags as u32 & RI_KEY_BREAK == 0 {
-                    if is_user_key(kb.VKey) {
+                    if is_media_key(kb.VKey) {
+                        tell(Signal::MediaKey(kb.VKey));
+                    } else if is_user_key(kb.VKey) {
                         tell(Signal::UserKey);
                     } else if is_lock_key(kb.VKey) {
                         tell(Signal::LockKey(kb.VKey));
@@ -240,7 +249,12 @@ unsafe extern "system" fn proc(hwnd: windows::Win32::Foundation::HWND, msg: u32,
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_HOOK_KEY => {
-            tell(Signal::UserKey);
+            let vk = wp.0 as u16;
+            if is_media_key(vk) {
+                tell(Signal::MediaKey(vk));
+            } else {
+                tell(Signal::UserKey);
+            }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_HOOK_LOCK => {

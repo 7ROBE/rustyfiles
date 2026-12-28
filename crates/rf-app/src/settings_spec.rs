@@ -482,6 +482,8 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_app_menu_hidden", Some(DockApps), Child),
     p("dock_middle_click_close", Some(DockApps), Top),
     p("dock_hyperisland_hide_music_fullscreen", Some(DockApps), Child),
+    p("dock_hyperisland_position", Some(DockApps), Child),
+    p("dock_hyperisland_kbd_layout", Some(DockApps), Child),
     p("dock_scroll_volume_step", Some(DockApps), Top),
     p("dock_ignore_attention", Some(DockApps), Top),
     p("dock_all_desktops", Some(DockApps), Top),
@@ -966,6 +968,8 @@ pub(crate) enum Needs {
     AsShellNoHistory,
     /// The dock runs in separate-islands layout (not One island or Always one bar).
     SeparateIslands,
+    /// Window Animations and an Open/Close effect are both active (`Also animate hide-to-tray`).
+    WinAnimOpenClose,
 }
 
 /// Whether rustyfiles is the Windows shell (never on Linux, which has no Dock).
@@ -998,6 +1002,7 @@ impl Needs {
             Needs::AsShell => as_shell(),
             Needs::AsShellNoHistory => as_shell() && !s.shell_clip_panel,
             Needs::SeparateIslands => s.dock_enabled && !s.dock_unified && !s.dock_backdrop_always,
+            Needs::WinAnimOpenClose => s.dock_enabled && s.shell_win_anim_enabled && s.shell_win_anim_open_close != crate::settings::WinAnimOpenClosePref::Off,
         }
     }
 
@@ -1014,7 +1019,7 @@ impl Needs {
             }),
             Needs::Switcher => Some(|s| s.shell_own_switcher = true),
             Needs::TrayHost => Some(|s| s.shell_tray_host = true),
-            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands => None,
+            Needs::Nothing | Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::StartBeside | Needs::AsShell | Needs::AsShellNoHistory | Needs::SeparateIslands | Needs::WinAnimOpenClose => None,
         }
     }
 
@@ -1035,6 +1040,7 @@ impl Needs {
             Needs::Switcher => t!("Alt+Tab Windows'unkini açıyor: bu ayar yalnızca “Alt+Tab rustyfiles'ın pencere değiştiricisini açsın” açıkken işe yarar."),
             Needs::TrayHost => t!("Programların tepsi simgeleri Dock'ta değil: bu ayar yalnızca “Programların tepsi simgeleri Dock'ta” açıkken işe yarar."),
             Needs::SeparateIslands => t!("Bu ayar yalnızca ayrı adalar düzeninde geçerlidir; Tek ada veya Her zaman tek çubuk seçiliyken kullanılamaz."),
+            Needs::WinAnimOpenClose => t!("Açma ve kapatma efekti kapalı: bu ayar yalnızca bir açma/kapatma efekti seçiliyken işe yarar."),
         }
     }
 }

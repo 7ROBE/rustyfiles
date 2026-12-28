@@ -77,7 +77,7 @@ pub fn start(region: Rect, cx: &mut App) {
         focus: false,
         show: false,
         kind: WindowKind::PopUp,
-        is_movable: false,
+        is_movable: true,
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
@@ -92,6 +92,8 @@ pub fn start(region: Rect, cx: &mut App) {
 
     cx.spawn(async move |cx| {
         crate::glass::keep_out_of_capture(hwnd);
+        rf_win::window::set_dark_mode(hwnd, dark);
+        rf_win::window::set_rounded_no_border(hwnd);
         rf_win::switcher::mark_shell_window(hwnd);
         geo::show_at(hwnd, win_rect);
         geo::show_at(hwnd, win_rect);
@@ -139,6 +141,7 @@ impl RecordBarView {
                     if let Some(ref r) = this.recorder {
                         this.elapsed_ms = r.elapsed_ms();
                         this.paused = r.is_paused();
+                        crate::dock::hyperisland::push_recording(this.elapsed_ms / 1000, this.paused, cx);
                         cx.notify();
                     }
                 });
@@ -167,6 +170,7 @@ impl RecordBarView {
         cx.notify();
         window.remove_window();
         cx.defer(move |cx| {
+            crate::dock::hyperisland::clear_recording(cx);
             if cx.has_global::<ActiveRecorder>() {
                 cx.remove_global::<ActiveRecorder>();
             }
@@ -192,9 +196,9 @@ impl RecordBarView {
 }
 
 impl Render for RecordBarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let text = if self.dark { gpui::white() } else { gpui::black() };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::theme::Palette::for_window(window);
+        let fill = glass_watch::dock_panel_fill(p.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
         let secs = self.elapsed_ms / 1000;
         let time_str = format!("{:02}:{:02}", secs / 60, secs % 60);
 
@@ -202,18 +206,20 @@ impl Render for RecordBarView {
             .id("snip-record-bar")
             .font_family(super::ui_font(cx))
             .size_full()
-            .rounded(px(22.))
             .bg(fill)
-            .border_1()
-            .border_color(hsla(0.0, 0.0, 1.0, 0.18))
             .px_3()
             .justify_between()
             .items_center()
-            .text_color(text)
+            .text_color(p.text)
             .child(
                 h_flex()
+                    .id("rec-drag")
+                    .flex_1()
+                    .h_full()
                     .gap_2()
                     .items_center()
+                    .cursor_grab()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
                     .child(div().size(px(10.)).rounded_full().bg(if self.paused { rgb(0xFACC15) } else { rgb(0xEF4444) }))
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(if self.paused { t!("Duraklatıldı") } else { t!("KAYIT") }))
                     .child(div().text_xs().child(time_str)),

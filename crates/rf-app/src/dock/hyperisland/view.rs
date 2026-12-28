@@ -263,6 +263,13 @@ fn icon_of(a: &Activity) -> L {
         Activity::Transfer { state: TransferState::Failed(_), .. } => L::CircleAlert,
         Activity::LockKey { on: true, .. } => L::Lock,
         Activity::LockKey { .. } => L::LockOpen,
+        Activity::Microphone { muted: true } => L::MicOff,
+        Activity::Microphone { muted: false } => L::Mic,
+        Activity::Toggle { kind: rules::ToggleKind::NightLight, .. } => L::Moon,
+        Activity::Toggle { kind: rules::ToggleKind::DoNotDisturb, on: true, .. } => L::BellOff,
+        Activity::Toggle { kind: rules::ToggleKind::DoNotDisturb, on: false, .. } => L::Bell,
+        Activity::Recording { paused: true, .. } => L::Pause,
+        Activity::Recording { paused: false, .. } => L::Video,
         Activity::AddOn(n) => match n.icon {
             NoticeIcon::Check => L::CircleCheck,
             NoticeIcon::Copy => L::Copy,
@@ -297,6 +304,29 @@ fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
         Activity::Transfer { title, state: TransferState::Done, .. } => (t!("Bitti").to_string(), Some(title.clone()), None),
         Activity::Transfer { title, state: TransferState::Failed(why), .. } => (title.clone(), Some(why.clone()), None),
         Activity::LockKey { key, on } => (key.name().to_string(), Some(if *on { t!("Açık") } else { t!("Kapalı") }.to_string()), None),
+        Activity::Microphone { muted } => (
+            t!("Mikrofon").to_string(),
+            Some(if *muted { t!("Sessiz") } else { t!("Açık") }.to_string()),
+            None,
+        ),
+        Activity::Toggle { kind, on, detail } => {
+            let title = match kind {
+                rules::ToggleKind::NightLight => t!("Gece ışığı"),
+                rules::ToggleKind::DoNotDisturb => t!("Rahatsız etmeyin"),
+            };
+            let state = match (on, detail) {
+                (true, Some(d)) if !d.is_empty() => format!("{} · {d}", t!("Açık")),
+                (true, _) => t!("Açık").to_string(),
+                (false, _) => t!("Kapalı").to_string(),
+            };
+            (title.to_string(), Some(state), None)
+        }
+        Activity::Recording { elapsed_secs, paused } => {
+            let mm = elapsed_secs / 60;
+            let ss = elapsed_secs % 60;
+            let label = if *paused { t!("Duraklatıldı").to_string() } else { "REC".to_string() };
+            (label, Some(format!("{mm:02}:{ss:02}")), None)
+        }
         Activity::AddOn(n) => (n.title.clone(), n.subtitle.clone(), None),
     }
 }
@@ -511,10 +541,16 @@ fn take_unheld<T>(list: &mut Vec<std::sync::Arc<T>>) -> Vec<std::sync::Arc<T>> {
 /// number at its end (the volume, the brightness), or its words, centred; the activity before it as a small circle at the end.
 fn capsule(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, minimal: Option<&Activity>, ink: Ink) -> AnyElement {
     let (main, second, level) = words_of(a);
+    let plate_color = match a {
+        Activity::Recording { paused: false, .. } => Hsla::from(rgb(0xEF4444)),
+        Activity::Microphone { muted: true } => Hsla::from(rgb(0xEF4444)),
+        Activity::Toggle { kind: rules::ToggleKind::NightLight, on: true, .. } => Hsla::from(rgb(0xF59E0B)),
+        _ => ink.accent,
+    };
     let plate = match cover {
         // (the track's cover, when it has one, in place of the symbol)
         Some(c) => gpui::img(c).size(px(24.)).flex_shrink_0().rounded(px(6.)).into_any_element(),
-        None => div().size(px(24.)).flex_shrink_0().rounded_full().bg(ink.accent.opacity(0.20)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(13.)).text_color(ink.accent)).into_any_element(),
+        None => div().size(px(24.)).flex_shrink_0().rounded_full().bg(plate_color.opacity(0.20)).flex().items_center().justify_center().child(Icon::new(icon_of(a)).size(px(13.)).text_color(plate_color)).into_any_element(),
     };
     let mut row = h_flex().size_full().pl(px(6.)).pr(px(14.)).gap(px(10.)).items_center().justify_center().child(plate);
     // (the end box keeps 36px as a floor for a percent value and grows to a wider word such as the muted word of #3421

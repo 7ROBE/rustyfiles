@@ -516,6 +516,7 @@ impl NotifView {
                     me.mute_busy = false;
                     me.muted = muted;
                     cx.notify();
+                    super::hyperisland::push_toggle(rf_win::dock::hyperisland::ToggleKind::DoNotDisturb, muted, None, cx);
                 }
             });
         })

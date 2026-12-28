@@ -1036,9 +1036,9 @@ mod tests {
     #[test]
     fn preview_actions_are_opt_in_and_share_the_picture_box() {
         use crate::settings::Settings;
-        assert!(!Settings::parse_lenient_pub("").unwrap().dock_preview_controls);
-        let on = Settings { dock_preview_controls: true, ..Default::default() };
-        assert!(Settings::parse_lenient_pub(&toml::to_string_pretty(&on).unwrap()).unwrap().dock_preview_controls);
+        assert!(Settings::parse_lenient_pub("").unwrap().dock_preview_controls);
+        let off = Settings { dock_preview_controls: false, ..Default::default() };
+        assert!(!Settings::parse_lenient_pub(&toml::to_string_pretty(&off).unwrap()).unwrap().dock_preview_controls);
         assert_eq!(super::bar_height(96., false), 0.);
         assert_eq!(super::bar_height(96., true), 32.);
         assert_eq!(super::bar_height(26., true), 14.);

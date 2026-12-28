@@ -7,10 +7,13 @@ use std::sync::{Mutex, OnceLock};
 use rf_core::winsnap::{SnapAction, SnapCommand, WindowSnapshot, WindowState, WorkRect, adjust_for_frame, decide, order_monitors};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{
+    MONITOR_DEFAULTTONEAREST, MonitorFromWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE,
+    RedrawWindow,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
 };
 
@@ -95,13 +98,16 @@ fn monitor_index_for(hwnd: HWND, monitors: &[WorkRect], fallback_rect: WorkRect)
 
 fn place_visible(hwnd: HWND, target: WorkRect, restore_first: bool) -> bool {
     if restore_first {
-        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        crate::tiling::restore_and_wait_unmaximized(hwnd);
+    }
+    if unsafe { IsZoomed(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return false;
     }
     let adjusted = match visible_bounds(hwnd) {
         Some((outer, frame)) => adjust_for_frame(target, outer, frame),
         None => target,
     };
-    unsafe {
+    let ok = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -109,10 +115,17 @@ fn place_visible(hwnd: HWND, target: WorkRect, restore_first: bool) -> bool {
             adjusted.top,
             adjusted.width().max(1),
             adjusted.height().max(1),
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
         )
         .is_ok()
+    };
+    if ok {
+        unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+        crate::tiling::schedule_chromium_frame_settle(hwnd.0 as isize);
     }
+    ok
 }
 
 /// Applies `cmd` to the current foreground window. Returns `true` when a window action ran.
@@ -165,10 +178,12 @@ pub fn apply(cmd: SnapCommand) -> bool {
         SnapAction::None => false,
         SnapAction::Maximize => {
             let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+            crate::tiling::schedule_chromium_frame_settle(raw);
             true
         }
         SnapAction::Restore => {
             let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            crate::tiling::schedule_chromium_frame_settle(raw);
             true
         }
         SnapAction::Minimize => {
@@ -188,7 +203,7 @@ pub fn apply(cmd: SnapCommand) -> bool {
             place_visible(hwnd, rect, restore_first)
         }
         SnapAction::MoveMaximized { target_work } => {
-            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            crate::tiling::restore_and_wait_unmaximized(hwnd);
             let target = WorkRect::new(
                 target_work.left + 40,
                 target_work.top + 40,
@@ -197,6 +212,7 @@ pub fn apply(cmd: SnapCommand) -> bool {
             );
             let moved = place_visible(hwnd, target, false);
             let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+            crate::tiling::schedule_chromium_frame_settle(raw);
             moved
         }
     }

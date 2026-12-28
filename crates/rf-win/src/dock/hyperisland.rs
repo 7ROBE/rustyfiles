@@ -35,8 +35,21 @@ pub enum Activity {
     Transfer { title: String, fraction: Option<f32>, state: TransferState },
     /// A lock key was pressed: whether its lock is on now.
     LockKey { key: LockKey, on: bool },
+    /// The default microphone was muted or unmuted.
+    Microphone { muted: bool },
+    /// A system toggle changed (Night Light, Do Not Disturb).
+    Toggle { kind: ToggleKind, on: bool, detail: Option<String> },
+    /// Live screen recording status pill (elapsed seconds + paused state).
+    Recording { elapsed_secs: u64, paused: bool },
     /// All add-ons share one place, so a burst never fills the island.
     AddOn(notice::Notice),
+}
+
+/// Which system quick-toggle an `Activity::Toggle` capsule represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleKind {
+    NightLight,
+    DoNotDisturb,
 }
 
 /// The keys that lock something. (Insert has none: Windows keeps no overwrite state of its own, each program has its own.)
@@ -89,6 +102,9 @@ pub enum Kind {
     Music,
     Transfer,
     LockKey,
+    Microphone,
+    Toggle,
+    Recording,
     AddOn,
 }
 
@@ -104,6 +120,9 @@ impl Activity {
             Activity::Music { .. } => Kind::Music,
             Activity::Transfer { .. } => Kind::Transfer,
             Activity::LockKey { .. } => Kind::LockKey,
+            Activity::Microphone { .. } => Kind::Microphone,
+            Activity::Toggle { .. } => Kind::Toggle,
+            Activity::Recording { .. } => Kind::Recording,
             Activity::AddOn(_) => Kind::AddOn,
         }
     }
@@ -119,10 +138,10 @@ impl Activity {
 /// How long an activity of `kind` stays after it last changed, in ms.
 pub fn duration_ms(kind: Kind) -> u64 {
     match kind {
-        Kind::Volume | Kind::Brightness | Kind::LockKey => 1500,
-        Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove | Kind::Music => 3000,
-        // (a running operation is updated about once a second, each time with its time again: it stays while it runs)
-        Kind::Transfer => 3000,
+        Kind::Volume | Kind::Brightness | Kind::LockKey | Kind::Microphone => 1500,
+        Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove | Kind::Music | Kind::Toggle => 3000,
+        // (a running operation or live recording is updated once a second, each time refreshing its deadline)
+        Kind::Transfer | Kind::Recording => 3000,
         Kind::AddOn => 4000,
     }
 }
@@ -332,6 +351,17 @@ impl Island {
         self.notice_hovered
     }
 
+    /// Removes any live activity of `kind` immediately (e.g. when a screen recording stops).
+    pub fn remove_kind(&mut self, kind: Kind) {
+        let before = self.live.len();
+        self.live.retain(|(a, _)| a.kind() != kind);
+        if self.live.len() != before && self.live.is_empty() {
+            self.expanded = false;
+            self.closed = false;
+            self.turns = 0;
+        }
+    }
+
     /// Everything goes at once (the switch turned off, the Dock closing).
     pub fn clear(&mut self) {
         self.live.clear();
@@ -366,6 +396,8 @@ pub fn compact_width(kind: Kind) -> f32 {
         Kind::Music => 320.0,
         Kind::Transfer | Kind::AddOn => 300.0,
         Kind::LockKey => 180.0,
+        Kind::Microphone | Kind::Recording => 188.0,
+        Kind::Toggle => 220.0,
     }
 }
 
@@ -380,7 +412,8 @@ pub fn content_width(a: &Activity) -> f32 {
     // plate (24) + gaps and padding (8 + 10 + 16)
     let chrome = 58.0;
     let w = match a {
-        Activity::Volume { .. } | Activity::Brightness { .. } | Activity::LockKey { .. } => compact_width(a.kind()),
+        Activity::Volume { .. } | Activity::Brightness { .. } | Activity::LockKey { .. } | Activity::Microphone { .. } | Activity::Recording { .. } => compact_width(a.kind()),
+        Activity::Toggle { detail, .. } => chrome + 110.0 + detail.as_deref().map_or(0.0, |s| 12.0 + letters(s) * 6.5),
         Activity::Language { code } => chrome + letters(code) * 9.0,
         Activity::Headset { name, battery } => chrome + letters(name) * 7.5 + battery.map_or(0.0, |_| 44.0),
         Activity::Power { percent, low, plugged, .. } => chrome + if *plugged || *low { 92.0 } else { 46.0 } + percent.map_or(0.0, |_| 40.0),
@@ -398,7 +431,7 @@ pub fn content_width(a: &Activity) -> f32 {
 /// The expanded form's height for `kind`.
 pub fn expanded_height(kind: Kind) -> f32 {
     match kind {
-        Kind::Volume | Kind::Brightness | Kind::LockKey => 96.0,
+        Kind::Volume | Kind::Brightness | Kind::LockKey | Kind::Microphone | Kind::Toggle | Kind::Recording => 96.0,
         Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove => 120.0,
         // (the words, the track's bar and the buttons)
         Kind::Music => 160.0,
@@ -435,6 +468,24 @@ pub fn rect_sized(form: Form, kind: Kind, compact_w: f32, anchor: Rect, unit: f3
     let centre = (anchor.left + anchor.right) / 2;
     let left = centre - w / 2;
     Rect::new(left, bottom - h, left + w, bottom)
+}
+
+/// Top-center Dynamic Island notch placement (`HyperIslandPosition::TopCenter`), centered at the
+/// top edge of `monitor` with a clean top margin (`TOP_NOTCH_GAP`). Pure.
+pub const TOP_NOTCH_GAP: f32 = 12.0;
+
+pub fn rect_top_center(form: Form, kind: Kind, compact_w: f32, monitor: Rect, unit: f32) -> Rect {
+    let px = |v: f32| (v * unit).round() as i32;
+    let top = monitor.top + px(TOP_NOTCH_GAP);
+    let (w, h) = match form {
+        Form::Hidden => (px(compact_w), 0),
+        Form::Compact => (px(compact_w), px(COMPACT_H)),
+        Form::CompactAndMinimal => (px(compact_w) + px(GAP) + px(MINIMAL_D), px(COMPACT_H)),
+        Form::Expanded => (px(EXPANDED_W), px(expanded_height(kind))),
+    };
+    let centre = (monitor.left + monitor.right) / 2;
+    let left = centre - w / 2;
+    Rect::new(left, top, left + w, top + h)
 }
 
 /// Where a capsule (or the window it moves in) of `size` device px stands beside the middle island of a dock that is not at the bottom:

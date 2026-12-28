@@ -1,26 +1,26 @@
 //! Native HyperGlass Desktop `Alt+F4` Power Dialog (`rf-app`, Milestone 8).
 //!
 //! Zero-idle: no window exists while closed. Pressing `Alt+F4` on the Desktop Cover (or running
-//! `rustyfiles --power-dialog` / Command Palette) opens a centered HyperGlass card offering
+//! `rustyfiles --power-dialog`) opens a centered, natively draggable HyperGlass window offering
 //! Shut down, Restart, Sleep, Hibernate (when available), Sign out, Switch user (when available),
-//! and Lock. Remembers the user's last picked action in `Settings::shell_power_last_action`,
-//! supports Up/Down cycling, Enter to confirm, and Esc to cancel.
+//! and Lock. Dynamically sized to fit every action with zero clipping, remembers the user's last
+//! picked action in `Settings::power_dialog_last_action`, respects custom RustyFiles themes &
+//! live `WindowGlass`, and supports Up/Down cycling, Enter to confirm, and Esc to cancel.
 
 use gpui::*;
+use rf_ui::tokens::{caption, icon, space, typography};
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 use rf_win::dock::power::{self, Action};
 
-use crate::glass_watch::{self, PopupGlass};
 use crate::t;
-use crate::theme::Palette as ThemePalette;
+use crate::theme::{self, Palette};
 
 pub const LAUNCH_ARG: &str = "--power-dialog";
 
-const DIALOG_W: f32 = 448.0;
-const DIALOG_H: f32 = 344.0;
+const DIALOG_W: f32 = 444.0;
 
 struct ActivePowerDialog {
-    handle: WindowHandle<PowerDialogView>,
+    window: AnyWindowHandle,
 }
 impl Global for ActivePowerDialog {}
 
@@ -63,6 +63,13 @@ pub fn dialog_actions(hibernate: bool, switch_user: bool) -> Vec<Action> {
     }
     out.push(Action::Lock);
     out
+}
+
+/// Exact window height for `count` power rows (zero clipping for 5–7 actions). Pure.
+pub fn dialog_height(count: usize) -> f32 {
+    // Title bar (36) + intro header (58) + rows (count * 40 + (count - 1) * 6) + description (36) + footer (56) + outer pad (32)
+    let rows = (count as f32) * 40.0 + (count.saturating_sub(1) as f32) * 6.0;
+    (226.0 + rows).max(360.0)
 }
 
 /// Steps the selected index cleanly with wrap-around. Pure.
@@ -109,29 +116,27 @@ fn action_icon(a: Action) -> L {
     }
 }
 
-fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
-    c.a = a;
-    c
+fn title_bar_width(viewport_w: Pixels, rem: Pixels) -> Pixels {
+    let controls = caption::START + caption::BUTTON * 3.;
+    (viewport_w - controls - space::LG.to_pixels(rem)).max(caption::MIN_TITLE)
 }
 
 pub fn close(cx: &mut App) {
-    let Some(active) = cx.try_global::<ActivePowerDialog>().map(|a| a.handle) else { return };
+    let Some(win) = cx.try_global::<ActivePowerDialog>().map(|a| a.window) else { return };
     cx.remove_global::<ActivePowerDialog>();
-    let _ = active.update(cx, |v, window, _| {
-        v.popup = None;
-        window.remove_window();
-    });
+    let _ = win.update(cx, |_, window, _| window.remove_window());
 }
 
-/// Opens (or focuses) the centered HyperGlass Desktop `Alt+F4` Power Dialog.
+/// Opens (or focuses) the centered, natively draggable HyperGlass Desktop `Alt+F4` Power Dialog.
 pub fn open(cx: &mut App) {
-    if let Some(handle) = cx.try_global::<ActivePowerDialog>().map(|a| a.handle) {
-        if handle
-            .update(cx, |v, window, cx| {
-                if v.hwnd != 0 {
-                    rf_win::window::bring_to_front(v.hwnd);
+    if let Some(win) = cx.try_global::<ActivePowerDialog>().map(|a| a.window) {
+        if win
+            .update(cx, |_, window, _| {
+                let h = crate::look::window::hwnd_of(window);
+                if h != 0 {
+                    rf_win::window::bring_to_front(h);
                 }
-                window.focus(&v.focus, cx);
+                window.activate_window();
             })
             .is_ok()
         {
@@ -146,231 +151,273 @@ pub fn open(cx: &mut App) {
     let actions = dialog_actions(power::hibernate_offered(), power::switch_user_offered());
     let preferred = action_from_code(last_code);
     let selected = actions.iter().position(|&a| a == preferred).unwrap_or(0);
-    let dark = rf_win::accent::system_is_dark();
+    let h = dialog_height(actions.len());
 
     let display = cx.primary_display().map(|d| d.id());
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(DIALOG_W), px(DIALOG_H)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(DIALOG_W), px(h)), cx))),
         display_id: display,
-        titlebar: None,
-        focus: true,
-        show: true,
-        kind: WindowKind::PopUp,
-        is_movable: true,
         is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
+        window_background: crate::theme::properties_material(),
+        ..rf_ui::title_bar::window_options()
     };
 
-    let Ok(handle) = cx.open_window_sync(opts, move |window, cx| {
-        cx.new(|cx| PowerDialogView::new(actions, selected, dark, window, cx))
-    }) else {
-        return;
-    };
-    cx.set_global(ActivePowerDialog { handle });
-}
-
-struct PowerDialogView {
-    hwnd: isize,
-    actions: Vec<Action>,
-    selected: usize,
-    dark: bool,
-    focus: FocusHandle,
-    popup: Option<PopupGlass>,
-    _watch: Option<Task<()>>,
-    _sub: Subscription,
-}
-
-impl PowerDialogView {
-    fn new(actions: Vec<Action>, selected: usize, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    match rf_ui::root::open(opts, cx, move |window, cx| {
         let hwnd = crate::look::window::hwnd_of(window);
         if hwnd != 0 {
-            rf_win::window::set_dark_mode(hwnd, dark);
+            crate::glass::keep_out_of_capture(hwnd);
             rf_win::switcher::mark_shell_window(hwnd);
             rf_win::window::bring_to_front(hwnd);
         }
+        cx.new(|cx| PowerDialogView::new(actions, selected, window, cx))
+    }) {
+        Ok((win, _)) => {
+            cx.set_global(ActivePowerDialog { window: win });
+        }
+        Err(e) => log::warn!("power dialog: could not open window: {e:#}"),
+    }
+}
+
+struct PowerDialogView {
+    actions: Vec<Action>,
+    selected: usize,
+    focus: FocusHandle,
+    frame_dark: Option<bool>,
+    acrylic_seen: bool,
+    glass: crate::glass_watch::WindowGlass,
+}
+
+impl PowerDialogView {
+    fn new(actions: Vec<Action>, selected: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
+        window.on_window_should_close(cx, |_, cx| {
+            if cx.has_global::<ActivePowerDialog>() {
+                cx.remove_global::<ActivePowerDialog>();
+            }
+            true
+        });
         window.focus(&focus, cx);
-        let popup = (hwnd != 0).then(|| PopupGlass::start_dock_panel_thin_rim(hwnd, dark, 1.0));
-        let _watch = popup.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
-        let _sub = cx.observe_window_activation(window, |_, window, cx| {
-            if !window.is_window_active() {
-                cx.defer(close);
+        window.activate_window();
+        Self {
+            actions,
+            selected,
+            focus,
+            frame_dark: None,
+            acrylic_seen: crate::theme::properties_acrylic(),
+            glass: Default::default(),
+        }
+    }
+
+    fn confirm(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&act) = self.actions.get(self.selected) else { return };
+        let code = action_to_code(act);
+        crate::settings::update(cx, move |s| {
+            s.power_dialog_last_action = code;
+        });
+        if cx.has_global::<ActivePowerDialog>() {
+            cx.remove_global::<ActivePowerDialog>();
+        }
+        window.remove_window();
+        std::thread::spawn(move || {
+            if let Err(e) = power::perform(act) {
+                log::warn!("power dialog: {act:?} failed: {e:#}");
             }
         });
-        Self { hwnd, actions, selected, dark, focus, popup, _watch, _sub }
-    }
-
-    fn current(&self) -> Action {
-        self.actions.get(self.selected).copied().unwrap_or(Action::Shutdown)
-    }
-
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        let action = self.current();
-        let code = action_to_code(action);
-        if cx.has_global::<crate::settings::Settings>() {
-            crate::settings::update(cx, move |s| s.power_dialog_last_action = code);
-        }
-        cx.defer(close);
-        std::thread::Builder::new()
-            .name("rf-power-act".into())
-            .spawn(move || {
-                if let Err(e) = power::perform(action) {
-                    log::warn!("power_dialog: {action:?} failed: {e}");
-                }
-            })
-            .ok();
     }
 }
 
 impl Render for PowerDialogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.06) } else { with_alpha(gpui::black(), 0.05) };
-        let cur = self.current();
-        let danger = matches!(cur, Action::Shutdown | Action::Restart);
-        let btn_bg = if danger { theme.danger } else { theme.accent };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut p = Palette::for_window(window).on_material(crate::theme::properties_material(), window);
+        let hwnd = crate::look::window::hwnd_of(window);
+        if crate::glass::shown(hwnd) {
+            p.card_bg = p.hover;
+        }
+        if self.frame_dark != Some(p.dark) {
+            self.frame_dark = Some(p.dark);
+            if hwnd != 0 {
+                rf_win::window::set_dark_mode(hwnd, p.dark);
+            }
+        }
+        let acrylic = crate::theme::properties_acrylic();
+        if self.acrylic_seen != acrylic {
+            self.acrylic_seen = acrylic;
+            window.set_background_appearance(crate::theme::properties_material());
+        }
+        self.glass.sync(
+            crate::theme::window_glass(),
+            p.dark,
+            crate::theme::properties_material(),
+            window,
+            cx,
+            |v: &mut PowerDialogView| &mut v.glass,
+        );
+        let title = t!("Windows'u Kapat");
+        window.set_window_title(title);
+
+        let bar_w = title_bar_width(window.viewport_size().width, window.rem_size());
+        let active_action = self.actions.get(self.selected).copied().unwrap_or(Action::Shutdown);
+        let danger: Hsla = rgb(0xDC2626).into();
+        let is_danger = matches!(active_action, Action::Shutdown | Action::Restart);
 
         v_flex()
             .id("hyperglass-power-dialog")
             .size_full()
-            .rounded(px(16.))
-            .bg(fill)
-            .border_1()
-            .border_color(border)
-            .text_color(theme.text)
-            .p(px(18.))
-            .gap(px(12.))
+            .bg(p.window_bg)
+            .text_color(p.text)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
                         cx.stop_propagation();
-                        cx.defer(close);
+                        window.remove_window();
                     }
-                    "enter" => {
+                    "up" => {
                         cx.stop_propagation();
-                        this.confirm(cx);
+                        this.selected = step_index(this.selected, -1, this.actions.len());
+                        cx.notify();
                     }
-                    "down" | "right" => {
+                    "down" => {
                         cx.stop_propagation();
                         this.selected = step_index(this.selected, 1, this.actions.len());
                         cx.notify();
                     }
-                    "up" | "left" => {
+                    "enter" => {
                         cx.stop_propagation();
-                        this.selected = step_index(this.selected, -1, this.actions.len());
-                        cx.notify();
+                        this.confirm(window, cx);
                     }
                     _ => {}
                 }
             }))
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
+                p.title_bar(
+                    theme::TITLEBAR_H,
+                    typography::CAPTION.apply(
                         h_flex()
-                            .gap_2p5()
-                            .items_center()
-                            .child(
-                                div()
-                                    .size(px(36.))
-                                    .rounded(px(10.))
-                                    .bg(with_alpha(btn_bg, 0.20))
-                                    .border_1()
-                                    .border_color(with_alpha(btn_bg, 0.55))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icon::new(action_icon(cur)).size(px(18.)).text_color(btn_bg)),
-                            )
-                            .child(
-                                v_flex()
-                                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(t!("Windows'u kapat")))
-                                    .child(div().text_xs().text_color(theme.text_secondary).child(t!("Bilgisayarın ne yapmasını istiyorsunuz?"))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("power-dlg-close")
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(wash))
-                            .child(Icon::new(L::X).size(px(14.)).text_color(theme.text_secondary))
-                            .on_click(|_, _, cx| cx.defer(close)),
+                            .w(bar_w)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap(space::SM)
+                            .child(Icon::new(L::Power).size(icon::SM).text_color(if is_danger { danger } else { p.accent }))
+                            .child(div().flex_1().min_w_0().truncate().child(title)),
                     ),
+                ),
             )
             .child(
                 v_flex()
                     .flex_1()
-                    .gap(px(4.))
-                    .overflow_hidden()
-                    .children(self.actions.iter().copied().enumerate().map(|(i, act)| {
-                        let sel = i == self.selected;
-                        let act_accent = if matches!(act, Action::Shutdown | Action::Restart) { theme.danger } else { theme.accent };
-                        h_flex()
-                            .id(("power-opt", i))
-                            .h(px(34.))
-                            .px_3()
-                            .gap_2p5()
-                            .rounded(px(8.))
-                            .border_1()
-                            .items_center()
-                            .cursor_pointer()
-                            .when(sel, |d| d.bg(with_alpha(act_accent, 0.18)).border_color(act_accent))
-                            .when(!sel, |d| d.bg(wash).border_color(transparent_black()).hover(|s| s.border_color(border)))
-                            .child(Icon::new(action_icon(act)).size(px(14.)).text_color(if sel { act_accent } else { theme.text_secondary }))
-                            .child(div().flex_1().text_sm().font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).child(action_label(act)))
-                            .when(sel, |d| d.child(Icon::new(L::Check).size(px(13.)).text_color(act_accent)))
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                this.selected = i;
-                                cx.notify();
-                                if ev.click_count() >= 2 {
-                                    this.confirm(cx);
-                                }
-                            }))
-                    })),
-            )
-            .child(div().text_xs().text_color(theme.text_secondary).h(px(28.)).child(action_desc(cur)))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
+                    .px_4()
+                    .pt_2()
+                    .pb_3()
+                    .gap_3()
                     .child(
-                        div()
-                            .id("power-dlg-cancel")
-                            .px_4()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(wash)
-                            .border_1()
-                            .border_color(border)
-                            .text_sm()
-                            .cursor_pointer()
-                            .child(t!("İptal"))
-                            .on_click(|_, _, cx| cx.defer(close)),
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(38.))
+                                    .rounded(theme::RADIUS)
+                                    .bg(if is_danger { danger.opacity(0.18) } else { p.accent.opacity(0.18) })
+                                    .border_1()
+                                    .border_color(if is_danger { danger.opacity(0.6) } else { p.accent.opacity(0.6) })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(action_icon(active_action)).size(px(19.)).text_color(if is_danger { danger } else { p.accent })),
+                            )
+                            .child(
+                                v_flex()
+                                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
+                                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Bilgisayarın ne yapmasını istiyorsunuz?"))),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(6.))
+                            .children(self.actions.iter().enumerate().map(|(i, &act)| {
+                                let picked = i == self.selected;
+                                let row_danger = matches!(act, Action::Shutdown | Action::Restart);
+                                let accent_c = if row_danger { danger } else { p.accent };
+                                h_flex()
+                                    .id(("power-row", i))
+                                    .h(px(40.))
+                                    .px_3()
+                                    .gap_2p5()
+                                    .rounded(theme::RADIUS_SM)
+                                    .border_1()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .when(picked, |d| d.bg(accent_c.opacity(0.20)).border_color(accent_c))
+                                    .when(!picked, |d| d.bg(p.card_bg).border_color(p.border).hover(|s| s.bg(p.hover)))
+                                    .child(Icon::new(action_icon(act)).size(px(15.)).text_color(if picked { accent_c } else { p.text_secondary }))
+                                    .child(div().flex_1().text_sm().font_weight(if picked { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).child(action_label(act)))
+                                    .when(picked, |d| d.child(Icon::new(L::Check).size(px(14.)).text_color(accent_c)))
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                        this.selected = i;
+                                        if ev.click_count() >= 2 {
+                                            this.confirm(window, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    }))
+                            })),
                     )
                     .child(
                         div()
-                            .id("power-dlg-ok")
-                            .px_5()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(btn_bg)
-                            .text_color(gpui::white())
+                            .min_h(px(30.))
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(action_desc(active_action)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .justify_end()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(p.divider)
+                    .child(
+                        div()
+                            .id("power-cancel")
+                            .min_w(px(84.))
+                            .h(px(32.))
+                            .px_3()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.hover)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.dialog_button_hover()))
+                            .active(|s| s.bg(p.dialog_button_pressed()))
+                            .child(t!("İptal"))
+                            .on_click(|_, window, _| window.remove_window()),
+                    )
+                    .child(
+                        div()
+                            .id("power-confirm")
+                            .min_w(px(108.))
+                            .h(px(32.))
+                            .px_4()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(if is_danger { danger } else { p.accent })
+                            .text_color(if is_danger { gpui::white() } else { p.accent_text })
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
-                            .child(action_label(cur))
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
+                            .when(!is_danger, |d| d.hover(|s| p.dialog_primary_hover(s)))
+                            .when(is_danger, |d| d.hover(move |s| s.bg(danger.opacity(0.88))))
+                            .child(action_label(active_action))
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
                     ),
             )
     }
@@ -378,17 +425,19 @@ impl Render for PowerDialogView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, action_from_code, action_to_code, dialog_actions, step_index};
+    use super::{Action, action_from_code, action_to_code, dialog_actions, dialog_height, step_index};
 
     #[test]
-    fn action_codes_and_order_roundtrip() {
-        for a in [Action::Shutdown, Action::Restart, Action::Sleep, Action::Hibernate, Action::SignOut, Action::SwitchUser, Action::Lock] {
-            assert_eq!(action_from_code(action_to_code(a)), a);
+    fn power_dialog_codes_actions_and_height_fit_cleanly() {
+        for code in 0..=6u8 {
+            assert_eq!(action_to_code(action_from_code(code)), code);
         }
-        let list = dialog_actions(false, false);
-        assert_eq!(list.first(), Some(&Action::Shutdown));
-        assert!(!list.contains(&Action::Hibernate) && !list.contains(&Action::SwitchUser));
-        assert_eq!(step_index(0, -1, list.len()), list.len() - 1);
-        assert_eq!(step_index(list.len() - 1, 1, list.len()), 0);
+        let full = dialog_actions(true, true);
+        assert_eq!(full.first(), Some(&Action::Shutdown));
+        assert_eq!(full.len(), 7);
+        assert!(dialog_height(7) > dialog_height(6));
+        assert!(dialog_height(6) >= 440.0);
+        assert_eq!(step_index(0, -1, 7), 6);
+        assert_eq!(step_index(6, 1, 7), 0);
     }
 }

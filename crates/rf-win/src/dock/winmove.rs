@@ -222,16 +222,20 @@ pub fn moved_minimized_rect(normal_wp: Rect, from_rect: Rect, from_work: Rect, t
 /// minimized window first to what it was before, then, if that was maximized, to its normal place).
 fn restored(hwnd: isize) -> Option<(Rect, bool)> {
     use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed, SW_RESTORE, ShowWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    };
     let h = HWND(hwnd as *mut _);
     // SAFETY: plain calls on a window handle; a window that is gone makes them fail, which is read.
     unsafe {
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
-        let was_max = IsZoomed(h).as_bool();
-        if was_max {
-            let _ = ShowWindow(h, SW_RESTORE);
+        let was_max = if IsIconic(h).as_bool() {
+            let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            GetWindowPlacement(h, &mut wp).is_ok() && wp.flags.contains(WPF_RESTORETOMAXIMIZED)
+        } else {
+            IsZoomed(h).as_bool()
+        };
+        if was_max || IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
+            let _ = crate::tiling::restore_and_wait_unmaximized(h);
         }
         let mut r = RECT::default();
         GetWindowRect(h, &mut r).ok()?;
@@ -241,9 +245,35 @@ fn restored(hwnd: isize) -> Option<(Rect, bool)> {
 
 fn place(hwnd: isize, r: Rect) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+    use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsZoomed, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER,
+        SetWindowPos,
+    };
+    let h = HWND(hwnd as *mut _);
     // SAFETY: a plain call; it fails for a window that is gone or that Windows does not let this process move (an elevated one).
-    unsafe { SetWindowPos(HWND(hwnd as *mut _), None, r.left, r.top, r.width().max(1), r.height().max(1), SWP_NOZORDER | SWP_NOACTIVATE).is_ok() }
+    if unsafe { IsZoomed(h).as_bool() || IsIconic(h).as_bool() } {
+        return false;
+    }
+    let ok = unsafe {
+        SetWindowPos(
+            h,
+            None,
+            r.left,
+            r.top,
+            r.width().max(1),
+            r.height().max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
+        )
+        .is_ok()
+    };
+    if ok {
+        unsafe {
+            let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+        crate::tiling::schedule_chromium_frame_settle(hwnd);
+    }
+    ok
 }
 
 /// Moves the window to the monitor of that number. False when the window is not the one that was seen any more, there is no such
@@ -279,6 +309,7 @@ pub fn move_to_screen(w: WinRef, number: u32) -> bool {
         unsafe {
             let _ = ShowWindow(h, SW_MAXIMIZE);
         }
+        crate::tiling::schedule_chromium_frame_settle(w.hwnd);
     }
     ok
 }

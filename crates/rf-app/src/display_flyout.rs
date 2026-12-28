@@ -195,7 +195,7 @@ mod win {
         fn new(hwnd: isize, glassy: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
-            let glass = glassy.then(|| crate::glass_watch::PopupGlass::start_panel(hwnd, Palette::for_window(window).dark));
+            let glass = glassy.then(|| crate::glass_watch::PopupGlass::start_dock_panel_thin_rim(hwnd, Palette::for_window(window).dark, 8.0));
             let glass_watch = glass.is_some().then(|| crate::glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
             let act_sub = cx.observe_window_activation(window, |_, window, cx| {
                 if !window.is_window_active() {

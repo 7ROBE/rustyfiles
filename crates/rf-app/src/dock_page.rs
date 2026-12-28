@@ -873,7 +873,7 @@ fn look_rows() -> Vec<Entry> {
             "shell-win-anim-hide-to-tray",
             "shell_win_anim_hide_to_tray",
             Look,
-            dock,
+            Needs::WinAnimOpenClose,
             L::EyeOff,
             t!("Tepsiye gizlenirken de oynat"),
             Some(t!("Uygulamalar kapatılmak yerine sistem tepsisine gizlendiğinde de kapatma efektini oynatır.")),
@@ -1153,6 +1153,26 @@ fn apps_rows() -> Vec<Entry> {
             t!("Tam ekranda şarkı değişimini gizle"),
             Some(t!("Tam ekran bir oyun ya da uygulama öndeyken yeni bir şarkı başladığında HyperIsland açılmaz; tam ekrandan çıkınca şarkı bildirimleri yine görünür.")),
             Control::Switch(|s| s.dock_hyperisland_hide_music_fullscreen, |s, v| s.dock_hyperisland_hide_music_fullscreen = v),
+        ),
+        e(
+            "dock-hyperisland-position",
+            "dock_hyperisland_position",
+            Apps,
+            Needs::HyperIsland,
+            L::PanelTop,
+            t!("HyperIsland konumu"),
+            Some(t!("HyperIsland'ın Dock'un üstünden mi yoksa ekranın üst ortasından çentik gibi mi açılacağını seçin.")),
+            Control::Pick(hyperisland_pos_of, set_hyperisland_pos, hyperisland_pos_choices),
+        ),
+        e(
+            "dock-hyperisland-kbd-layout",
+            "dock_hyperisland_kbd_layout",
+            Apps,
+            Needs::HyperIsland,
+            L::Languages,
+            t!("Win+Boşluk klavye dilini HyperIsland'da göster"),
+            Some(t!("Win+Boşluk ile klavye dili değiştirildiğinde yeni dili HyperIsland kapsülünde de gösterir.")),
+            Control::Switch(|s| s.dock_hyperisland_kbd_layout, |s, v| s.dock_hyperisland_kbd_layout = v),
         ),
         e(
             "dock-hover-previews",
@@ -2740,30 +2760,47 @@ fn shell_cpl_choices() -> Vec<(u8, String)> {
     ]
 }
 
+fn hyperisland_pos_of(s: &Settings) -> u8 {
+    match s.dock_hyperisland_position {
+        rf_settings::HyperIslandPosition::AboveDock => 0,
+        rf_settings::HyperIslandPosition::TopCenter => 1,
+    }
+}
+
+fn set_hyperisland_pos(s: &mut Settings, v: u8) {
+    s.dock_hyperisland_position = if v == 1 {
+        rf_settings::HyperIslandPosition::TopCenter
+    } else {
+        rf_settings::HyperIslandPosition::AboveDock
+    };
+}
+
+fn hyperisland_pos_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, t!("Dock'un üstünde").into()),
+        (1, t!("Ekranın üst ortasında").into()),
+    ]
+}
+
 fn hw_osd_mode_of(s: &Settings) -> u8 {
     match s.shell_hw_osd_mode {
-        crate::settings::HwOsdMode::BottomPill => 0,
-        crate::settings::HwOsdMode::TopPill => 1,
-        crate::settings::HwOsdMode::HyperIslandOnly => 2,
-        crate::settings::HwOsdMode::WindowsDefault => 3,
+        crate::settings::HwOsdMode::HyperIsland => 0,
+        crate::settings::HwOsdMode::WindowsDefault => 1,
     }
 }
 
 fn set_hw_osd_mode(s: &mut Settings, v: u8) {
-    s.shell_hw_osd_mode = match v {
-        1 => crate::settings::HwOsdMode::TopPill,
-        2 => crate::settings::HwOsdMode::HyperIslandOnly,
-        3 => crate::settings::HwOsdMode::WindowsDefault,
-        _ => crate::settings::HwOsdMode::BottomPill,
+    s.shell_hw_osd_mode = if v == 1 {
+        crate::settings::HwOsdMode::WindowsDefault
+    } else {
+        crate::settings::HwOsdMode::HyperIsland
     };
 }
 
 fn hw_osd_mode_choices() -> Vec<(u8, String)> {
     vec![
-        (0, t!("Alt orta hap (Dock üstü)").into()),
-        (1, t!("Üst orta hap").into()),
-        (2, t!("Yalnızca HyperIsland").into()),
-        (3, t!("Windows varsayılanı").into()),
+        (0, t!("HyperIsland").into()),
+        (1, t!("Windows varsayılanı").into()),
     ]
 }
 
@@ -3408,7 +3445,7 @@ mod tests {
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low", "shell_invisible_borders", "shell_invisible_borders_exclude", "shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_replace_windows_snap_layouts", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_win_anim_enabled", "shell_win_anim_minimize", "shell_win_anim_open_close", "shell_win_anim_workspace", "shell_win_anim_speed", "shell_win_anim_hide_to_tray", "shell_win_anim_pause_fullscreen"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
-        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
+        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hyperisland_position", "dock_hyperisland_kbd_layout", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave", "dock_switcher_alt_tab_location", "dock_switcher_alt_tab_windows", "dock_switcher_win_alt_tab_location", "dock_switcher_win_alt_tab_windows", "shell_virtual_desktops", "dock_vdesktop_pill"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
@@ -3504,7 +3541,7 @@ mod tests {
                 assert!(e.needs.met(&off), "the switch that starts the dock must work while the dock is off");
                 assert_eq!(e.state(&off), RowState::Live);
             } else {
-                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands), "{}", e.field);
+                assert!(matches!(e.needs, Needs::DockOn | Needs::AutoHide | Needs::HyperIsland | Needs::Glass | Needs::Taskbar | Needs::OwnStart | Needs::WinKey | Needs::Switcher | Needs::TrayHost | Needs::StartBeside | Needs::SeparateIslands | Needs::WinAnimOpenClose), "{}", e.field);
                 assert!(!e.needs.met(&off), "{} must not be usable while the dock is off", e.field);
                 assert!(e.needs.met(&on));
                 assert!(!e.needs.reason().is_empty());

@@ -2830,8 +2830,11 @@ pub struct Settings {
     pub dock_hyperisland_lock_keys: bool,
     /// Do not pop up HyperIsland for song changes while a full-screen program is on that monitor, borderless included (off; issue 4747).
     pub dock_hyperisland_hide_music_fullscreen: bool,
-    /// Native thumbnail actions and Windows media controls in dock previews.
-    #[serde(default)]
+    /// Where HyperIsland appears on screen: rising above the Dock (`AboveDock`) or top-center notch (`TopCenter`).
+    pub dock_hyperisland_position: HyperIslandPosition,
+    /// Show `Win+Space` keyboard layout switches in HyperIsland (in addition to or instead of the list OSD).
+    pub dock_hyperisland_kbd_layout: bool,
+    /// Native thumbnail actions and Windows media controls in dock previews (on by default).
     pub dock_preview_controls: bool,
     /// A middle click on a window's card in the hover preview asks that window to close, as on Windows' taskbar (off).
     pub dock_preview_middle_close: bool,
@@ -3048,14 +3051,26 @@ pub enum ShellCplPref {
     Classic,
 }
 
+/// Settings -> Dock: where HyperIsland appears on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HyperIslandPosition {
+    /// Rises smoothly out of the Dock's middle island glass (never overlapping icons).
+    #[default]
+    AboveDock,
+    /// macOS Dynamic Island style capsule centered at the top edge of the active monitor.
+    TopCenter,
+}
+
 /// Settings -> Dock: Hardware Volume / Brightness / Media Key OSD style (Milestone 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HwOsdMode {
+    /// Route hardware volume, brightness, mic mute, and media OSD cleanly through HyperIsland.
     #[default]
-    BottomPill,
-    TopPill,
-    HyperIslandOnly,
+    #[serde(alias = "bottom_pill", alias = "top_pill", alias = "hyper_island_only")]
+    HyperIsland,
+    /// Leave hardware volume/brightness popups to Windows' built-in OSD.
     WindowsDefault,
 }
 
@@ -3764,7 +3779,9 @@ impl Default for Settings {
             dock_hyperisland: false,
             dock_hyperisland_lock_keys: false,
             dock_hyperisland_hide_music_fullscreen: false,
-            dock_preview_controls: false,
+            dock_hyperisland_position: HyperIslandPosition::AboveDock,
+            dock_hyperisland_kbd_layout: true,
+            dock_preview_controls: true,
             dock_preview_middle_close: false,
             dock_middle_click_end_task: false,
             dock_middle_click_close: false,
@@ -3825,7 +3842,7 @@ impl Default for Settings {
             shell_idle_memory_trim: false,
             shell_own_power_dialog: true,
             power_dialog_last_action: 0,
-            shell_hw_osd_mode: HwOsdMode::BottomPill,
+            shell_hw_osd_mode: HwOsdMode::HyperIsland,
             shell_own_open_with: true,
             shell_own_winver: true,
             shell_own_drive_dialogs: true,

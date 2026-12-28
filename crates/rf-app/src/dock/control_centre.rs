@@ -1113,6 +1113,8 @@ impl CcView {
                     }
                     me.refit(cx);
                     cx.notify();
+                    let detail = actual.enabled.then(|| format!("{} K", actual.kelvin));
+                    super::hyperisland::push_toggle(rf_win::dock::hyperisland::ToggleKind::NightLight, actual.enabled, detail, cx);
                 }
             });
         })
@@ -1654,6 +1656,7 @@ impl CcView {
                     if raw != b.value {
                         b.value = raw;
                         live.brightness.set(index, raw);
+                        super::hyperisland::push_brightness(fraction, cx);
                     }
                 }
             }

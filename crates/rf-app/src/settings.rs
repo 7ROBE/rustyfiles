@@ -2164,24 +2164,33 @@ mod hidden_recent_tests {
         let d = Settings::default();
         assert!(d.shell_own_power_dialog);
         assert_eq!(d.power_dialog_last_action, 0);
-        assert_eq!(d.shell_hw_osd_mode, HwOsdMode::BottomPill);
+        assert_eq!(d.shell_hw_osd_mode, HwOsdMode::HyperIsland);
+        assert_eq!(d.dock_hyperisland_position, rf_settings::HyperIslandPosition::AboveDock);
+        assert!(d.dock_hyperisland_kbd_layout);
         assert!(d.shell_own_open_with);
         assert!(d.shell_own_winver);
         assert!(d.shell_own_drive_dialogs);
         let mut s = d;
         s.shell_own_power_dialog = false;
         s.power_dialog_last_action = 2;
-        s.shell_hw_osd_mode = HwOsdMode::TopPill;
+        s.shell_hw_osd_mode = HwOsdMode::WindowsDefault;
+        s.dock_hyperisland_position = rf_settings::HyperIslandPosition::TopCenter;
+        s.dock_hyperisland_kbd_layout = false;
         s.shell_own_open_with = false;
         s.shell_own_winver = false;
         s.shell_own_drive_dialogs = false;
         let parsed = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert!(!parsed.shell_own_power_dialog);
         assert_eq!(parsed.power_dialog_last_action, 2);
-        assert_eq!(parsed.shell_hw_osd_mode, HwOsdMode::TopPill);
+        assert_eq!(parsed.shell_hw_osd_mode, HwOsdMode::WindowsDefault);
+        assert_eq!(parsed.dock_hyperisland_position, rf_settings::HyperIslandPosition::TopCenter);
+        assert!(!parsed.dock_hyperisland_kbd_layout);
         assert!(!parsed.shell_own_open_with);
         assert!(!parsed.shell_own_winver);
         assert!(!parsed.shell_own_drive_dialogs);
+        // Legacy alias compatibility ("bottom_pill" / "top_pill" -> HyperIsland)
+        let legacy = Settings::parse_lenient("shell_hw_osd_mode = \"bottom_pill\"\n").unwrap();
+        assert_eq!(legacy.shell_hw_osd_mode, HwOsdMode::HyperIsland);
     }
 
     /// Measurement for the perf review (finding 3): `cargo test -p rf-app --lib settings_parse_timing --release -- --ignored --nocapture`

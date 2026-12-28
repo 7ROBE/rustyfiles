@@ -32,17 +32,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTMAXBUTTON, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SMTO_ABORTIFHUNG,
-    SPI_GETDOCKMOVING, SPI_GETDRAGFROMMAXIMIZE, SPI_GETWINARRANGING, SPI_SETDOCKMOVING,
-    SPI_SETDRAGFROMMAXIMIZE, SPI_SETWINARRANGING, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
-    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCHITTEST, WM_QUIT, WM_TIMER, WS_CAPTION,
-    WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
-    WindowFromPoint,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos, GetMessageW,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTMAXBUTTON, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW,
+    SMTO_ABORTIFHUNG, SPI_GETDOCKMOVING, SPI_GETDRAGFROMMAXIMIZE, SPI_GETWINARRANGING,
+    SPI_SETDOCKMOVING, SPI_SETDRAGFROMMAXIMIZE, SPI_SETWINARRANGING, SPIF_SENDCHANGE,
+    SPIF_UPDATEINIFILE, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_ACTION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetTimer, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_NCHITTEST, WM_QUIT, WM_TIMER, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME, WindowFromPoint,
 };
 
 use crate::dock::layout::Rect;
@@ -503,6 +503,91 @@ fn dwm_frame_margins(h: HWND) -> (i32, i32, i32, i32) {
     (ml, mt, mr, mb)
 }
 
+/// True when `h` belongs to a Chromium / Electron top-level window (`Chrome_WidgetWin_*`) whose
+/// DirectComposition surface can stay offset after cross-process maximize or leftward resize.
+pub(crate) fn is_chromium_window(h: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
+    let name = String::from_utf16_lossy(&buf[..n]);
+    is_chromium_class_name(&name)
+}
+
+fn is_chromium_class_name(name: &str) -> bool {
+    name.starts_with("Chrome_WidgetWin_")
+}
+
+/// Restores a maximized or minimized window and polls up to `160 ms` until `!IsZoomed && !IsIconic`
+/// (handling the minimized-from-maximized two-step restore too) so cross-process `SetWindowPos`
+/// never fires while `WS_MAXIMIZE` is still active on a busy Chromium/Electron window.
+pub(crate) fn restore_and_wait_unmaximized(h: HWND) -> bool {
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        return false;
+    }
+    let was_iconic = unsafe { IsIconic(h) }.as_bool();
+    let was_zoomed = unsafe { IsZoomed(h) }.as_bool();
+    if !was_iconic && !was_zoomed {
+        return false;
+    }
+    unsafe {
+        let _ = ShowWindow(h, SW_RESTORE);
+    }
+    let deadline = Instant::now() + Duration::from_millis(160);
+    let mut second_restore_sent = false;
+    while Instant::now() < deadline {
+        if !unsafe { IsWindow(Some(h)) }.as_bool() {
+            return true;
+        }
+        let iconic = unsafe { IsIconic(h) }.as_bool();
+        let zoomed = unsafe { IsZoomed(h) }.as_bool();
+        if !iconic && !zoomed {
+            // Brief settle so DWM refreshes normal extended-frame margins after WS_MAXIMIZE clears.
+            std::thread::sleep(Duration::from_millis(10));
+            return true;
+        }
+        if !iconic && zoomed && was_iconic && !second_restore_sent {
+            second_restore_sent = true;
+            unsafe {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Schedules a one-shot non-moving frame/paint commit on a Chromium window after a maximize or
+/// leftward/widening placement so DirectComposition commits aligned at `(0, 0)` with zero blank
+/// `#202020` left gutter.
+pub(crate) fn schedule_chromium_frame_settle(raw: isize) {
+    if raw == 0 || !is_alive(raw) || !is_chromium_window(hwnd_of(raw)) {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(65));
+        if !is_alive(raw) {
+            return;
+        }
+        let h = hwnd_of(raw);
+        unsafe {
+            let _ = SetWindowPos(
+                h,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_NOCOPYBITS,
+            );
+            let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+    });
+}
+
 /// Places a single already-unmaximized window cleanly onto `target`, discarding stale copied
 /// surface bits (`SWP_NOCOPYBITS`) and forcing non-client frame recalculation (`SWP_FRAMECHANGED`)
 /// so Chromium/Electron/GPUI apps repaint their entire client area with zero blank left gutter.
@@ -511,14 +596,20 @@ fn place_window_exact(raw: isize, target: TileRect, force_frame: bool) -> bool {
         return false;
     }
     let h = hwnd_of(raw);
+    // Never fire SetWindowPos onto a window that still has WS_MAXIMIZE set: doing so leaves
+    // Chromium's DirectComposition surface offset inside the maximized frame.
+    if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
+        return false;
+    }
     let (ml, mt, mr, mb) = dwm_frame_margins(h);
     let x = target.left - ml;
     let y = target.top - mt;
     let w = (target.width() + ml + mr).max(120);
     let h_px = (target.height() + mt + mb).max(80);
     let mut cur_r = RECT::default();
+    let has_cur = unsafe { GetWindowRect(h, &mut cur_r) }.is_ok();
     if !force_frame
-        && unsafe { GetWindowRect(h, &mut cur_r) }.is_ok()
+        && has_cur
         && (cur_r.left - x).abs() <= 1
         && (cur_r.top - y).abs() <= 1
         && ((cur_r.right - cur_r.left) - w).abs() <= 1
@@ -526,6 +617,7 @@ fn place_window_exact(raw: isize, target: TileRect, force_frame: bool) -> bool {
     {
         return true;
     }
+    let moved_left_or_grew = !has_cur || x < cur_r.left - 4 || w > (cur_r.right - cur_r.left) + 4;
     let ok = unsafe {
         SetWindowPos(
             h,
@@ -543,6 +635,9 @@ fn place_window_exact(raw: isize, target: TileRect, force_frame: bool) -> bool {
         unsafe {
             let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
         }
+        if force_frame || moved_left_or_grew {
+            schedule_chromium_frame_settle(raw);
+        }
     }
     ok
 }
@@ -554,14 +649,7 @@ pub fn snap_window_to_rect(raw: isize, target: TileRect) -> bool {
         return false;
     }
     let h = hwnd_of(raw);
-    let was_zoomed = unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool();
-    if was_zoomed {
-        unsafe {
-            let _ = ShowWindow(h, SW_RESTORE);
-        }
-        // Let Chromium/Electron/GPUI finish restoring normal frame margins before reading DWM bounds.
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let was_zoomed = restore_and_wait_unmaximized(h);
     place_window_exact(raw, target, was_zoomed)
 }
 
@@ -572,25 +660,16 @@ fn apply_placements_atomic(placements: &[(isize, TileRect)]) {
     if placements.is_empty() {
         return;
     }
-    // Restore any maximized/minimized windows first, then wait once so DWM normal margins settle.
-    let mut restored_any = false;
+    // Restore any maximized/minimized windows and wait cleanly until WS_MAXIMIZE clears before
+    // querying DWM normal margins or issuing SetWindowPos.
     let mut restored_flags = Vec::with_capacity(placements.len());
     for &(raw, _) in placements {
-        let mut was = false;
-        if raw != 0 && is_alive(raw) {
-            let h = hwnd_of(raw);
-            if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
-                unsafe {
-                    let _ = ShowWindow(h, SW_RESTORE);
-                }
-                was = true;
-                restored_any = true;
-            }
-        }
+        let was = if raw != 0 && is_alive(raw) {
+            restore_and_wait_unmaximized(hwnd_of(raw))
+        } else {
+            false
+        };
         restored_flags.push(was);
-    }
-    if restored_any {
-        std::thread::sleep(Duration::from_millis(25));
     }
     for (&(raw, target), &was) in placements.iter().zip(restored_flags.iter()) {
         place_window_exact(raw, target, was);
@@ -1256,6 +1335,7 @@ unsafe extern "system" fn winevent_proc(
                             unsafe {
                                 let _ = ShowWindow(hwnd_of(target), SW_MAXIMIZE);
                             }
+                            schedule_chromium_frame_settle(target);
                             if start_mon != 0 && start_mon != ov.monitor && mode_for_monitor(start_mon).is_auto() {
                                 schedule_retile(start_mon);
                             }
@@ -1500,5 +1580,13 @@ mod tests {
         let right_tile_x = bar.bar_rect.left + 14 + 68;
         let hit1 = compute_top_snap_bar(work, 1.0, &custom, right_tile_x, left_tile_y);
         assert_eq!(hit1.hovered_tile, Some((0, 1)));
+    }
+
+    #[test]
+    fn chromium_window_class_detection_matches_brave_and_chrome() {
+        assert!(is_chromium_class_name("Chrome_WidgetWin_1"));
+        assert!(is_chromium_class_name("Chrome_WidgetWin_0"));
+        assert!(!is_chromium_class_name("RuneWindow"));
+        assert!(!is_chromium_class_name("Zed::Window"));
     }
 }

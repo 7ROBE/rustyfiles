@@ -61,6 +61,8 @@ pub fn open(frame: Frame, cx: &mut App) {
     };
     let Ok(hwnd) = handle.update(cx, |v, _, _| v.hwnd) else { return };
     cx.spawn(async move |_| {
+        rf_win::window::set_dark_mode(hwnd, rf_win::accent::system_is_dark());
+        rf_win::window::set_rounded_no_border(hwnd);
         rf_win::switcher::mark_shell_window(hwnd);
         geo::show_at(hwnd, win_rect);
         geo::show_at(hwnd, win_rect);
@@ -107,18 +109,15 @@ impl Drop for PinView {
 }
 
 impl Render for PinView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = hsla(0.0, 0.0, 1.0, 0.28);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = crate::theme::Palette::for_window(window);
         let hwnd = self.hwnd;
         div()
             .id("snip-pin-card")
             .relative()
             .size_full()
-            .rounded(px(10.))
-            .border_2()
-            .border_color(border)
+            .bg(p.window_bg)
             .overflow_hidden()
-            .shadow_lg()
             .on_hover(cx.listener(|this, on: &bool, _, cx| {
                 this.hovered = *on;
                 cx.notify();

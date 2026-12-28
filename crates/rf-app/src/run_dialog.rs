@@ -250,7 +250,7 @@ mod win {
             }));
 
             input.update(cx, |s, cx| s.focus(window, cx));
-            let glass = glassy.then(|| crate::glass_watch::PopupGlass::start_panel(hwnd, Palette::for_window(window).dark));
+            let glass = glassy.then(|| crate::glass_watch::PopupGlass::start_dock_panel_thin_rim(hwnd, Palette::for_window(window).dark, 8.0));
             let glass_watch = glass.is_some().then(|| crate::glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
 
             let this = Self {

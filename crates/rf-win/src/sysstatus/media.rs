@@ -394,8 +394,9 @@ pub struct PreviewMedia {
     pub actions: Vec<Transport>,
 }
 
-// Never send a global media key. A browser can have several media sessions under
-// one ID, so only expose actions when there is exactly one matching session.
+// Never send a global media key. Matches the best SMTC session belonging to this window's app
+// (preferring the currently active/playing session and matching window title when a browser has
+// multiple tabs with media sessions).
 pub fn preview_media(win: crate::dock::winops::WinRef, key: &str, action: Option<(&PreviewMedia, Transport)>) -> Option<PreviewMedia> {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     struct Apartment;
@@ -407,14 +408,39 @@ pub fn preview_media(win: crate::dock::winops::WinRef, key: &str, action: Option
     let id = crate::dock::identity::process_aumid(win.pid);
     // (a browser's installed site runs in the browser's own process, so only its own id tells it: its window never gets the browser's player)
     let site = key.contains("_crx_");
-    let mut matched = Reader::sessions(&manager).into_iter().filter(|s| {
+    let matched: Vec<_> = Reader::sessions(&manager).into_iter().filter(|s| {
         let src = id_of(s);
         !src.is_empty() && (src.eq_ignore_ascii_case(key)
             || !site && (id.as_ref().is_some_and(|id| src.eq_ignore_ascii_case(id))
                 || exe.as_ref().is_some_and(|p| is_program_of(&src, p))))
-    });
-    let session = matched.next()?;
-    if matched.next().is_some() { return None; }
+    }).collect();
+    if matched.is_empty() { return None; }
+    let session = if matched.len() == 1 {
+        matched.into_iter().next()?
+    } else {
+        let cur_id = manager.GetCurrentSession().ok().map(|s| id_of(&s)).unwrap_or_default();
+        let win_title = crate::dock::winops::window_title(win.hwnd).to_lowercase();
+        matched.into_iter().max_by_key(|s| {
+            let mut score: i32 = 0;
+            if let Ok(info) = s.GetPlaybackInfo() {
+                if info.PlaybackStatus().ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+                    score += 10;
+                }
+            }
+            if !cur_id.is_empty() && id_of(s).eq_ignore_ascii_case(&cur_id) {
+                score += 4;
+            }
+            if !win_title.is_empty() {
+                if let Some(props) = s.TryGetMediaPropertiesAsync().ok().and_then(|op| op.join().ok()) {
+                    let t = props.Title().map(|x| x.to_string()).unwrap_or_default().to_lowercase();
+                    if t.len() >= 3 && win_title.contains(&t) {
+                        score += 20;
+                    }
+                }
+            }
+            score
+        })?
+    };
     let info = session.GetPlaybackInfo().ok()?;
     let playing = info.PlaybackStatus().ok()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     let c = info.Controls().ok()?;
@@ -443,13 +469,27 @@ fn manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
     GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()
 }
 
-/// Whether a window of the program at `exe` is the player of a session called `aumid`: programs that are no packaged apps name
-/// their session after their file ("Spotify.exe"), its name without ".exe" ("chrome") or its full path.
+/// Whether a window of the program at `exe` is the player of a session called `aumid`: desktop
+/// programs name their session after their file ("Spotify.exe"), its stem ("chrome", "brave"),
+/// a dotted/profile AUMID starting with that stem ("Brave.Q2QWMJP...", "Chrome.UserData"), or its
+/// full path. Packaged apps (`Family!AppId`) still require an exact AUMID match.
 pub fn is_program_of(aumid: &str, exe: &std::path::Path) -> bool {
-    let want = aumid.to_lowercase();
+    let want = aumid.trim().to_lowercase();
+    if want.is_empty() || want.contains('!') {
+        return false;
+    }
     let full = exe.to_string_lossy().to_lowercase();
     let file = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-    !want.is_empty() && (want == full || want == file || Some(want.as_str()) == file.strip_suffix(".exe"))
+    let stem = file.strip_suffix(".exe").unwrap_or(file);
+    if want == full || want == file || want == stem {
+        return true;
+    }
+    // Chromium/Brave/Edge/Opera desktop AUMIDs often append a profile suffix like "brave.abc123"
+    // or "bravesoftware.brave".
+    !stem.is_empty()
+        && (want.starts_with(&format!("{stem}."))
+            || want.ends_with(&format!(".{stem}"))
+            || (stem == "msedge" && (want == "edge" || want.starts_with("msedge."))))
 }
 
 /// Brings the playing program forward: its front window when it has one (matched as the Dock matches a pin to its windows), else
@@ -721,6 +761,10 @@ mod tests {
         assert!(is_program_of(r"C:\Users\a\AppData\Roaming\Spotify\Spotify.exe", exe));
         assert!(!is_program_of("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", exe), "a packaged app is matched by its id");
         assert!(!is_program_of("", exe));
+        let brave = std::path::Path::new(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe");
+        assert!(is_program_of("Brave", brave));
+        assert!(is_program_of("Brave.Q2QWMJP46342", brave));
+        assert!(is_program_of("BraveSoftware.Brave", brave));
     }
 
     #[test]

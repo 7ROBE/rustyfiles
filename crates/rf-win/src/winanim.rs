@@ -165,11 +165,13 @@ fn state() -> &'static Mutex<State> {
     })
 }
 
-/// True while RustyFiles' GPU Window Animations engine owns DWM transitions (so `dock::launch`
-/// must not turn native Windows DWM transitions back on after a restore).
+/// True while RustyFiles' GPU Window Animations engine owns DWM close/open transitions globally
+/// (so `dock::launch` keeps `DWMWA_TRANSITIONS_FORCEDISABLED` on after a restore). When
+/// `open_close == Off`, DWM transitions are only suppressed around Minimize/Restore so Windows'
+/// normal open/close animations remain completely untouched.
 pub fn is_managing_transitions() -> bool {
     let s = state().lock();
-    s.cfg.enabled && (s.cfg.minimize != MinimizeStyle::Off || s.cfg.open_close != OpenCloseStyle::Off)
+    s.cfg.enabled && s.cfg.open_close != OpenCloseStyle::Off
 }
 
 /// True while RustyFiles' GPU Window Animations engine handles Minimize/Restore animations.
@@ -277,7 +279,9 @@ fn suppress_if_eligible(raw: isize) {
     }
     let want = {
         let s = state().lock();
-        s.cfg.enabled && (s.cfg.minimize != MinimizeStyle::Off || s.cfg.open_close != OpenCloseStyle::Off)
+        // Only suppress DWM transitions globally when Open/Close effects are active.
+        // When open_close == Off, Minimize/Restore suppresses DWM strictly per-window during Genie.
+        s.cfg.enabled && s.cfg.open_close != OpenCloseStyle::Off
     };
     if want && set_dwm_transition_disabled(raw, true) {
         state().lock().suppressed.insert(raw);
@@ -474,6 +478,12 @@ fn capture_screen_rect_bgra(r: TileRect) -> Option<BgraSurface> {
 }
 
 fn cache_window(raw: isize) {
+    let cfg = state().lock().cfg.clone();
+    // When Open/Close effects are Off, skip background snapshot caching & global DWM suppression:
+    // `on_before_minimize` already captures live pixels right before Genie minimizes a window.
+    if !cfg.enabled || cfg.open_close == OpenCloseStyle::Off {
+        return;
+    }
     let h = hwnd_of(raw);
     let Some(rect) = visual_rect(h) else { return };
     let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
@@ -482,8 +492,7 @@ fn cache_window(raw: isize) {
         return;
     }
     let Some(screen) = screen_of_rect(rect) else { return };
-    let cfg = state().lock().cfg.clone();
-    if !cfg.enabled || (cfg.pause_fullscreen && crate::dock::fullscreen::on_monitor(screen.rect)) {
+    if cfg.pause_fullscreen && crate::dock::fullscreen::on_monitor(screen.rect) {
         return;
     }
     suppress_if_eligible(raw);
@@ -727,6 +736,12 @@ pub fn animate_restore_blocking(raw: isize, on_reveal: impl FnOnce() + Send + 's
     if dispatched {
         let _ = rx.recv_timeout(Duration::from_millis((dur_ms as u64) + 180));
     }
+    // If Open/Close effects are Off, hand normal Windows open/close transitions back to DWM now
+    // that the Reverse Genie restore has finished.
+    if !is_managing_transitions() {
+        set_dwm_transition_disabled(raw, false);
+        state().lock().suppressed.remove(&raw);
+    }
 }
 
 /// Captures the real outgoing primary monitor screen right before a Virtual Desktop switch and
@@ -791,28 +806,40 @@ fn handle_event_async(event: u32, raw: isize) {
             dispatch_job(raw, AnimKind::Minimize, screen, rect, surface, None);
         }
         EVENT_SYSTEM_MINIMIZEEND => {
-            // Clean up saved minimized entry and ensure DWM transition stays suppressed.
-            {
+            // Clean up saved minimized entry and restore DWM transitions if open_close is Off.
+            let restore_dwm = {
                 let mut s = state().lock();
                 s.minimized.remove(&raw);
                 s.minimized_order.retain(|&id| id != raw);
+                let off = s.cfg.open_close == OpenCloseStyle::Off;
+                if off {
+                    s.suppressed.remove(&raw);
+                }
+                off
+            };
+            if restore_dwm {
+                set_dwm_transition_disabled(raw, false);
+            } else {
+                cache_window(raw);
             }
-            cache_window(raw);
         }
         EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
-            let hide_to_tray = state().lock().cfg.hide_to_tray;
-            if event == EVENT_OBJECT_HIDE && !hide_to_tray {
-                return;
-            }
-            // Ignore hides triggered by our own virtual desktop switches or minimize transitions.
-            if event == EVENT_OBJECT_HIDE && (crate::vdesktop::is_switching() || unsafe { IsIconic(hwnd_of(raw)) }.as_bool()) {
-                return;
-            }
+            let (oc_off, hide_to_tray) = {
+                let s = state().lock();
+                (s.cfg.open_close == OpenCloseStyle::Off, s.cfg.hide_to_tray)
+            };
             if event == EVENT_OBJECT_DESTROY {
                 let mut s = state().lock();
                 s.suppressed.remove(&raw);
                 s.minimized.remove(&raw);
                 s.minimized_order.retain(|&id| id != raw);
+            }
+            if oc_off || (event == EVENT_OBJECT_HIDE && !hide_to_tray) {
+                return;
+            }
+            // Ignore hides triggered by our own virtual desktop switches or minimize transitions.
+            if event == EVENT_OBJECT_HIDE && (crate::vdesktop::is_switching() || unsafe { IsIconic(hwnd_of(raw)) }.as_bool()) {
+                return;
             }
             let cached = {
                 let mut s = state().lock();
@@ -917,12 +944,15 @@ pub fn sync(cfg: AnimConfig) {
         && (cfg.minimize != MinimizeStyle::Off
             || cfg.open_close != OpenCloseStyle::Off
             || cfg.workspace != WorkspaceStyle::Off);
+    let close_off = !cfg.enabled || cfg.open_close == OpenCloseStyle::Off;
     {
         let mut s = state().lock();
         s.cfg = cfg;
-        if !want_run {
+        if close_off {
             s.cache.clear();
             s.cache_order.clear();
+        }
+        if !want_run {
             s.minimized.clear();
             s.minimized_order.clear();
         }
@@ -930,8 +960,29 @@ pub fn sync(cfg: AnimConfig) {
     if !want_run {
         stop_hook_thread();
         restore_all_transitions();
-    } else if !RUNNING.load(Ordering::Relaxed) {
-        start_hook_thread();
+    } else {
+        if close_off {
+            // Release DWM transition suppression on non-minimized windows when open/close is Off.
+            let to_restore: Vec<isize> = {
+                let mut s = state().lock();
+                let list: Vec<isize> = s
+                    .suppressed
+                    .iter()
+                    .copied()
+                    .filter(|h| !s.minimized.contains_key(h))
+                    .collect();
+                for h in &list {
+                    s.suppressed.remove(h);
+                }
+                list
+            };
+            for h in to_restore {
+                set_dwm_transition_disabled(h, false);
+            }
+        }
+        if !RUNNING.load(Ordering::Relaxed) {
+            start_hook_thread();
+        }
     }
 }
 

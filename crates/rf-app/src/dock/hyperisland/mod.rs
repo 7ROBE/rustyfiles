@@ -47,6 +47,8 @@ pub enum Event {
     Cover,
     /// The media session changed with nothing to announce: a live activity says the new state (`Island::refresh`).
     Refresh(Activity),
+    /// Removes a live activity kind immediately (e.g., recording stopped).
+    Remove(rules::Kind),
 }
 
 struct Hyper {
@@ -71,6 +73,8 @@ struct Hyper {
     mon: Option<host::MonId>,
     /// The dock's edge it stands beside (the bottom in full screen, whatever the dock's edge).
     edge: DockEdge,
+    /// Whether this capsule is anchored at top-center (notch mode) instead of above the Dock.
+    top_center: bool,
 }
 
 impl Global for Hyper {}
@@ -125,6 +129,7 @@ fn start(cx: &mut App) {
         scale,
         mon: None,
         edge: DockEdge::Bottom,
+        top_center: false,
     });
     let started = sources::start(cx);
     if let Some(h) = hyper_mut(cx) {
@@ -219,19 +224,51 @@ pub fn apply(event: Event, cx: &mut App) {
                 return;
             }
         }
+        Event::Remove(kind) => h.model.remove_kind(kind),
     }
     refresh(cx);
 }
 
+/// Pushes a desktop DDC/CI or manual monitor brightness update into HyperIsland.
+pub fn push_brightness(level: f32, cx: &mut App) {
+    apply(Event::Push(Activity::Brightness { level: level.clamp(0.0, 1.0) }), cx);
+}
+
+/// Pushes a system quick-toggle feedback capsule (Night Light / Do Not Disturb) into HyperIsland.
+pub fn push_toggle(kind: rules::ToggleKind, on: bool, detail: Option<String>, cx: &mut App) {
+    apply(Event::Push(Activity::Toggle { kind, on, detail }), cx);
+}
+
+/// Updates the live Screen Recording capsule inside HyperIsland without stealing focus.
+pub fn push_recording(elapsed_secs: u64, paused: bool, cx: &mut App) {
+    apply(Event::Update(Activity::Recording { elapsed_secs, paused }), cx);
+}
+
+/// Removes the Screen Recording capsule once recording stops.
+pub fn clear_recording(cx: &mut App) {
+    apply(Event::Remove(rules::Kind::Recording), cx);
+}
+
+/// Announces a `Win+Space` keyboard layout switch in HyperIsland when enabled in Settings.
+pub fn push_language(code: String, cx: &mut App) {
+    if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_hyperisland_kbd_layout) {
+        apply(Event::Push(Activity::Language { code }), cx);
+    }
+}
+
 /// The small pill on the capsule's side facing the dock (or the monitor's bottom) it grows out of and shrinks back into; beside a
 /// vertical dock on its middle line, so that it stays inside the window.
-fn seed_of(target: Rect, scale: f32, edge: DockEdge) -> Rect {
+fn seed_of(target: Rect, scale: f32, edge: DockEdge, top_center: bool) -> Rect {
     let w = (44.0 * scale).round() as i32;
     let cx = (target.left + target.right) / 2;
-    let y = match edge {
-        DockEdge::Bottom => target.bottom,
-        DockEdge::Top => target.top,
-        DockEdge::Left | DockEdge::Right => (target.top + target.bottom) / 2,
+    let y = if top_center {
+        target.top
+    } else {
+        match edge {
+            DockEdge::Bottom => target.bottom,
+            DockEdge::Top => target.top,
+            DockEdge::Left | DockEdge::Right => (target.top + target.bottom) / 2,
+        }
     };
     Rect::new(cx - w / 2, y, cx - w / 2 + w, y)
 }
@@ -347,23 +384,34 @@ fn refresh_with_notice(request: Option<rules::pipe::Request>, cx: &mut App) {
     let Some(a) = model.compact() else { return };
     // Borrow the expanded form's space for the button row without taking focus or freezing all timers.
     let size = if matches!(a, Activity::AddOn(n) if !n.actions.is_empty()) { Form::Expanded } else { model.form() };
-    let target = rules::rect_sized(size, a.kind(), rules::content_width(a), anchor, scale, full_screen);
-    // the window: centred on the capsule's place, as large as the largest capsule, standing on the same bottom edge
+    let top_center = cx
+        .try_global::<crate::settings::Settings>()
+        .is_some_and(|s| s.dock_hyperisland_position == rf_settings::HyperIslandPosition::TopCenter);
+    let mon_rect = docks.iter().find(|(m, _)| *m == mon).map_or(target_mon, |(_, r)| *r);
+    // the window: centred on the capsule's place, as large as the largest capsule
     let (fw, fh) = frame_size();
     let (fw, fh) = ((fw * scale).round() as i32, (fh * scale).round() as i32);
-    let (target, frame) = if edge == DockEdge::Bottom {
-        let mid = (target.left + target.right) / 2;
-        (target, Rect::new(mid - fw / 2, target.bottom - fh, mid - fw / 2 + fw, target.bottom))
+    let (target, frame) = if top_center {
+        let t = rules::rect_top_center(size, a.kind(), rules::content_width(a), mon_rect, scale);
+        let mid = (t.left + t.right) / 2;
+        (t, Rect::new(mid - fw / 2, t.top, mid - fw / 2 + fw, t.top + fh))
     } else {
-        let place = |size| rules::beside_dock(anchor, work, edge, scale, size);
-        (place((target.width(), target.height())), place((fw, fh)))
+        let target = rules::rect_sized(size, a.kind(), rules::content_width(a), anchor, scale, full_screen);
+        if edge == DockEdge::Bottom {
+            let mid = (target.left + target.right) / 2;
+            (target, Rect::new(mid - fw / 2, target.bottom - fh, mid - fw / 2 + fw, target.bottom))
+        } else {
+            let place = |size| rules::beside_dock(anchor, work, edge, scale, size);
+            (place((target.width(), target.height())), place((fw, fh)))
+        }
     };
     let animate = crate::settings::animations();
     let Some(h) = hyper_mut(cx) else { return };
-    let moved = h.mon.is_some_and(|m| m != mon) || h.edge != edge;
+    let moved = h.mon.is_some_and(|m| m != mon) || h.edge != edge || h.top_center != top_center;
     h.edge = edge;
+    h.top_center = top_center;
     let rising = !shown || moved || closing;
-    let from = if rising && !(closing && !moved) { seed_of(target, scale, edge) } else { h.motion.at(now) };
+    let from = if rising && !(closing && !moved) { seed_of(target, scale, edge, top_center) } else { h.motion.at(now) };
     h.motion = if animate { Motion::new(from, target, now) } else { Motion::instant(from, target) };
     let place = h.frame != frame || !shown || moved;
     h.frame = frame;
@@ -400,7 +448,7 @@ fn close(cx: &mut App) {
     let animate = crate::settings::animations();
     let Some(h) = hyper_mut(cx) else { return };
     let from = h.motion.at(now);
-    let seed = seed_of(from, h.scale, h.edge);
+    let seed = seed_of(from, h.scale, h.edge, h.top_center);
     h.motion = if animate { Motion::new(from, seed, now) } else { Motion::instant(from, seed) };
     h.closing = true;
     h.timer = None;

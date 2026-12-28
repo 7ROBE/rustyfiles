@@ -169,6 +169,7 @@ fn open_snap_layouts_inner(
 
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
+        rf_win::window::set_rounded_no_border(hwnd);
         rf_win::switcher::mark_shell_window(hwnd);
         geo::show_at(hwnd, win_rect);
         geo::show_at(hwnd, win_rect);
@@ -391,11 +392,11 @@ impl SnapLayoutsView {
 }
 
 impl Render for SnapLayoutsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.07) } else { with_alpha(gpui::black(), 0.06) };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ThemePalette::for_window(window);
+        let fill = glass_watch::dock_panel_fill(theme.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let border = theme.border;
+        let wash = theme.hover;
 
         let preset_cards: Vec<(&'static str, &'static str, Vec<ZoneRect>)> = vec![
             ("snap-halves", "50 / 50", SnapPreset::Halves.zones()),
@@ -414,10 +415,7 @@ impl Render for SnapLayoutsView {
         div()
             .id("snap-layouts-root")
             .size_full()
-            .rounded(px(14.))
             .bg(fill)
-            .border_1()
-            .border_color(border)
             .text_color(theme.text)
             .track_focus(&self.focus)
             .on_key_down(|ev: &KeyDownEvent, _, cx| {
@@ -650,6 +648,7 @@ pub fn open_snap_assist(exclude_hwnd: isize, remaining: TileRect, mon_handle: is
 
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
+        rf_win::window::set_rounded_no_border(hwnd);
         rf_win::switcher::mark_shell_window(hwnd);
         geo::show_at(hwnd, win_rect);
         geo::show_at(hwnd, win_rect);
@@ -790,12 +789,12 @@ impl SnapAssistView {
 }
 
 impl Render for SnapAssistView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.06) } else { with_alpha(gpui::black(), 0.05) };
-        let thumb_bg = if self.dark { with_alpha(gpui::black(), 0.24) } else { with_alpha(gpui::black(), 0.06) };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ThemePalette::for_window(window);
+        let fill = glass_watch::dock_panel_fill(theme.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let border = theme.border;
+        let wash = theme.hover;
+        let thumb_bg = if theme.dark { with_alpha(gpui::black(), 0.24) } else { with_alpha(gpui::black(), 0.06) };
 
         let count = self.items.len();
         let cols = self.cols;
@@ -939,8 +938,8 @@ struct DragOverlayView {
 }
 
 impl Render for DragOverlayView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ThemePalette::for_window(window);
         let scale = self.state.scale.max(1.0);
         let work = self.state.work;
         let gap = self.state.gap;
@@ -984,7 +983,7 @@ impl Render for DragOverlayView {
                                 .size(px(40.))
                                 .rounded_full()
                                 .bg(if active { theme.accent } else { with_alpha(gpui::black(), 0.48) })
-                                .text_color(gpui::white())
+                                .text_color(if active { theme.accent_text } else { gpui::white() })
                                 .font_weight(FontWeight::BOLD)
                                 .flex()
                                 .items_center()

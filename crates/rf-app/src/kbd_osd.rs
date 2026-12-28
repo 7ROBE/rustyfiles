@@ -109,17 +109,18 @@ pub fn close(cx: &mut App) {
     });
 }
 
-/// Cycles to the next keyboard layout off the UI thread and displays the HyperGlass OSD if enabled.
+/// Cycles to the next keyboard layout off the UI thread and announces it in HyperIsland and/or
+/// displays the right-side HyperGlass language list OSD depending on Settings.
 pub fn trigger_next_layout(show_osd: bool, cx: &mut App) {
     let seq = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     cx.spawn(async move |cx| {
         let snap = cx.background_executor().spawn(async move { cycle_and_snapshot() }).await;
-        if !show_osd {
-            return;
-        }
         if let Some(snap) = snap {
             let _ = cx.update(|cx| {
-                if GENERATION.load(Ordering::Acquire) == seq {
+                if let Some(active) = snap.items.get(snap.active) {
+                    crate::dock::hyperisland::push_language(active.code.clone(), cx);
+                }
+                if show_osd && GENERATION.load(Ordering::Acquire) == seq {
                     show_snapshot(snap, seq, cx);
                 }
             });
@@ -194,6 +195,7 @@ fn show_snapshot(snap: KbdOsdSnapshot, seq: u64, cx: &mut App) {
 
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
+        rf_win::window::set_rounded_no_border(hwnd);
         rf_win::window::answer_no_activate(hwnd);
         rf_win::switcher::mark_shell_window(hwnd);
         geo::show_at(hwnd, win_rect);
@@ -258,19 +260,16 @@ impl KbdOsdView {
 }
 
 impl Render for KbdOsdView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.06) } else { with_alpha(gpui::black(), 0.05) };
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = ThemePalette::for_window(window);
+        let fill = glass_watch::dock_panel_fill(theme.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
+        let border = theme.border;
+        let wash = theme.hover;
 
         div()
             .id("kbd-layout-osd")
             .size_full()
-            .rounded(px(14.))
             .bg(fill)
-            .border_1()
-            .border_color(border)
             .text_color(theme.text)
             .p(px(PAD))
             .flex()
@@ -305,7 +304,7 @@ impl Render for KbdOsdView {
                     .border_1()
                     .items_center()
                     .cursor_pointer()
-                    .when(active, |d| d.bg(with_alpha(theme.accent, 0.24)).border_color(theme.accent))
+                    .when(active, |d| d.bg(with_alpha(theme.accent, 0.22)).border_color(theme.accent))
                     .when(!active, |d| d.bg(wash).border_color(transparent_black()).hover(|s| s.border_color(border)))
                     .child(
                         div()
@@ -313,7 +312,7 @@ impl Render for KbdOsdView {
                             .h(px(30.))
                             .rounded(px(7.))
                             .bg(if active { theme.accent } else { with_alpha(theme.text, 0.10) })
-                            .text_color(if active { gpui::white() } else { theme.text })
+                            .text_color(if active { theme.accent_text } else { theme.text })
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .flex()
