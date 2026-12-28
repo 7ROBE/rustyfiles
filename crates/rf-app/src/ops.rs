@@ -159,6 +159,8 @@ const MENU_COPY_STEM: u32 = 27;
 const MENU_REMOVE_TAG: u32 = 28;
 const MENU_REFRESH: u32 = 29;
 const MENU_CLEAR_TAGS: u32 = 30;
+const MENU_MOUNT_DISC: u32 = 31;
+const MENU_UNMOUNT_DISC: u32 = 32;
 /// The rows of the classic menu's second menu for Ferry: a device nearby each, then the settings.
 const MENU_FERRY_BASE: u32 = 10_000;
 
@@ -1832,6 +1834,10 @@ impl FolderView {
             if !self.is_search() && crate::bulk_rename::can_bulk_rename(&items) {
                 v.push(item(MENU_BULK_RENAME, t!("Toplu yeniden adlandır…\tF2")));
             }
+            if items.len() == 1 && rf_win::disc_mount::is_disc_image(&items[0]) && items[0].is_file() {
+                v.push(item(MENU_MOUNT_DISC, t!("Bağla")));
+                v.push(item(MENU_UNMOUNT_DISC, t!("Bağlantıyı kaldır")));
+            }
             if !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
                 v.push(item(MENU_EXTRACT_HERE, t!("Buraya çıkar")));
                 v.push(item(MENU_EXTRACT_SMART, t!("Akıllı çıkar")));
@@ -1986,6 +1992,16 @@ impl FolderView {
                     crate::status_center::extract_to(cx, tag_items.clone(), to);
                 }
                 MenuOutcome::Custom(MENU_EXTRACT_PICK) => crate::status_center::extract_pick(cx, tag_items.clone()),
+                MenuOutcome::Custom(MENU_MOUNT_DISC) => {
+                    if let Some(file) = tag_items.first() {
+                        cx.emit(crate::folder_view::FolderEvent::MountDiscImage(file.clone()));
+                    }
+                }
+                MenuOutcome::Custom(MENU_UNMOUNT_DISC) => {
+                    if let Some(file) = tag_items.first() {
+                        cx.emit(crate::folder_view::FolderEvent::UnmountDiscImage(file.clone()));
+                    }
+                }
                 MenuOutcome::Custom(MENU_HYPERDOWNLOAD) => {
                     if let Some(file) = tag_items.first() {
                         let dir = file.parent().map(|d| d.to_path_buf()).unwrap_or_default();

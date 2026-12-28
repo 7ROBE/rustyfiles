@@ -958,6 +958,19 @@ pub enum QuickExtract {
     Here,
 }
 
+/// What double-clicking or pressing Enter on a disc image (`.iso`, `.img`, `.vhd`, `.vhdx`) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IsoOpenAction {
+    /// Mount natively as a Windows virtual drive via `virtdisk.dll` and open it (Explorer default).
+    #[default]
+    Mount,
+    /// Open inside rustyfiles like a read-only archive folder (supported for `.iso`).
+    Browse,
+    /// Open with Windows' registered default application.
+    DefaultApp,
+}
+
 /// What an extraction does with a file whose name is taken (discussion 1580).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -2339,6 +2352,8 @@ pub struct Settings {
     pub browse_archives: bool,
     /// Double-clicking an archive extracts it, as a click on "Çıkar" does (`quick_extract`), whatever `browse_archives` says (issue 3055).
     pub extract_on_open: bool,
+    /// What double-clicking a disc image (`.iso`, `.img`, `.vhd`, `.vhdx`) does: mount as virtual drive, browse as archive, or open in default app.
+    pub iso_open_action: IsoOpenAction,
     /// Keep passwords entered for encrypted archives in memory for the current session (on by default, issue 3484).
     pub archive_remember_passwords: bool,
     /// Where an archive opened like a folder goes (Discord, 2026-11-20: "an option/toggle to make zips open separately from the
@@ -3601,6 +3616,7 @@ impl Default for Settings {
             address_real_names: false,
             browse_archives: true,
             extract_on_open: false,
+            iso_open_action: IsoOpenAction::Mount,
             archive_remember_passwords: true,
             quick_compress: QuickCompress::Zip,
             archive_choices: ArchiveChoices::default(),

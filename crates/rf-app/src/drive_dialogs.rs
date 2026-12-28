@@ -501,9 +501,9 @@ pub fn open_map_drive(cx: &mut App) {
         .flatten()
         .or_else(|| cx.primary_display().map(|d| d.id()));
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(540.), px(564.)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(560.), px(448.)), cx))),
         display_id: display,
-        window_min_size: Some(size(px(460.), px(460.))),
+        window_min_size: Some(size(px(480.), px(380.))),
         window_background: crate::theme::properties_material(),
         ..rf_ui::title_bar::window_options()
     };
@@ -525,6 +525,7 @@ pub fn open_map_drive(cx: &mut App) {
 struct MapDriveView {
     free_letters: Vec<char>,
     selected_letter: usize,
+    letter_picker_open: bool,
     mapped: Vec<MappedDrive>,
     lan_hosts: Vec<String>,
     reconnect: bool,
@@ -558,6 +559,7 @@ impl MapDriveView {
         let mut view = Self {
             free_letters: Vec::new(),
             selected_letter: 0,
+            letter_picker_open: false,
             mapped: Vec::new(),
             lan_hosts: Vec::new(),
             reconnect: true,
@@ -574,6 +576,41 @@ impl MapDriveView {
         };
         view.refresh_drives(cx);
         view
+    }
+
+    fn browse_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner_hwnd = crate::look::window::hwnd_of(window);
+        let title = t!("Klasör seç").to_string();
+        let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
+        rf_win::sta::run(move |_| {
+            let owner = windows::Win32::Foundation::HWND(owner_hwnd as *mut _);
+            let picked = rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder);
+            let _ = tx.send(picked);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(path)) = rx.await {
+                let s = path.to_string_lossy().into_owned();
+                let _ = this.update_in(cx, |me, window, cx| {
+                    me.unc_input.update(cx, |inp, cx| {
+                        inp.set_value(s, window, cx);
+                        inp.focus(window, cx);
+                    });
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn select_letter_char(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
+        let up = ch.to_ascii_uppercase();
+        if let Some(ix) = self.free_letters.iter().position(|&c| c == up) {
+            self.selected_letter = ix;
+            self.letter_picker_open = false;
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     fn refresh_drives(&mut self, cx: &mut Context<Self>) {
@@ -714,18 +751,129 @@ impl Render for MapDriveView {
         window.set_window_title(title);
         let bar_w = title_bar_width(window.viewport_size().width, window.rem_size());
         let cur_letter = self.free_letters.get(self.selected_letter).copied().unwrap_or('Z');
+        let picker_open = self.letter_picker_open;
         let danger: Hsla = rgb(0xDC2626).into();
+
+        let letter_popover = picker_open.then(|| {
+            let total_free = self.free_letters.len();
+            div()
+                .id("map-letter-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.letter_picker_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    v_flex()
+                        .id("map-letter-popover")
+                        .absolute()
+                        .top(px(98.))
+                        .left(px(16.))
+                        .w(px(276.))
+                        .p_2p5()
+                        .gap_2()
+                        .rounded(theme::RADIUS)
+                        .bg(if p.dark { hsla(0., 0., 0.12, 0.97) } else { hsla(0., 0., 0.99, 0.98) })
+                        .border_1()
+                        .border_color(p.border)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .px_1()
+                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(t!("Sürücü harfi seç")))
+                                .child(div().text_xs().text_color(p.text_tertiary).child(format!("{total_free}"))),
+                        )
+                        .child(if self.free_letters.is_empty() {
+                            div()
+                                .py_3()
+                                .text_center()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(t!("Kullanılabilir sürücü harfi yok."))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .grid()
+                                .grid_cols(6)
+                                .gap_1()
+                                .children(self.free_letters.iter().enumerate().map(|(ix, &ch)| {
+                                    let active = ix == self.selected_letter;
+                                    div()
+                                        .id(("map-letter-opt", ix))
+                                        .h(px(30.))
+                                        .rounded(theme::RADIUS_SM)
+                                        .border_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                                        .cursor_pointer()
+                                        .when(active, |d| d.bg(p.accent).border_color(p.accent).text_color(p.accent_text))
+                                        .when(!active, |d| {
+                                            d.bg(p.card_bg)
+                                                .border_color(p.border)
+                                                .text_color(p.text)
+                                                .hover(|s| s.bg(p.selection).border_color(p.accent))
+                                        })
+                                        .child(format!("{ch}:"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_letter = ix;
+                                            this.letter_picker_open = false;
+                                            cx.notify();
+                                        }))
+                                }))
+                                .into_any_element()
+                        }),
+                )
+        });
 
         v_flex()
             .id("hyperglass-map-drive")
+            .relative()
             .size_full()
             .bg(p.window_bg)
             .text_color(p.text)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, ev: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    window.remove_window();
+                    if this.letter_picker_open {
+                        this.letter_picker_open = false;
+                        cx.notify();
+                    } else {
+                        window.remove_window();
+                    }
+                    return;
+                }
+                if this.letter_picker_open {
+                    if let Some(ch) = ev.keystroke.key.chars().next().filter(|_| ev.keystroke.key.len() == 1 && !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt)
+                        && ch.is_ascii_alphabetic()
+                        && this.select_letter_char(ch, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if ev.keystroke.key == "up" && !this.free_letters.is_empty() {
+                        this.selected_letter = (this.selected_letter + this.free_letters.len() - 1) % this.free_letters.len();
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ev.keystroke.key == "down" && !this.free_letters.is_empty() {
+                        this.selected_letter = (this.selected_letter + 1) % this.free_letters.len();
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ev.keystroke.key == "enter" {
+                        this.letter_picker_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                } else if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt {
+                    this.connect(cx);
+                    cx.stop_propagation();
                 }
             }))
             .child(
@@ -752,33 +900,34 @@ impl Render for MapDriveView {
                     .gap_3()
                     .child(
                         h_flex()
-                            .gap_2p5()
-                            .items_center()
+                            .gap_2()
+                            .items_end()
                             .child(
                                 v_flex()
                                     .gap_1()
                                     .child(div().text_xs().text_color(p.text_secondary).child(t!("Sürücü")))
                                     .child(
                                         h_flex()
-                                            .id("map-letter-cycle")
-                                            .w(px(74.))
+                                            .id("map-letter-picker-btn")
+                                            .w(px(78.))
                                             .h(px(34.))
                                             .px_2p5()
                                             .rounded(theme::RADIUS_SM)
-                                            .bg(p.card_bg)
+                                            .bg(if picker_open { p.selection } else { p.card_bg })
                                             .border_1()
-                                            .border_color(p.border)
+                                            .border_color(if picker_open { p.accent } else { p.border })
                                             .justify_between()
                                             .items_center()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(p.hover))
+                                            .hover(|s| s.bg(p.hover).border_color(p.accent))
                                             .child(div().text_sm().font_weight(FontWeight::BOLD).child(format!("{cur_letter}:")))
-                                            .child(Icon::new(L::ChevronDown).size(px(13.)).text_color(p.text_secondary))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.free_letters.is_empty() {
-                                                    this.selected_letter = (this.selected_letter + 1) % this.free_letters.len();
-                                                    cx.notify();
+                                            .child(Icon::new(if picker_open { L::ChevronUp } else { L::ChevronDown }).size(px(13.)).text_color(p.text_secondary))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.letter_picker_open = !this.letter_picker_open;
+                                                if this.letter_picker_open {
+                                                    window.focus(&this.focus, cx);
                                                 }
+                                                cx.notify();
                                             })),
                                     ),
                             )
@@ -789,6 +938,25 @@ impl Render for MapDriveView {
                                     .gap_1()
                                     .child(div().text_xs().text_color(p.text_secondary).child(t!("Klasör (UNC yolu)")))
                                     .child(crate::text_menu::input(&self.unc_input)),
+                            )
+                            .child(
+                                div()
+                                    .id("map-browse-btn")
+                                    .h(px(34.))
+                                    .px_3()
+                                    .rounded(theme::RADIUS_SM)
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover).border_color(p.accent))
+                                    .child(t!("Gözat…"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.browse_folder(window, cx))),
                             ),
                     )
                     .when(!self.lan_hosts.is_empty(), |d| {
@@ -885,7 +1053,32 @@ impl Render for MapDriveView {
                             .flex_1()
                             .min_h_0()
                             .gap_1p5()
-                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(t!("Bağlı ağ sürücüleri")))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(t!("Bağlı ağ sürücüleri")))
+                                            .child(div().text_xs().text_color(p.text_tertiary).child(format!("({})", self.mapped.len()))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("map-refresh-btn")
+                                            .size(px(22.))
+                                            .rounded(theme::RADIUS_SM)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.hover))
+                                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yenile"), cx))
+                                            .child(Icon::new(L::RotateCw).size(px(12.)).text_color(p.text_secondary))
+                                            .on_click(cx.listener(|this, _, _, cx| this.refresh_drives(cx))),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .id("mapped-list-scroll")
@@ -898,13 +1091,14 @@ impl Render for MapDriveView {
                                     .border_color(p.border)
                                     .p_2()
                                     .child(if self.mapped.is_empty() {
-                                        div().py_6().text_center().text_xs().text_color(p.text_secondary).child(t!("Bağlı ağ sürücüsü yok.")).into_any_element()
+                                        div().py_5().text_center().text_xs().text_color(p.text_secondary).child(t!("Bağlı ağ sürücüsü yok.")).into_any_element()
                                     } else {
                                         v_flex()
                                             .gap_1p5()
                                             .children(self.mapped.iter().enumerate().map(|(i, m)| {
                                                 let l = m.letter;
                                                 let remote = m.remote.clone();
+                                                let open_root = std::path::PathBuf::from(format!("{l}:\\"));
                                                 h_flex()
                                                     .px_2p5()
                                                     .py_1p5()
@@ -920,23 +1114,52 @@ impl Render for MapDriveView {
                                                             .gap_2()
                                                             .min_w_0()
                                                             .items_center()
+                                                            .child(Icon::new(L::Network).size(px(14.)).text_color(p.text_secondary))
                                                             .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(p.accent).child(format!("{l}:")))
                                                             .child(div().text_xs().truncate().child(remote)),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .id(("unmap", i))
-                                                            .px_2p5()
-                                                            .py_1()
-                                                            .rounded(theme::RADIUS_SM)
-                                                            .bg(danger.opacity(0.16))
-                                                            .text_color(danger)
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .cursor_pointer()
-                                                            .hover(move |s| s.bg(danger.opacity(0.28)))
-                                                            .child(t!("Bağlantıyı kes"))
-                                                            .on_click(cx.listener(move |this, _, _, cx| this.disconnect(l, cx))),
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .id(("open-mapped", i))
+                                                                    .size(px(26.))
+                                                                    .rounded(theme::RADIUS_SM)
+                                                                    .bg(p.card_bg)
+                                                                    .border_1()
+                                                                    .border_color(p.border)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| s.bg(p.selection).border_color(p.accent))
+                                                                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Aç"), cx))
+                                                                    .child(Icon::new(L::SquareArrowOutUpRight).size(px(12.)).text_color(p.text_secondary))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let root = open_root.clone();
+                                                                        cx.defer(move |cx| {
+                                                                            crate::open_main_window_in_front_at(Some(rf_core::Location::Path(root)), None, cx);
+                                                                        });
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(("unmap", i))
+                                                                    .px_2p5()
+                                                                    .py_1()
+                                                                    .rounded(theme::RADIUS_SM)
+                                                                    .bg(danger.opacity(0.16))
+                                                                    .text_color(danger)
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| s.bg(danger.opacity(0.28)))
+                                                                    .child(t!("Bağlantıyı kes"))
+                                                                    .on_click(cx.listener(move |this, _, _, cx| this.disconnect(l, cx))),
+                                                            ),
                                                     )
                                             }))
                                             .into_any_element()
@@ -998,5 +1221,6 @@ impl Render for MapDriveView {
                             .child(if self.busy { t!("Bağlanıyor…") } else { t!("Bağlan") }),
                     ),
             )
+            .children(letter_popover)
     }
 }

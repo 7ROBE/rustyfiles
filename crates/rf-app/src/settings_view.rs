@@ -7203,6 +7203,26 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Çift tıklamak ya da Enter arşivi açmak yerine hemen çıkarır, Çıkar'a tıklamak gibi")),
         sw("extract-on-open", p, s.extract_on_open, |s, v| s.extract_on_open = v),
     ));
+    {
+        use crate::settings::IsoOpenAction as I;
+        v.push(card(
+            p,
+            L::Disc3,
+            t!("Disk görüntüsünü çift tıklayınca"),
+            Some(t!("ISO, IMG, VHD ve VHDX dosyalarına çift tıklandığında sanal sürücü olarak bağlanır, arşiv gibi açılır ya da varsayılan uygulamaya gönderilir.")),
+            dropdown(
+                "iso-open-action",
+                p,
+                s.iso_open_action,
+                vec![
+                    (I::Mount, t!("Sanal sürücü olarak bağla").to_string()),
+                    (I::Browse, t!("Arşiv gibi gözat").to_string()),
+                    (I::DefaultApp, t!("Varsayılan uygulama ile aç").to_string()),
+                ],
+                |s, v| s.iso_open_action = v,
+            ),
+        ));
+    }
     v.push(card(
         p,
         L::Lock,

@@ -4211,13 +4211,16 @@ impl Workspace {
         self.active_tab().read(cx).preview_target()
     }
 
-    fn pane_content(&self, _p: &Palette, _cx: &Context<Self>) -> AnyElement {
+    fn pane_content(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if matches!(self.active_tab().read(cx).location(), Location::ThisPc) {
+            return self.render_this_pc_details_pane(p, cx);
+        }
         #[cfg(windows)]
-        if let Some(panel) = self.cloud_preview.as_ref().and_then(|pv| pv.placeholder(_p, _cx)) {
+        if let Some(panel) = self.cloud_preview.as_ref().and_then(|pv| pv.placeholder(p, cx)) {
             return panel;
         }
         #[cfg(windows)]
-        if let Some(panel) = self.device_preview.as_ref().and_then(|pv| pv.placeholder(_p)) {
+        if let Some(panel) = self.device_preview.as_ref().and_then(|pv| pv.placeholder(p)) {
             return panel;
         }
         self.preview.clone().into_any_element()
@@ -4429,6 +4432,8 @@ impl Workspace {
             FolderEvent::Picked(paths) => crate::picker::picked(this, paths.clone(), window, cx),
             FolderEvent::PickerText(text) => crate::picker::pasted_text(this, text, window, cx),
             FolderEvent::SidebarMenu(path) => this.sidebar_menu(path.clone(), window, cx),
+            FolderEvent::MountDiscImage(path) => this.mount_disc_image(path.clone(), window, cx),
+            FolderEvent::UnmountDiscImage(path) => this.unmount_disc_image(path.clone(), window, cx),
             FolderEvent::NetworkMenu => this.network_menu(window, cx),
             #[cfg(target_os = "linux")]
             FolderEvent::ConnectNetwork(uri, open) => {
@@ -9751,12 +9756,31 @@ impl Workspace {
         if matches!(self.active_tab().read(cx).location(), Location::RecycleBin) {
             return self.render_bin_commandbar(p, window, cx);
         }
+        // Explorer-style This PC command bar: contextual drive actions, Map network drive, Sort, View, More, and Details toggle.
+        if matches!(self.active_tab().read(cx).location(), Location::ThisPc) {
+            return self.render_this_pc_commandbar(p, window, cx);
+        }
 
         let tab = self.active_tab().read(cx);
         let in_folder = tab.location().path().is_some();
         // only the count is wanted here: selection_summary walks every selected entry (100,000 after Ctrl+A) on every frame
         let sel = tab.selected.len();
         let has_sel = sel > 0 && tab.location().cloud_address().is_none();
+        // Contextual Mount button (like Explorer's "Mount"): show automatically whenever a single
+        // .iso / .img / .vhd / .vhdx disc image file is selected (O(1) name check, zero disk I/O).
+        #[cfg(windows)]
+        let disc_sel_path: Option<PathBuf> = (has_sel && sel == 1 && in_folder)
+            .then(|| {
+                let ei = *tab.selected.iter().next()?;
+                let e = tab.entries.get(ei as usize)?;
+                (!e.is_dir() && rf_win::disc_mount::is_disc_image_name(e.name.as_ref()))
+                    .then(|| tab.path_of(ei))
+                    .flatten()
+                    .filter(|p| crate::archive_view::split_inside(p).is_none())
+            })
+            .flatten();
+        #[cfg(not(windows))]
+        let disc_sel_path: Option<PathBuf> = None;
         // inside an archive opened like a folder the Extract button stands on the bar even when it is not turned on, and extracts that
         // archive whatever is selected in it: a ZIP opened by a double click had no way out but the right click on the file outside it
         let in_archive = tab.location().path().is_some_and(|p| crate::archive_view::open_archive_by_name(p).is_some());
@@ -10119,6 +10143,28 @@ impl Workspace {
             }
         }
         let left_group: Vec<AnyElement> = crate::toolbar_layout::tidy(slots).into_iter().map(|el| el.unwrap_or_else(|| sep().into_any_element())).collect();
+        let mount_disc_button = disc_sel_path.map(|disc_path| {
+            let tip = t!("Bağla");
+            h_flex()
+                .id("cb-mount-disc")
+                .role(Role::Button)
+                .aria_label(accessible_name(tip))
+                .h(px(theme::command_button_px()))
+                .px_2p5()
+                .gap_1p5()
+                .flex_shrink_0()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .text_sm()
+                .text_color(p.text)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .active(|s| s.bg(p.pressed))
+                .tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(tip, cx), cx))
+                .child(Icon::new(L::Disc3).size(icon_px).text_color(p.accent))
+                .child(div().whitespace_nowrap().child(tip))
+                .on_click(cx.listener(move |this, _, window, cx| this.mount_disc_image(disc_path.clone(), window, cx)))
+        });
         let moved_right: Vec<AnyElement> = crate::toolbar_layout::tidy(slots_right).into_iter().map(|el| el.unwrap_or_else(|| sep().into_any_element())).collect();
         let menu_name = crate::i18n::tx("Özel komutlar", "Custom commands");
         let bar_border = self.bar_border(p, windows_theme);
@@ -10167,6 +10213,7 @@ impl Workspace {
             })
             // the left group, in the order the user put it (Settings > Appearance > Toolbar buttons; issues 373, 248), with their lines
             .children(left_group)
+            .children(mount_disc_button)
             .children(measure_all)
             .children((!inline_commands.is_empty() || !menu_commands.is_empty()).then(sep))
             .when(!inline_commands.is_empty(), |d| {
@@ -10401,6 +10448,1029 @@ impl Workspace {
                         this.active_tab().clone().update(cx, |v, cx| v.bin_view(cx)).update(cx, |v, cx| v.open_settings(window, cx));
                     })),
             )
+            .into_any_element()
+    }
+
+    /// Mounts an `.iso` / `.img` / `.vhd` / `.vhdx` image natively via `rf_win::disc_mount` off the UI thread,
+    /// refreshes Places, and opens the newly mounted drive root in the active tab.
+    fn mount_disc_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let places = self.places.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let target = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { rf_win::disc_mount::mount_disc_image(&target) })
+                    .await;
+                let _ = this.update_in(cx, |ws, window, cx| {
+                    places.update(cx, |pl, cx| pl.refresh(cx));
+                    match res {
+                        Ok(Some(root)) => {
+                            ws.navigate(Location::Path(root), window, cx);
+                        }
+                        Ok(None) => {
+                            log::info!("disc_mount: mounted {} (no new drive letter reported)", path.display());
+                        }
+                        Err(e) => {
+                            log::warn!("disc_mount: mount {} failed: {e:#}", path.display());
+                            crate::prompt::show(
+                                t!("Disk görüntüsü bağlanamadı"),
+                                Some(e.to_string()),
+                                None,
+                                vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        let _ = (path, window, cx);
+    }
+
+    /// Detaches/unmounts a `.iso` / `.img` / `.vhd` / `.vhdx` image natively via `rf_win::disc_mount`.
+    fn unmount_disc_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let places = self.places.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                let target = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { rf_win::disc_mount::unmount_disc_image(&target) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    places.update(cx, |pl, cx| pl.refresh(cx));
+                    if let Err(e) = res {
+                        log::warn!("disc_mount: unmount {} failed: {e:#}", path.display());
+                        crate::prompt::show(
+                            t!("Disk görüntüsü bağlantısı kaldırılamadı"),
+                            Some(e.to_string()),
+                            None,
+                            vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        let _ = (path, window, cx);
+    }
+
+    /// Prompts for a new drive volume label (`SetVolumeLabelW` / `set_mapped_label`) off the UI thread.
+    fn rename_drive_prompt(&mut self, drive: rf_win::drives::Drive, window: &mut Window, cx: &mut Context<Self>) {
+        let places = self.places.clone();
+        let cur = drive.label.clone();
+        let root = drive.root.clone();
+        let letter = drive.letter;
+        let is_net = drive.kind == rf_win::DriveKind::Network;
+        crate::prompt::show(
+            t!("Sürücüyü yeniden adlandır"),
+            Some(t!("Yeni sürücü etiketi (boş bırakılırsa varsayılan ad kullanılır).").to_string()),
+            Some((cur.clone(), format!("{}:", letter))),
+            vec![
+                crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, window, cx| {
+                    let label = text.unwrap_or_default().trim().to_string();
+                    let places = places.clone();
+                    let root = root.clone();
+                    let win = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        let res: anyhow::Result<()> = cx
+                            .background_executor()
+                            .spawn(async move {
+                                if is_net {
+                                    #[cfg(windows)]
+                                    if let Some(m) = rf_win::drive_tools::list_mapped_drives()
+                                        .into_iter()
+                                        .find(|m| m.letter.eq_ignore_ascii_case(&letter))
+                                    {
+                                        rf_win::drives::set_mapped_label(&m.remote, &label)?;
+                                        return Ok(());
+                                    }
+                                    anyhow::bail!("Mapped network share not found for {letter}:");
+                                } else {
+                                    rf_win::volume::set_label(&root, &label)?;
+                                    Ok(())
+                                }
+                            })
+                            .await;
+                        let _ = win.update(cx, |_, window, cx| {
+                            places.update(cx, |pl, cx| pl.refresh(cx));
+                            if let Err(e) = res {
+                                crate::prompt::show(
+                                    t!("Sürücü adı değiştirilemedi"),
+                                    Some(e.to_string()),
+                                    None,
+                                    vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .detach();
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    /// Disconnects a mapped network drive by letter off the UI thread and refreshes Places.
+    fn disconnect_network_drive_letter(&mut self, letter: char, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            let places = self.places.clone();
+            let tab = self.active_tab().clone();
+            cx.spawn_in(window, async move |_, cx| {
+                let _ = cx.update(|_, cx| release_drive(letter, cx));
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { rf_win::drive_tools::disconnect_network_drive(letter, false) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    places.update(cx, |pl, cx| pl.refresh(cx));
+                    let _ = tab.update(cx, |v, cx| v.clear_this_pc_selection(cx));
+                    if let Err(e) = res {
+                        crate::prompt::show(
+                            t!("Bağlantıyı kes"),
+                            Some(e.to_string()),
+                            None,
+                            vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        let _ = (letter, window, cx);
+    }
+
+    /// Windows 11 File Explorer-style command bar for `Location::ThisPc`:
+    /// contextual actions for the selected drive (`Open`, `Copy`, `Rename`, `Properties`, `Format…`, `Eject`, `Disconnect`, `Disk usage`),
+    /// `Map network drive`, `Sort ▾`, `View ▾`, `⋯`, `Customize`, and right-side `Details` pane toggle.
+    fn render_this_pc_commandbar(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        use crate::folder_view::ThisPcSort;
+
+        let windows_theme = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
+        let icon_px = px(crate::toolbar_layout::icon_px(cx.global::<crate::settings::Settings>().toolbar_icon_size));
+        #[cfg(windows)]
+        let windows_icons = windows_theme || cx.global::<crate::settings::Settings>().toolbar_windows_icons;
+        let accent_icons = cx.global::<crate::settings::Settings>().toolbar_accent_icons;
+        let toolbar_icon = |icon: L| {
+            #[cfg(target_os = "windows")]
+            if windows_icons {
+                if let Some(glyph) = crate::icons::windows_theme_icon_glyph(icon) {
+                    return crate::icons::windows_theme_glyph(glyph, icon_px);
+                }
+            }
+            Icon::new(icon).size(icon_px).into_any_element()
+        };
+
+        let tab_entity = self.active_tab().clone();
+        let tab = tab_entity.read(cx);
+        let sel_drive = tab.selected_this_pc_drive(cx);
+        let sel_path = tab.this_pc_selected_path();
+        let customize_open = tab.is_this_pc_customize_open();
+        let (sort_key, sort_asc) = tab.this_pc_sort();
+        let has_sel = sel_path.is_some();
+        let can_rename = sel_drive.is_some();
+        let preview_open = self.preview_open && !self.preview_no_room;
+
+        let can_format = sel_drive.as_ref().is_some_and(|d| {
+            matches!(d.kind, rf_win::DriveKind::Fixed | rf_win::DriveKind::Removable)
+                && !rf_win::drive_tools::is_protected_drive_letter(d.letter, rf_win::drive_tools::system_drive_letter())
+        });
+        let can_eject = sel_drive.as_ref().is_some_and(|d| {
+            matches!(d.kind, rf_win::DriveKind::Removable | rf_win::DriveKind::Optical)
+                || (d.kind == rf_win::DriveKind::Fixed && d.external)
+        });
+        let can_disconnect = sel_drive.as_ref().is_some_and(|d| d.kind == rf_win::DriveKind::Network);
+        let can_usage = sel_drive.as_ref().is_some_and(|d| {
+            matches!(d.kind, rf_win::DriveKind::Fixed | rf_win::DriveKind::Removable | rf_win::DriveKind::RamDisk)
+        });
+
+        let sep = || div().w(px(1.)).h(px(20.)).mx_1().flex_shrink_0().bg(p.divider);
+        let cmd = |id: &'static str, icon: L, label: &'static str, show_label: bool, enabled: bool| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(accessible_name(label))
+                .h(px(theme::command_button_px()))
+                .when(show_label, |d| d.px_2().gap_1p5().text_sm())
+                .when(!show_label, |d| d.w(px(34.)).justify_center())
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .text_color(if enabled { p.text } else { p.text_tertiary })
+                .tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(label, cx), cx))
+                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)))
+                .child(div().flex().when(accent_icons && enabled, |d| d.text_color(p.accent)).child(toolbar_icon(icon)))
+                .when(show_label, |d| d.child(div().whitespace_nowrap().child(label)))
+        };
+
+        let bar_border = self.bar_border(p, windows_theme);
+        let bookmarks_above = self.picker.is_none() && cx.global::<crate::settings::Settings>().bookmarks_bar;
+        let accent_bar = cx.global::<crate::settings::Settings>().accent_commandbar;
+
+        let sel_path_open = sel_path.clone();
+        let sel_path_copy = sel_path.clone();
+        let sel_path_props = sel_path.clone();
+        let sel_drive_rename = sel_drive.clone();
+        let sel_drive_fmt = sel_drive.clone();
+        let sel_drive_eject = sel_drive.clone();
+        let sel_drive_disc = sel_drive.clone();
+        let sel_drive_usage = sel_drive.clone();
+
+        let sort_spot = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let sort_rep = sort_spot.clone();
+        let view_spot = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let view_rep = view_spot.clone();
+        let more_spot = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let more_rep = more_spot.clone();
+
+        let tab_for_sort = tab_entity.downgrade();
+        let tab_for_view = tab_entity.downgrade();
+        let ws_weak = cx.entity().downgrade();
+        let drives_list = cx.global::<crate::settings::Settings>().this_pc_drives_list;
+        let split_drives = cx.global::<crate::settings::Settings>().this_pc_split_drives;
+        let is_disks_only = {
+            let h = &cx.global::<crate::settings::Settings>().this_pc_hidden;
+            let shown = |k: &str| !h.iter().any(|x| x == k);
+            !shown("folders") && !shown("devices") && !shown("network_locations") && shown("drives_local") && shown("drives_removable") && shown("drives_network")
+        };
+
+        let toggles = p.toggle_colors(if accent_icons { p.accent } else { p.text });
+        let details_btn = rf_ui::toggle::labelled(
+            toggles
+                .button(
+                    "tp-details-toggle",
+                    t!("Ayrıntılar"),
+                    preview_open,
+                    true,
+                    Some(toolbar_icon(L::PanelRight)),
+                    cx.listener(|this, _, _, cx| this.toggle_preview(cx)),
+                )
+                .h(px(theme::command_button_px()))
+                .tooltip(|_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(t!("Ayrıntılar"), cx), cx)),
+            t!("Ayrıntılar"),
+            p.text,
+            window.rem_size(),
+        );
+
+        h_flex()
+            .h(px(theme::command_bar_h(windows_theme)))
+            .when(windows_theme, |d| d.bg(p.toolbar_bg))
+            .when(accent_bar, |d| d.bg(theme::wash(if windows_theme { p.toolbar_bg } else { gpui::transparent_black() }, p.accent, theme::accent_wash_amount(p))))
+            .when(windows_theme, |d| d.px_1())
+            .when(!windows_theme, |d| d.px_2())
+            .gap_0p5()
+            .items_center()
+            .when(windows_theme && !bookmarks_above, |d| d.border_t_1())
+            .border_b_1()
+            .border_color(bar_border)
+            .when(has_sel, |bar| {
+                bar.child(
+                    cmd("tp-open", L::FolderOpen, t!("Aç"), true, true)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(p) = sel_path_open.clone() {
+                                this.navigate(Location::Path(p), window, cx);
+                            }
+                        })),
+                )
+            })
+            .child(
+                cmd("tp-copy", L::Copy, t!("Yolu kopyala"), false, has_sel)
+                    .when(has_sel, |b| {
+                        b.on_click(move |_, _, cx| {
+                            if let Some(p) = sel_path_copy.clone() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(p.display().to_string()));
+                            }
+                        })
+                    }),
+            )
+            .child(
+                cmd("tp-rename", L::TextCursorInput, t!("Yeniden adlandır"), false, can_rename)
+                    .when(can_rename, |b| {
+                        b.on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(d) = sel_drive_rename.clone() {
+                                this.rename_drive_prompt(d, window, cx);
+                            }
+                        }))
+                    }),
+            )
+            .child(
+                cmd("tp-props", L::Wrench, t!("Özellikler"), true, true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = sel_path_props.clone() {
+                            crate::properties_view::open(vec![p], this.images.clone(), cx);
+                        } else if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_winver) {
+                            crate::sys_dialogs::open_about(cx);
+                        } else {
+                            rf_win::sta::run(|_| {
+                                let _ = rf_win::shell::open(Path::new("ms-settings:about"));
+                            });
+                        }
+                    })),
+            )
+            .when(can_format, |bar| {
+                bar.child(
+                    cmd("tp-format", L::HardDrive, t!("Biçimlendir…"), true, true)
+                        .on_click(move |_, _, cx| {
+                            if let Some(d) = sel_drive_fmt.as_ref() {
+                                #[cfg(windows)]
+                                crate::drive_dialogs::open_format(d.letter, cx);
+                            }
+                        }),
+                )
+            })
+            .when(can_eject, |bar| {
+                bar.child(
+                    cmd("tp-eject", L::Eject, t!("Güvenle çıkar"), true, true)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(d) = sel_drive_eject.as_ref() {
+                                this.eject_drive(d.letter, window, cx);
+                            }
+                        })),
+                )
+            })
+            .when(can_disconnect, |bar| {
+                bar.child(
+                    cmd("tp-disconnect", L::Eject, t!("Ağ bağlantısını kes"), true, true)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(d) = sel_drive_disc.as_ref() {
+                                this.disconnect_network_drive_letter(d.letter, window, cx);
+                            }
+                        })),
+                )
+            })
+            .when(can_usage, |bar| {
+                bar.child(
+                    cmd("tp-usage", L::ChartPie, t!("Disk kullanımını göster"), false, true)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(d) = sel_drive_usage.as_ref() {
+                                this.open_tab_beside(Location::DiskUsage(d.root.clone()), None, true, window, cx);
+                            }
+                        })),
+                )
+            })
+            .child(sep())
+            .child(
+                cmd("tp-map", L::Network, t!("Ağ sürücüsüne bağlan"), true, true)
+                    .on_click(|_, w, cx| {
+                        #[cfg(windows)]
+                        if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_drive_dialogs) {
+                            crate::drive_dialogs::open_map_drive(cx);
+                            return;
+                        }
+                        let owner = Self::hwnd(w).unwrap_or(0);
+                        std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+                    }),
+            )
+            .child(sep())
+            .child(
+                h_flex()
+                    .id("tp-sort-btn")
+                    .relative()
+                    .h(px(theme::command_button_px()))
+                    .px_2()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .text_sm()
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .active(|s| s.bg(p.pressed))
+                    .child(toolbar_icon(L::ArrowUpDown))
+                    .child(div().whitespace_nowrap().child(t!("Sırala")))
+                    .child(Icon::new(L::ChevronDown).size(px(13.)).text_color(p.text_secondary))
+                    .child(canvas(move |b, _, _| sort_rep.set(b), |_, _, _, _| ()).absolute().inset_0())
+                    .on_click(move |_, window, cx| {
+                        let tab_w = tab_for_sort.clone();
+                        let mk = |label: &'static str, key: ThisPcSort| {
+                            let tab_w = tab_w.clone();
+                            Item::action(label, MenuIcon::None, move |_, cx| {
+                                let _ = tab_w.update(cx, |v, cx| v.set_this_pc_sort(key, sort_asc, cx));
+                            })
+                            .checked(sort_key == key)
+                        };
+                        let tab_a = tab_for_sort.clone();
+                        let tab_d = tab_for_sort.clone();
+                        let items = vec![
+                            mk(t!("Sürücü harfine göre"), ThisPcSort::Letter),
+                            mk(t!("Türe göre"), ThisPcSort::Type),
+                            mk(t!("Toplam boyuta göre"), ThisPcSort::TotalSize),
+                            mk(t!("Boş alana göre"), ThisPcSort::FreeSpace),
+                            mk(t!("Doluluğa göre"), ThisPcSort::UsedPercent),
+                            Item::Separator,
+                            Item::action(t!("Artan"), MenuIcon::None, move |_, cx| {
+                                let _ = tab_a.update(cx, |v, cx| v.set_this_pc_sort(sort_key, true, cx));
+                            })
+                            .checked(sort_asc),
+                            Item::action(t!("Azalan"), MenuIcon::None, move |_, cx| {
+                                let _ = tab_d.update(cx, |v, cx| v.set_this_pc_sort(sort_key, false, cx));
+                            })
+                            .checked(!sort_asc),
+                        ];
+                        let pos = bar_menu_pos(sort_spot.get(), windows_theme);
+                        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("tp-view-btn")
+                    .relative()
+                    .h(px(theme::command_button_px()))
+                    .px_2()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .text_sm()
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .active(|s| s.bg(p.pressed))
+                    .child(toolbar_icon(L::LayoutGrid))
+                    .child(div().whitespace_nowrap().child(t!("Görünüm")))
+                    .child(Icon::new(L::ChevronDown).size(px(13.)).text_color(p.text_secondary))
+                    .child(canvas(move |b, _, _| view_rep.set(b), |_, _, _, _| ()).absolute().inset_0())
+                    .on_click(move |_, window, cx| {
+                        let tab_w = tab_for_view.clone();
+                        let items = vec![
+                            Item::action(t!("Döşemeler"), MenuIcon::Lucide(L::LayoutGrid), |_, cx| {
+                                crate::settings::update(cx, |s| s.this_pc_drives_list = false);
+                            })
+                            .checked(!drives_list),
+                            Item::action(t!("Liste görünümü"), MenuIcon::Lucide(L::List), |_, cx| {
+                                crate::settings::update(cx, |s| s.this_pc_drives_list = true);
+                            })
+                            .checked(drives_list),
+                            Item::Separator,
+                            Item::action(t!("Yalnızca diskler"), MenuIcon::Lucide(L::HardDrive), |_, cx| {
+                                crate::settings::update(cx, |s| {
+                                    s.this_pc_hidden = vec!["folders".into(), "devices".into(), "network_locations".into()];
+                                });
+                            })
+                            .checked(is_disks_only),
+                            Item::action(t!("Gruplara ayır"), MenuIcon::Lucide(L::ListTree), move |_, cx| {
+                                crate::settings::update(cx, |s| s.this_pc_split_drives = !split_drives);
+                            })
+                            .checked(split_drives),
+                            Item::Separator,
+                            Item::action(t!("Özelleştir"), MenuIcon::Lucide(L::SlidersHorizontal), move |_, cx| {
+                                let _ = tab_w.update(cx, |v, cx| v.toggle_this_pc_customize(cx));
+                            })
+                            .checked(customize_open),
+                        ];
+                        let pos = bar_menu_pos(view_spot.get(), windows_theme);
+                        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("tp-more-btn")
+                    .relative()
+                    .h(px(theme::command_button_px()))
+                    .px_2()
+                    .flex_shrink_0()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .text_sm()
+                    .text_color(p.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .active(|s| s.bg(p.pressed))
+                    .tooltip(|_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::label(t!("Diğer"), cx), cx))
+                    .child(toolbar_icon(L::Ellipsis))
+                    .child(canvas(move |b, _, _| more_rep.set(b), |_, _, _, _| ()).absolute().inset_0())
+                    .on_click(move |_, window, cx| {
+                        let ws_w = ws_weak.clone();
+                        let items = vec![
+                            Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), |w, cx| {
+                                #[cfg(windows)]
+                                if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_drive_dialogs) {
+                                    crate::drive_dialogs::open_map_drive(cx);
+                                    return;
+                                }
+                                let owner = Self::hwnd(w).unwrap_or(0);
+                                std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+                            }),
+                            Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::Eject), |w, cx| {
+                                #[cfg(windows)]
+                                if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_drive_dialogs) {
+                                    crate::drive_dialogs::open_map_drive(cx);
+                                    return;
+                                }
+                                let owner = Self::hwnd(w).unwrap_or(0);
+                                std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
+                            }),
+                            Item::Separator,
+                            Item::action(t!("Disk Yönetimi"), MenuIcon::Lucide(L::HardDrive), |_, _| {
+                                rf_win::sta::run(|_| {
+                                    let _ = rf_win::shell::open(Path::new("diskmgmt.msc"));
+                                });
+                            }),
+                            Item::action(t!("Bilgisayar Yönetimi"), MenuIcon::Lucide(L::Wrench), |_, _| {
+                                rf_win::sta::run(|_| {
+                                    let _ = rf_win::shell::open(Path::new("compmgmt.msc"));
+                                });
+                            }),
+                            Item::action(t!("Sistem özellikleri"), MenuIcon::Lucide(L::Info), |_, cx| {
+                                if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_winver) {
+                                    crate::sys_dialogs::open_about(cx);
+                                } else {
+                                    rf_win::sta::run(|_| {
+                                        let _ = rf_win::shell::open(Path::new("ms-settings:about"));
+                                    });
+                                }
+                            }),
+                            Item::Separator,
+                            Item::action(t!("Yenile"), MenuIcon::Lucide(L::RotateCw), move |_, cx| {
+                                let _ = ws_w.update(cx, |ws, cx| ws.places.update(cx, |pl, cx| pl.refresh(cx)));
+                            }),
+                        ];
+                        let pos = bar_menu_pos(more_spot.get(), windows_theme);
+                        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
+                    }),
+            )
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .id("tp-customize-btn")
+                    .h(px(theme::command_button_px()))
+                    .px_2p5()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(customize_open, |d| d.bg(p.selection).text_color(p.accent).font_weight(FontWeight::MEDIUM))
+                    .when(!customize_open, |d| d.text_color(p.text).hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)))
+                    .child(Icon::new(L::SlidersHorizontal).size(px(14.)).text_color(if customize_open { p.accent } else { p.text_secondary }))
+                    .child(div().whitespace_nowrap().child(t!("Özelleştir")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_tab().clone().update(cx, |v, cx| v.toggle_this_pc_customize(cx));
+                    })),
+            )
+            .child(sep())
+            .child(details_btn)
+            .into_any_element()
+    }
+
+    /// Windows 11 File Explorer-style right-side Details Pane for `Location::ThisPc`:
+    /// shows `This PC (N items)` + storage overview when nothing is selected, or full selected-drive
+    /// metadata (Type, Space used %, Space free, Total size, File system, Network path) + quick actions.
+    fn render_this_pc_details_pane(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let tab = self.active_tab().read(cx);
+        let item_count = tab.this_pc_item_count(cx);
+        let sel_drive = tab.selected_this_pc_drive(cx);
+        let sel_path = tab.this_pc_selected_path();
+        let all_drives = self.places.read(cx).drives.clone();
+
+        let header = h_flex()
+            .px_4()
+            .py_3()
+            .justify_between()
+            .items_center()
+            .border_b_1()
+            .border_color(p.divider)
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Ayrıntılar")))
+            .child(
+                div()
+                    .id("tp-details-close")
+                    .size(px(24.))
+                    .rounded(theme::RADIUS_SM)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
+            );
+
+        let kv_row = |label: &'static str, value: String| {
+            h_flex()
+                .w_full()
+                .justify_between()
+                .gap_3()
+                .py_1()
+                .items_start()
+                .child(div().text_xs().text_color(p.text_secondary).flex_shrink_0().child(label))
+                .child(div().text_xs().text_color(p.text).font_weight(FontWeight::MEDIUM).text_right().min_w_0().truncate().child(value))
+        };
+
+        let body: AnyElement = if let Some(d) = sel_drive {
+            let root = d.root.clone();
+            let shell_icon = self.images.update(cx, |images, cx| images.shell_icon_ui(&root.to_string_lossy(), 64, cx));
+            let drive_title = crate::places::drive_name(&d);
+            let frac = d.used_fraction();
+            let pct = (frac * 100.).round() as u32;
+            let used = d.total.saturating_sub(d.free);
+            let bar_color = if frac > 0.9 { p.danger } else { p.accent };
+            let type_label = match d.kind {
+                rf_win::DriveKind::Fixed => t!("Yerel Disk"),
+                rf_win::DriveKind::Removable => t!("USB Sürücü"),
+                rf_win::DriveKind::Network => t!("Ağ Sürücüsü"),
+                rf_win::DriveKind::Optical => t!("DVD Sürücü"),
+                rf_win::DriveKind::RamDisk => "RAM Disk",
+                rf_win::DriveKind::Unknown => t!("Bilinmiyor"),
+            };
+            let net_path: Option<String> = if d.kind == rf_win::DriveKind::Network {
+                rf_win::drives::remembered_mappings()
+                    .into_iter()
+                    .find(|(l, _)| l.eq_ignore_ascii_case(&d.letter))
+                    .map(|(_, r)| r)
+            } else {
+                None
+            };
+            let can_format = matches!(d.kind, rf_win::DriveKind::Fixed | rf_win::DriveKind::Removable)
+                && !rf_win::drive_tools::is_protected_drive_letter(d.letter, rf_win::drive_tools::system_drive_letter());
+            let can_eject = matches!(d.kind, rf_win::DriveKind::Removable | rf_win::DriveKind::Optical)
+                || (d.kind == rf_win::DriveKind::Fixed && d.external);
+            let can_disconnect = d.kind == rf_win::DriveKind::Network;
+            let can_usage = matches!(d.kind, rf_win::DriveKind::Fixed | rf_win::DriveKind::Removable | rf_win::DriveKind::RamDisk);
+
+            let root_open = root.clone();
+            let root_props = root.clone();
+            let root_usage = root.clone();
+            let d_rename = d.clone();
+            let letter = d.letter;
+
+            let action_btn = |id: &'static str, ic: L, label: &'static str, primary: bool| {
+                h_flex()
+                    .id(id)
+                    .h(px(30.))
+                    .px_3()
+                    .gap_1p5()
+                    .rounded(theme::RADIUS_SM)
+                    .border_1()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .when(primary, |b| b.bg(p.accent).border_color(p.accent).text_color(p.accent_text).hover(|s| p.dialog_primary_hover(s)))
+                    .when(!primary, |b| b.bg(p.tile_bg).border_color(p.border).text_color(p.text).hover(|s| s.bg(p.hover).border_color(p.accent)))
+                    .child(Icon::new(ic).size(px(13.)).text_color(if primary { p.accent_text } else { p.text_secondary }))
+                    .child(label)
+            };
+
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .pt_2()
+                        .child(
+                            div()
+                                .size(px(64.))
+                                .rounded(theme::RADIUS)
+                                .bg(p.tile_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if let Some(pic) = shell_icon {
+                                    img(pic).size(px(46.)).object_fit(ObjectFit::Contain).into_any_element()
+                                } else {
+                                    Icon::new(crate::places::drive_icon(&d)).size(px(36.)).text_color(p.accent).into_any_element()
+                                }),
+                        )
+                        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).text_center().child(drive_title)),
+                )
+                .when(d.total > 0, |v| {
+                    v.child(
+                        v_flex()
+                            .gap_1p5()
+                            .p_3()
+                            .rounded(theme::RADIUS)
+                            .bg(p.tile_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().text_color(p.text_secondary).child(t!("Kullanılan alan")))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("{pct}%"))),
+                            )
+                            .child(
+                                div()
+                                    .h(px(7.))
+                                    .w_full()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(p.pressed)
+                                    .child(div().h_full().rounded_full().bg(bar_color).w(relative(frac))),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(format!("{} {}", rf_core::format::size(d.free), t!("boş")))
+                                    .child(rf_core::format::size(d.total)),
+                            ),
+                    )
+                })
+                .child(div().h(px(1.)).bg(p.divider))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text).pb_1().child(t!("Ayrıntılar")))
+                        .child(kv_row(t!("Tür"), type_label.to_string()))
+                        .when(d.total > 0, |v| {
+                            v.child(kv_row(t!("Kullanılan alan"), format!("{pct}% ({})", rf_core::format::size(used))))
+                                .child(kv_row(t!("Boş alan"), rf_core::format::size(d.free)))
+                                .child(kv_row(t!("Toplam boyut"), rf_core::format::size(d.total)))
+                        })
+                        .when(!d.fs.is_empty(), |v| v.child(kv_row(t!("Dosya sistemi"), d.fs.clone())))
+                        .child(kv_row(t!("Sürücü harfi"), format!("{letter}:\\")))
+                        .when_some(net_path, |v, np| v.child(kv_row(t!("Ağ yolu"), np))),
+                )
+                .child(div().h(px(1.)).bg(p.divider))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    action_btn("tpd-open", L::FolderOpen, t!("Aç"), true)
+                                        .flex_1()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.navigate(Location::Path(root_open.clone()), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    action_btn("tpd-props", L::Wrench, t!("Özellikler"), false)
+                                        .flex_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            crate::properties_view::open(vec![root_props.clone()], this.images.clone(), cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    action_btn("tpd-rename", L::TextCursorInput, t!("Yeniden adlandır"), false)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.rename_drive_prompt(d_rename.clone(), window, cx);
+                                        })),
+                                )
+                                .when(can_usage, |r| {
+                                    r.child(
+                                        action_btn("tpd-usage", L::ChartPie, t!("Disk kullanımını göster"), false)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_tab_beside(Location::DiskUsage(root_usage.clone()), None, true, window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(can_format, |r| {
+                                    r.child(
+                                        action_btn("tpd-format", L::HardDrive, t!("Biçimlendir…"), false)
+                                            .on_click(move |_, _, cx| {
+                                                #[cfg(windows)]
+                                                crate::drive_dialogs::open_format(letter, cx);
+                                            }),
+                                    )
+                                })
+                                .when(can_eject, |r| {
+                                    r.child(
+                                        action_btn("tpd-eject", L::Eject, t!("Güvenle çıkar"), false)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.eject_drive(letter, window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(can_disconnect, |r| {
+                                    r.child(
+                                        action_btn("tpd-disconnect", L::Eject, t!("Ağ bağlantısını kes"), false)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.disconnect_network_drive_letter(letter, window, cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .into_any_element()
+        } else if let Some(path) = sel_path {
+            let name = rf_core::history::display_name(&path);
+            let p_open = path.clone();
+            let p_props = path.clone();
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .pt_3()
+                        .child(Icon::new(L::Folder).size(px(48.)).text_color(p.accent))
+                        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).text_center().child(name))
+                        .child(div().text_xs().text_color(p.text_secondary).text_center().child(path.display().to_string())),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("tpd-folder-open")
+                                .flex_1()
+                                .h(px(30.))
+                                .rounded(theme::RADIUS_SM)
+                                .bg(p.accent)
+                                .text_color(p.accent_text)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .child(t!("Aç"))
+                                .on_click(cx.listener(move |this, _, window, cx| this.navigate(Location::Path(p_open.clone()), window, cx))),
+                        )
+                        .child(
+                            div()
+                                .id("tpd-folder-props")
+                                .flex_1()
+                                .h(px(30.))
+                                .rounded(theme::RADIUS_SM)
+                                .bg(p.tile_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .child(t!("Özellikler"))
+                                .on_click(cx.listener(move |this, _, _, cx| crate::properties_view::open(vec![p_props.clone()], this.images.clone(), cx))),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let local_drives: Vec<&rf_win::drives::Drive> = all_drives.iter().filter(|d| d.kind == rf_win::DriveKind::Fixed && d.total > 0).collect();
+            let total_cap: u64 = local_drives.iter().map(|d| d.total).sum();
+            let total_free: u64 = local_drives.iter().map(|d| d.free).sum();
+            let total_used = total_cap.saturating_sub(total_free);
+            let frac = if total_cap == 0 { 0.0 } else { total_used as f32 / total_cap as f32 };
+            let pct = (frac * 100.).round() as u32;
+            let net_cnt = all_drives.iter().filter(|d| d.kind == rf_win::DriveKind::Network).count();
+
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .p_4()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_2()
+                        .pt_4()
+                        .child(
+                            div()
+                                .size(px(64.))
+                                .rounded(theme::RADIUS)
+                                .bg(p.tile_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(L::Monitor).size(px(38.)).text_color(p.accent)),
+                        )
+                        .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("{} ({item_count})", t!("Bu bilgisayar"))))
+                        .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::items(item_count))),
+                )
+                .when(total_cap > 0, |v| {
+                    v.child(
+                        v_flex()
+                            .gap_1p5()
+                            .p_3()
+                            .rounded(theme::RADIUS)
+                            .bg(p.tile_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Özet")))
+                                    .child(div().text_color(p.text_secondary).child(format!("{pct}%"))),
+                            )
+                            .child(
+                                div()
+                                    .h(px(6.))
+                                    .w_full()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(p.pressed)
+                                    .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac))),
+                            )
+                            .child(kv_row(t!("Yerel diskler"), format!("{}", local_drives.len())))
+                            .when(net_cnt > 0, |b| b.child(kv_row(t!("Ağ sürücüleri"), format!("{net_cnt}"))))
+                            .child(kv_row(t!("Boş alan"), rf_core::format::size(total_free)))
+                            .child(kv_row(t!("Toplam boyut"), rf_core::format::size(total_cap))),
+                    )
+                })
+                .child(div().h(px(1.)).bg(p.divider))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .id("tpd-map-drive")
+                                .h(px(32.))
+                                .px_3()
+                                .gap_2()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(p.tile_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .items_center()
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover).border_color(p.accent))
+                                .child(Icon::new(L::Network).size(px(14.)).text_color(p.accent))
+                                .child(t!("Ağ sürücüsüne bağlan"))
+                                .on_click(|_, w, cx| {
+                                    #[cfg(windows)]
+                                    if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_drive_dialogs) {
+                                        crate::drive_dialogs::open_map_drive(cx);
+                                        return;
+                                    }
+                                    let owner = Self::hwnd(w).unwrap_or(0);
+                                    std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .id("tpd-sys-props")
+                                .h(px(32.))
+                                .px_3()
+                                .gap_2()
+                                .rounded(theme::RADIUS_SM)
+                                .bg(p.tile_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .items_center()
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover).border_color(p.accent))
+                                .child(Icon::new(L::Info).size(px(14.)).text_color(p.text_secondary))
+                                .child(t!("Sistem özellikleri"))
+                                .on_click(|_, _, cx| {
+                                    if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_winver) {
+                                        crate::sys_dialogs::open_about(cx);
+                                    } else {
+                                        rf_win::sta::run(|_| {
+                                            let _ = rf_win::shell::open(Path::new("ms-settings:about"));
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        v_flex()
+            .id("thispc-details-pane")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(p.window_bg)
+            .text_color(p.text)
+            .child(header)
+            .child(body)
             .into_any_element()
     }
 
@@ -12382,10 +13452,26 @@ impl Workspace {
                     .on_click(move |_, _, _| open_in_ide(dir.clone(), ide.clone()))
             })
         };
+        let in_this_pc = matches!(tab.location(), Location::ThisPc);
         let mut left = h_flex().gap_3();
         let mut busy = false;
         let mut has_dur = false;
-        if in_folder {
+        if in_this_pc {
+            let tp_count = tab.this_pc_item_count(cx);
+            left = left.child(crate::i18n::items(tp_count));
+            if let Some(d) = tab.selected_this_pc_drive(cx) {
+                left = left.child(div().text_color(p.text).child(format!("1 {}", t!("Öğe seçildi"))));
+                if d.total > 0 {
+                    left = left.child(
+                        div()
+                            .text_color(p.text_secondary)
+                            .child(crate::rtl::capacity_line(&rf_core::format::size(d.free), t!("boş"), &rf_core::format::size(d.total))),
+                    );
+                }
+            } else if tab.this_pc_selected_path().is_some() {
+                left = left.child(div().text_color(p.text).child(format!("1 {}", t!("Öğe seçildi"))));
+            }
+        } else if in_folder {
             left = left.child(crate::i18n::items(count));
             if sel > 0 {
                 let (s, dur_shown) = format_selection_status(sel, sel_size, has_dir, sel_dur);
@@ -14880,7 +15966,9 @@ impl Render for Workspace {
             if s.windows_file_explorer_theme { s.commandbar_on_home_explorer_look } else { s.commandbar_on_home }
         };
         let shows_files = matches!(self.active_tab().read(cx).location(), Location::Path(_) | Location::Search { .. } | Location::Library { .. } | Location::Tag(_) | Location::Shell { .. } | Location::RecycleBin);
-        let show_commandbar = shows_files || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
+        let show_commandbar = shows_files
+            || matches!(self.active_tab().read(cx).location(), Location::ThisPc)
+            || (on_home && matches!(self.active_tab().read(cx).location(), Location::Home));
         let commandbar = (show_commandbar && show_toolbar).then(|| self.render_commandbar(&p, window, cx).into_any_element());
         // (Settings › "The command bar over the list only" keeps it over the list in the Windows look too, clear of the sidebar)
         let over_list = cx.global::<crate::settings::Settings>().commandbar_over_list;
@@ -15394,7 +16482,7 @@ impl Render for Workspace {
         // copy, see device_preview.rs)
         let previewable = {
             let loc = self.active_tab().read(cx).location();
-            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. } | Location::Shell { .. })
+            loc.path().is_some() || loc.cloud_address().is_some() || matches!(loc, Location::Search { .. } | Location::Shell { .. } | Location::ThisPc)
         };
         let content_left_border_w = if windows_theme { 0. } else { CONTENT_BORDER_W };
         let content_right_inset_w = if !windows_theme && !compact { CONTENT_BORDER_W + CONTENT_CARD_RIGHT_MARGIN_W } else { 0. };
@@ -15455,8 +16543,9 @@ impl Render for Workspace {
                 }
             });
         }
+        let on_this_pc = matches!(self.active_tab().read(cx).location(), Location::ThisPc);
         let recent_list = if overlay_open { None } else { self.render_recent_list(&p, window, cx) };
-        let covered = !pane_shown || overlay_open || recent_list.is_some() || self.quick_look.is_some();
+        let covered = !pane_shown || on_this_pc || overlay_open || recent_list.is_some() || self.quick_look.is_some();
         self.preview.update(cx, |pv, _| pv.set_occluded(covered));
         // the window the shell engine's questions belong to (issue 187: they opened behind it)
         if window.is_window_active() {
@@ -15530,7 +16619,7 @@ impl Render for Workspace {
             // name) takes the keyboard, and the rename box closed (issue 653: Tab renaming stopped with the preview pane open). It
             // follows once the rename ends.
             if self.active_tab().read(cx).renaming.is_none() {
-                let target = self.pane_target(cx);
+                let target = if on_this_pc { None } else { self.pane_target(cx) };
                 self.preview.update(cx, |pv, cx| pv.set_target(target, cx));
             }
             let pair = self.preview_pair(cx);

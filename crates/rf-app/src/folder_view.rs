@@ -105,6 +105,16 @@ impl RenameInput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThisPcSort {
+    #[default]
+    Letter,
+    Type,
+    TotalSize,
+    FreeSpace,
+    UsedPercent,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Details,
@@ -1015,6 +1025,10 @@ pub enum FolderEvent {
     OpenInFrontTab(Location),
     /// Open the workspace's sidebar context menu for a Home drive card.
     SidebarMenu(PathBuf),
+    /// Mount a disc image (`.iso`, `.img`, `.vhd`, `.vhdx`) via `virtdisk.dll` and navigate into the mounted drive.
+    MountDiscImage(PathBuf),
+    /// Unmount/detach a mounted disc image (`.iso`, `.img`, `.vhd`, `.vhdx`) by path.
+    UnmountDiscImage(PathBuf),
     /// The menu of a right click on Home's "Network locations" heading (as the sidebar's Network entry has).
     NetworkMenu,
     /// Linux: a computer of the Network view was opened: its `smb://` address is connected first.
@@ -2378,6 +2392,8 @@ pub struct FolderView {
     /// selected tile into view.
     home_scroll: ScrollHandle,
     this_pc_customize_open: bool,
+    this_pc_sort: (ThisPcSort, bool),
+    this_pc_collapsed: HashSet<&'static str>,
     /// An arrow key moved the Home selection and its tile is not yet brought into view: `Some(true)` when the tile is in the first row
     /// of the first group (then the page goes to its very top, so the section title shows too). `home_reveal_probe` acts on it.
     home_reveal: Option<bool>,
@@ -2962,6 +2978,8 @@ impl FolderView {
             home_tile: None,
             home_scroll: ScrollHandle::new(),
             this_pc_customize_open: false,
+            this_pc_sort: (ThisPcSort::Letter, true),
+            this_pc_collapsed: HashSet::new(),
             home_reveal: None,
             home_tile_h: 0.,
             recent_when: RecentWhen::Any,
@@ -11011,6 +11029,25 @@ impl FolderView {
         }
         let Some(path) = self.path_of(ei) else { return };
         let e = &self.entries[ei as usize];
+        // Native Explorer-free disc image mounting (.iso, .img, .vhd, .vhdx) according to Settings -> Files -> Archives.
+        #[cfg(windows)]
+        if !e.is_dir()
+            && !self.picking
+            && rf_win::disc_mount::is_disc_image(&path)
+            && crate::archive_view::split_inside(&path).is_none()
+        {
+            match cx.global::<crate::settings::Settings>().iso_open_action {
+                crate::settings::IsoOpenAction::Mount => {
+                    cx.emit(FolderEvent::MountDiscImage(path));
+                    return;
+                }
+                crate::settings::IsoOpenAction::DefaultApp => {
+                    open_in_background_sorted(path, self.sort.key, self.sort.dir == SortDir::Asc, cx);
+                    return;
+                }
+                crate::settings::IsoOpenAction::Browse => {}
+            }
+        }
         // a later part of a split archive opens the whole archive, from its first part when that is listed here too
         let first = crate::archive_view::first_part(&path)
             .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| self.entries.iter().any(|x| *x.name == *n)));
@@ -13148,6 +13185,83 @@ impl FolderView {
             .into_any_element()
     }
 
+    /// Selected drive/folder path on `This PC`.
+    pub fn this_pc_selected_path(&self) -> Option<PathBuf> {
+        matches!(self.location(), Location::ThisPc).then(|| self.home_selected.clone()).flatten()
+    }
+
+    /// Resolves the currently selected tile on `This PC` to a `Drive` when it is a drive.
+    pub fn selected_this_pc_drive(&self, cx: &App) -> Option<rf_win::drives::Drive> {
+        let sel = self.this_pc_selected_path()?;
+        self.places
+            .read(cx)
+            .drives
+            .iter()
+            .find(|d| d.root == sel)
+            .cloned()
+    }
+
+    /// Number of visible items currently shown on `This PC` (for Explorer-style status bar & Details summary).
+    pub fn this_pc_item_count(&self, cx: &App) -> usize {
+        let places = self.places.read(cx);
+        let hidden = &cx.global::<crate::settings::Settings>().this_pc_hidden;
+        let shown = |k: &str| !hidden.iter().any(|h| h == k);
+        let drives = places
+            .drives
+            .iter()
+            .filter(|d| match d.kind {
+                rf_win::DriveKind::Removable | rf_win::DriveKind::Optical => shown("drives_removable"),
+                rf_win::DriveKind::Network => shown("drives_network"),
+                _ => shown("drives_local"),
+            })
+            .count();
+        let folders = if shown("folders") { places.user_folders.len() } else { 0 };
+        let devices = if shown("devices") { places.devices.len() } else { 0 };
+        let net = if shown("network_locations") { places.network.len() } else { 0 };
+        drives + folders + devices + net
+    }
+
+    pub fn toggle_this_pc_customize(&mut self, cx: &mut Context<Self>) {
+        self.this_pc_customize_open = !self.this_pc_customize_open;
+        cx.notify();
+    }
+
+    pub fn is_this_pc_customize_open(&self) -> bool {
+        self.this_pc_customize_open
+    }
+
+    pub fn this_pc_sort(&self) -> (ThisPcSort, bool) {
+        self.this_pc_sort
+    }
+
+    pub fn set_this_pc_sort(&mut self, key: ThisPcSort, asc: bool, cx: &mut Context<Self>) {
+        self.this_pc_sort = (key, asc);
+        cx.notify();
+    }
+
+    pub fn clear_this_pc_selection(&mut self, cx: &mut Context<Self>) {
+        if self.home_selected.is_some() {
+            self.home_selected = None;
+            self.home_at = None;
+            self.home_tile = None;
+            cx.notify();
+        }
+    }
+
+    /// Click on a tile or row inside `This PC`: single-click selects (updating toolbar & Details pane like Explorer),
+    /// double-click navigates into the drive or folder.
+    fn this_pc_tile_click(&mut self, path: PathBuf, ev: &ClickEvent, cx: &mut Context<Self>) {
+        let single_always = hand_cursor(cx.global::<crate::settings::Settings>().single_click, true);
+        self.home_reveal = None;
+        self.home_tile = None;
+        if !self.picking && !single_always && ev.click_count() < 2 {
+            self.home_selected = Some(path);
+            cx.notify();
+            return;
+        }
+        self.navigate(Location::Path(path), cx);
+    }
+
     /// A click on a folder's tile on Home (Quick Access, a drive, a network place): as a folder in the list (issue 1240, as #440 did for
     /// the recent files): with "Open items with a single click" at Never, a click selects the tile and a double click opens it.
     /// At Home only (issue 3544) the tile opens on one click while folder views stay double click.
@@ -13163,10 +13277,10 @@ impl FolderView {
         self.navigate(Location::Path(path), cx);
     }
 
-    /// An arrow key on Home (issue 2072): Home draws its own tiles, not the folder's rows, so `move_cursor` had nothing to walk and
-    /// the keys did nothing. They move the tile a click selects (`home_selected`) instead. False when not on Home.
+    /// An arrow key on Home or This PC (issue 2072): Home and This PC draw their own tiles, not the folder's rows, so `move_cursor`
+    /// had nothing to walk and the keys did nothing. They move the tile a click selects (`home_selected`) instead.
     fn home_arrow(&mut self, step: HomeMove, cx: &mut Context<Self>) -> bool {
-        if !matches!(self.location(), Location::Home) {
+        if !matches!(self.location(), Location::Home | Location::ThisPc) {
             return false;
         }
         let item = |g: &[HomeGroup], (gi, i): (usize, usize)| g.get(gi).and_then(|g| g.items.get(i)).map(|(p, _)| p.clone());
@@ -13202,7 +13316,7 @@ impl FolderView {
     /// Letters typed on Home (the same few-letter search as in a folder): the selection goes to the next tile whose name starts with
     /// them, and the page scrolls to it. False when not on Home or no tile does.
     fn home_typeahead(&mut self, typed: &str, now: Instant, cx: &mut Context<Self>) -> bool {
-        if !matches!(self.location(), Location::Home) {
+        if !matches!(self.location(), Location::Home | Location::ThisPc) {
             return false;
         }
         let fresh = now.duration_since(self.typeahead.1) > std::time::Duration::from_millis(900);
@@ -13220,7 +13334,7 @@ impl FolderView {
 
     /// Enter on Home (issue 2072): the selected tile opens as a double click opens it. False when not on Home or none is selected.
     fn home_enter(&mut self, cx: &mut Context<Self>) -> bool {
-        if !matches!(self.location(), Location::Home) {
+        if !matches!(self.location(), Location::Home | Location::ThisPc) {
             return false;
         }
         let Some(path) = self.home_selected.clone() else { return false };
@@ -14332,7 +14446,9 @@ impl FolderView {
     }
 
     /// Dedicated customizable "This PC" page (Explorer-style Devices and drives, customizable so
-    /// the user can show only disks or opt into User folders, MTP devices, and Network locations).
+    /// Dedicated Explorer-style "This PC" page: collapsible groups (`Devices and drives` + `Network locations`,
+    /// or 3-way split / Details list), visual selection synchronized with the Command Bar, Details Pane, and Status Bar,
+    /// plus inline Customize bar so the user can show only disks or opt into User folders, MTP devices, and Network locations.
     fn render_this_pc(&mut self, p: &Palette, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let places = self.places.read(cx);
         let drives = places.drives.clone();
@@ -14351,26 +14467,52 @@ impl FolderView {
         };
         let shown = |k: &str| !hidden.iter().any(|h| h == k);
         let avail = f32::from(self.content_width) - 48.;
-        let section = |title: &'static str| {
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .when(crate::i18n::active().is_rtl(), |d| d.flex())
-                .child(title)
+        let drive_cols = tile_cols(avail, 250., 340., 12.);
+        let folder_cols = tile_cols(avail, 140., 220., 12.);
+        let selected_path = self.home_selected.clone();
+        let is_selected = |path: &Path| selected_path.as_deref() == Some(path);
+
+        let group_header = |key: &'static str, title: &'static str, count: usize, collapsed: bool, cx: &mut Context<Self>| {
+            h_flex()
+                .id(SharedString::from(format!("thispc-grp-{key}")))
+                .w_full()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .cursor_pointer()
+                .group("grp-hdr")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.this_pc_collapsed.remove(key) {
+                        this.this_pc_collapsed.insert(key);
+                    }
+                    cx.notify();
+                }))
+                .child(Icon::new(if collapsed { L::ChevronRight } else { L::ChevronDown }).size(px(14.)).text_color(p.text_secondary))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .whitespace_nowrap()
+                        .child(format!("{title} ({count})")),
+                )
+                .child(div().flex_1().h(px(1.)).bg(p.divider))
         };
-        let card = |id: ElementId| {
+
+        let card = |id: ElementId, sel: bool| {
             v_flex()
                 .id(id)
                 .p_3()
                 .gap_2()
                 .min_w_0()
                 .rounded(theme::RADIUS)
-                .bg(p.tile_bg)
+                .bg(if sel { p.selection } else { p.tile_bg })
                 .border_1()
-                .border_color(p.border)
+                .border_color(if sel { p.accent } else { p.border })
                 .cursor_pointer()
-                .hover(|s| s.bg(p.tile_hover))
+                .when(!sel, |d| d.hover(|s| s.bg(p.tile_hover)))
+                .when(sel, |d| d.hover(|s| s.bg(p.selection)))
         };
         let freedesktop = matches!(crate::settings::icon_theme(), crate::settings::IconThemePref::Freedesktop);
         let pack = crate::settings::icon_theme_pack();
@@ -14397,8 +14539,8 @@ impl FolderView {
             }
         };
 
-        // Filter drives according to per-type visibility (drives_local / drives_removable / drives_network).
-        let visible_drives: Vec<rf_win::drives::Drive> = drives
+        // Filter and sort drives according to per-type visibility and Explorer Sort menu selection.
+        let mut visible_drives: Vec<rf_win::drives::Drive> = drives
             .into_iter()
             .filter(|d| match d.kind {
                 rf_win::DriveKind::Removable | rf_win::DriveKind::Optical => shown("drives_removable"),
@@ -14406,7 +14548,37 @@ impl FolderView {
                 _ => shown("drives_local"),
             })
             .collect();
+        let (sort_key, sort_asc) = self.this_pc_sort;
+        visible_drives.sort_by(|a, b| {
+            let ord = match sort_key {
+                ThisPcSort::Letter => a.letter.cmp(&b.letter),
+                ThisPcSort::Type => {
+                    let rank = |k: rf_win::DriveKind| match k {
+                        rf_win::DriveKind::Fixed => 0u8,
+                        rf_win::DriveKind::Removable => 1,
+                        rf_win::DriveKind::Optical => 2,
+                        rf_win::DriveKind::RamDisk => 3,
+                        rf_win::DriveKind::Network => 4,
+                        rf_win::DriveKind::Unknown => 5,
+                    };
+                    rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.letter.cmp(&b.letter))
+                }
+                ThisPcSort::TotalSize => a.total.cmp(&b.total).then_with(|| a.letter.cmp(&b.letter)),
+                ThisPcSort::FreeSpace => a.free.cmp(&b.free).then_with(|| a.letter.cmp(&b.letter)),
+                ThisPcSort::UsedPercent => a
+                    .used_fraction()
+                    .partial_cmp(&b.used_fraction())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.letter.cmp(&b.letter)),
+            };
+            if sort_asc { ord } else { ord.reverse() }
+        });
         let drive_count = visible_drives.len();
+
+        // Populate keyboard-navigation groups (`self.home_groups`) as we build sections.
+        let mut kb_groups: Vec<HomeGroup> = Vec::new();
+        let mut group_items: [Vec<(PathBuf, bool)>; 3] = Default::default();
+        let mut group_names: [Vec<String>; 3] = Default::default();
 
         const DL_NAME: f32 = 280.;
         const DL_BAR: f32 = 220.;
@@ -14414,43 +14586,49 @@ impl FolderView {
         const DL_FS: f32 = 80.;
         let mut drive_cards: [Vec<AnyElement>; 3] = Default::default();
         for (i, d) in visible_drives.into_iter().enumerate() {
-            let slot = if !split_drives {
-                0
-            } else {
+            // Default Explorer layout: `Devices and drives` (local/removable/optical) + `Network locations` (network).
+            // When `this_pc_split_drives` is enabled, splits Removable/Optical into its own middle group.
+            let slot = if split_drives {
                 match d.kind {
                     rf_win::DriveKind::Removable | rf_win::DriveKind::Optical => 1,
                     rf_win::DriveKind::Network => 2,
                     _ => 0,
                 }
+            } else if d.kind == rf_win::DriveKind::Network {
+                2
+            } else {
+                0
             };
             let root = d.root.clone();
+            let sel = is_selected(&root);
             let usage_root = d.root.clone();
             let menu_root = d.root.clone();
-            let shell_icon = if windows_file_explorer_theme {
-                self.images.update(cx, |images, cx| images.shell_icon_ui(&root.to_string_lossy(), 28, cx))
-            } else {
-                None
-            };
+            let menu_sel = d.root.clone();
+            let shell_icon = self.images.update(cx, |images, cx| images.shell_icon_ui(&root.to_string_lossy(), 32, cx));
             let cloud_mount = crate::places::is_google_drive_mount(&d);
             let frac = d.used_fraction();
             let bar_color = if frac > 0.9 { p.danger } else { p.accent };
-            let full: SharedString = crate::places::drive_name(&d).into();
+            let name_str = crate::places::drive_name(&d);
+            group_items[slot].push((root.clone(), true));
+            group_names[slot].push(name_str.clone());
+            let full: SharedString = name_str.into();
             if drives_list {
                 let tip = full.clone();
                 let sized = |text: String| h_flex().w(px(DL_SIZE)).flex_shrink_0().justify_end().whitespace_nowrap().child(text);
                 drive_cards[slot].push(
                     h_flex()
                         .id(("thispc-drive-row", i))
-                        .h(px(36.))
-                        .px_2()
+                        .h(px(38.))
+                        .px_2p5()
                         .gap_3()
                         .items_center()
                         .text_sm()
                         .rounded(theme::RADIUS_SM)
+                        .bg(if sel { p.selection } else { transparent_black() })
                         .border_1()
-                        .border_color(transparent_black())
+                        .border_color(if sel { p.accent } else { transparent_black() })
                         .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
+                        .when(!sel, |row| row.hover(|s| s.bg(p.hover)))
                         .child(
                             h_flex()
                                 .w(px(DL_NAME))
@@ -14490,9 +14668,14 @@ impl FolderView {
                                 }))
                                 .child(Icon::new(L::ChartPie).size(icon::SM).text_color(p.text_secondary)),
                         )
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                             cx.stop_propagation();
+                            this.this_pc_tile_click(root.clone(), ev, cx);
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.home_selected = Some(menu_sel.clone());
+                            cx.notify();
                             cx.emit(FolderEvent::SidebarMenu(menu_root.clone()));
                         }))
                         .into_any_element(),
@@ -14500,13 +14683,13 @@ impl FolderView {
             } else {
                 let tip = full.clone();
                 drive_cards[slot].push(
-                    card(("thispc-drive", i).into())
+                    card(("thispc-drive", i).into(), sel)
                         .min_w_0()
                         .child(
                             h_flex()
                                 .gap_3()
                                 .items_center()
-                                .child(tile_icon(pack_icon(cx, places::drive_icon_names(d.kind), 28.).or(shell_icon), places::drive_icon(&d), 28., (!windows_file_explorer_theme).then_some(p.text_secondary)))
+                                .child(tile_icon(pack_icon(cx, places::drive_icon_names(d.kind), 32.).or(shell_icon), places::drive_icon(&d), 32., (!windows_file_explorer_theme).then_some(p.text_secondary)))
                                 .child(
                                     v_flex()
                                         .flex_1()
@@ -14516,6 +14699,7 @@ impl FolderView {
                                             div()
                                                 .id(("thispc-dtitle", i))
                                                 .text_sm()
+                                                .font_weight(if sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                                 .min_w_0()
                                                 .overflow_hidden()
                                                 .text_ellipsis()
@@ -14546,6 +14730,8 @@ impl FolderView {
                                                     t!("Bulut kotası için Google One’a bakın").to_string()
                                                 } else if d.total > 0 {
                                                     crate::rtl::capacity_line(&format::size(d.free), t!("boş"), &format::size(d.total))
+                                                } else if d.kind == rf_win::DriveKind::Optical {
+                                                    t!("DVD Sürücü").to_string()
                                                 } else {
                                                     String::new()
                                                 }))
@@ -14572,9 +14758,14 @@ impl FolderView {
                                         .child(Icon::new(L::ChartPie).size(icon::MD).text_color(p.text_secondary)),
                                 ),
                         )
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                             cx.stop_propagation();
+                            this.this_pc_tile_click(root.clone(), ev, cx);
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.home_selected = Some(menu_sel.clone());
+                            cx.notify();
                             cx.emit(FolderEvent::SidebarMenu(menu_root.clone()));
                         }))
                         .into_any_element(),
@@ -14582,28 +14773,85 @@ impl FolderView {
             }
         }
 
+        // Optional User folders (Desktop, Documents, Downloads, Music, Pictures, Videos — off by default so This PC shows only disks).
+        let show_folders = shown("folders") && !user_folders.is_empty();
+        let folder_count = user_folders.len();
+        let folders_collapsed = self.this_pc_collapsed.contains("folders");
+        let mut folder_grid = div().grid().grid_cols(folder_cols).gap_3();
+        if show_folders {
+            let mut f_items = Vec::with_capacity(folder_count);
+            let mut f_names = Vec::with_capacity(folder_count);
+            for (i, (_, f)) in user_folders.into_iter().enumerate() {
+                let path = f.path.clone();
+                let sel = is_selected(&path);
+                let menu_path = f.path.clone();
+                let menu_sel = f.path.clone();
+                let shell_icon = self.images.update(cx, |images, cx| images.shell_icon_ui(&path.to_string_lossy(), 28, cx));
+                let title = crate::i18n::td(&f.title);
+                f_items.push((path.clone(), true));
+                f_names.push(title.to_string());
+                folder_grid = folder_grid.child(
+                    card(("thispc-folder", i).into(), sel)
+                        .child(tile_icon(shell_icon, f.icon, 28., (!windows_file_explorer_theme).then_some(p.accent)))
+                        .child(div().text_sm().truncate().child(title))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.this_pc_tile_click(path.clone(), ev, cx);
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.home_selected = Some(menu_sel.clone());
+                            cx.notify();
+                            cx.emit(FolderEvent::SidebarMenu(menu_path.clone()));
+                        })),
+                );
+            }
+            if !folders_collapsed {
+                kb_groups.push(HomeGroup { cols: folder_cols as usize, items: f_items, names: f_names, kind: 0 });
+            }
+        }
+
         let [local_cards, rem_cards, net_cards] = drive_cards;
-        let groups: [(&'static str, Vec<AnyElement>); 3] = if split_drives {
+        let [local_items, rem_items, net_items] = group_items;
+        let [local_names, rem_names, net_names] = group_names;
+        let groups: [(&'static str, &'static str, u8, Vec<AnyElement>, Vec<(PathBuf, bool)>, Vec<String>); 3] = if split_drives {
             [
-                (t!("Yerel diskler"), local_cards),
-                (t!("Çıkarılabilir sürücüler"), rem_cards),
-                (t!("Ağ sürücüleri"), net_cards),
+                ("local_disks", t!("Yerel diskler"), 1, local_cards, local_items, local_names),
+                ("removable", t!("Çıkarılabilir sürücüler"), 2, rem_cards, rem_items, rem_names),
+                ("network_drives", t!("Ağ sürücüleri"), 3, net_cards, net_items, net_names),
             ]
         } else {
-            [(t!("Cihazlar ve sürücüler"), local_cards), ("", rem_cards), ("", net_cards)]
+            [
+                ("devices_and_drives", t!("Cihazlar ve sürücüler"), 1, local_cards, local_items, local_names),
+                ("removable", "", 2, rem_cards, rem_items, rem_names),
+                ("network_locations", t!("Ağ konumları"), 3, net_cards, net_items, net_names),
+            ]
         };
         let mut drive_sections: Vec<AnyElement> = Vec::new();
-        for (title, cards) in groups {
+        for (key, title, kind, cards, items, names) in groups {
             if cards.is_empty() {
                 continue;
             }
-            if drives_list {
+            let count = cards.len();
+            let collapsed = self.this_pc_collapsed.contains(key);
+            if !collapsed {
+                kb_groups.push(HomeGroup {
+                    cols: if drives_list { 1 } else { drive_cols as usize },
+                    items,
+                    names,
+                    kind,
+                });
+            }
+            let hdr = (!title.is_empty()).then(|| group_header(key, title, count, collapsed, cx));
+            if collapsed {
+                drive_sections.push(v_flex().gap_2().children(hdr).into_any_element());
+            } else if drives_list {
                 let head = |text: &'static str, w: f32, end: bool| {
                     h_flex().w(px(w)).flex_shrink_0().when(end, |d| d.justify_end()).whitespace_nowrap().child(text)
                 };
                 let table_hdr = h_flex()
                     .h(px(28.))
-                    .px_2()
+                    .px_2p5()
                     .gap_3()
                     .items_center()
                     .text_xs()
@@ -14615,55 +14863,35 @@ impl FolderView {
                     .child(head(t!("Toplam boyut"), DL_SIZE, true))
                     .child(head(t!("Boş alan"), DL_SIZE, true))
                     .child(head(t!("Dosya sistemi"), DL_FS, false).pl_2());
-                let table_w = DL_NAME + DL_BAR + 2. * DL_SIZE + DL_FS + 24. + 5. * 12. + 16.;
+                let table_w = DL_NAME + DL_BAR + 2. * DL_SIZE + DL_FS + 24. + 5. * 12. + 20.;
                 drive_sections.push(
                     v_flex()
                         .gap_2()
-                        .when(!title.is_empty(), |d| d.child(section(title)))
+                        .children(hdr)
                         .child(v_flex().max_w(px(table_w)).gap_0p5().child(table_hdr).children(cards))
                         .into_any_element(),
                 );
             } else {
                 drive_sections.push(
                     v_flex()
-                        .gap_3()
-                        .when(!title.is_empty(), |d| d.child(section(title)))
-                        .child(div().grid().grid_cols(tile_cols(avail, 240., 340., 12.)).gap_3().children(cards))
+                        .gap_2p5()
+                        .children(hdr)
+                        .child(div().grid().grid_cols(drive_cols).gap_3().children(cards))
                         .into_any_element(),
-                );
-            }
-        }
-
-        // Optional User folders (Desktop, Documents, Downloads, Music, Pictures, Videos — off by default so This PC shows only disks).
-        let show_folders = shown("folders") && !user_folders.is_empty();
-        let mut folder_grid = div().grid().grid_cols(tile_cols(avail, 140., 220., 12.)).gap_3();
-        if show_folders {
-            for (i, (_, f)) in user_folders.into_iter().enumerate() {
-                let path = f.path.clone();
-                let menu_path = f.path.clone();
-                let shell_icon = self.images.update(cx, |images, cx| images.shell_icon_ui(&path.to_string_lossy(), 28, cx));
-                let title = crate::i18n::td(&f.title);
-                folder_grid = folder_grid.child(
-                    card(("thispc-folder", i).into())
-                        .child(tile_icon(shell_icon, f.icon, 28., (!windows_file_explorer_theme).then_some(p.accent)))
-                        .child(div().text_sm().truncate().child(title))
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(path.clone(), ev, cx)))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |_, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(FolderEvent::SidebarMenu(menu_path.clone()));
-                        })),
                 );
             }
         }
 
         // Optional Portable devices (MTP phones/cameras).
         let show_devices = shown("devices") && !devices.is_empty();
-        let mut device_grid = div().grid().grid_cols(tile_cols(avail, 240., 340., 12.)).gap_3();
+        let dev_count = devices.len();
+        let dev_collapsed = self.this_pc_collapsed.contains("devices");
+        let mut device_grid = div().grid().grid_cols(drive_cols).gap_3();
         if show_devices {
             for (i, d) in devices.into_iter().enumerate() {
                 let loc = Location::Shell { parsing: d.parsing.clone(), name: d.name.clone() };
                 device_grid = device_grid.child(
-                    card(("thispc-dev", i).into())
+                    card(("thispc-dev", i).into(), false)
                         .child(
                             h_flex()
                                 .gap_3()
@@ -14671,19 +14899,29 @@ impl FolderView {
                                 .child(tile_icon(pack_icon(cx, &["multimedia-player", "drive-removable-media"], 28.), L::Usb, 28., Some(p.text_secondary)))
                                 .child(div().flex_1().min_w_0().text_sm().truncate().child(d.name)),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.navigate(loc.clone(), cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.navigate(loc.clone(), cx);
+                        })),
                 );
             }
         }
 
-        // Optional Network locations.
+        // Optional Network shortcuts (separate from mapped network drives).
         let show_net = shown("network_locations") && !network.is_empty();
-        let mut net_grid = div().grid().grid_cols(tile_cols(avail, 240., 340., 12.)).gap_3();
+        let net_count = network.len();
+        let net_collapsed = self.this_pc_collapsed.contains("net_places");
+        let mut net_grid = div().grid().grid_cols(drive_cols).gap_3();
         if show_net {
+            let mut n_items = Vec::with_capacity(net_count);
+            let mut n_names = Vec::with_capacity(net_count);
             for (i, (name, target)) in network.into_iter().enumerate() {
+                let sel = is_selected(&target);
                 let shown_target = target.to_string_lossy().into_owned();
+                n_items.push((target.clone(), true));
+                n_names.push(name.clone());
                 net_grid = net_grid.child(
-                    card(("thispc-net", i).into())
+                    card(("thispc-net", i).into(), sel)
                         .child(
                             h_flex()
                                 .gap_3()
@@ -14697,12 +14935,20 @@ impl FolderView {
                                         .child(div().text_xs().text_color(p.text_secondary).truncate().child(shown_target)),
                                 ),
                         )
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(target.clone(), ev, cx))),
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.this_pc_tile_click(target.clone(), ev, cx);
+                        })),
                 );
+            }
+            if !net_collapsed {
+                kb_groups.push(HomeGroup { cols: drive_cols as usize, items: n_items, names: n_names, kind: 4 });
             }
         }
 
-        // Inline Customize bar (1-click "Only disks" preset + section/layout chips).
+        self.home_groups = kb_groups;
+
+        // Inline Customize bar (1-click "Only disks" preset + section/layout chips), toggled from the Command Bar.
         let customize_bar = self.this_pc_customize_open.then(|| {
             let chip = |id: &'static str, label: &'static str, active: bool| {
                 h_flex()
@@ -14727,6 +14973,7 @@ impl FolderView {
                 && shown("drives_network");
             let toggle_sec = |key: &'static str, currently_shown: bool| {
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
                     crate::settings::update(cx, |s| {
                         s.this_pc_hidden.retain(|h| h != key);
                         if currently_shown {
@@ -14736,6 +14983,7 @@ impl FolderView {
                 }
             };
             h_flex()
+                .id("thispc-customize-bar")
                 .p_3()
                 .gap_2()
                 .flex_wrap()
@@ -14744,8 +14992,10 @@ impl FolderView {
                 .bg(p.tile_bg)
                 .border_1()
                 .border_color(p.border)
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     chip("thispc-preset-disks", t!("Yalnızca diskler"), is_disks_only).on_click(|_, _, cx| {
+                        cx.stop_propagation();
                         crate::settings::update(cx, |s| {
                             s.this_pc_hidden = vec!["folders".into(), "devices".into(), "network_locations".into()];
                         });
@@ -14761,11 +15011,13 @@ impl FolderView {
                 .child(div().w(px(1.)).h(px(16.)).bg(p.divider))
                 .child(
                     chip("thispc-opt-list", t!("Liste görünümü"), drives_list).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         crate::settings::update(cx, |s| s.this_pc_drives_list = !drives_list);
                     }),
                 )
                 .child(
                     chip("thispc-opt-split", t!("Gruplara ayır"), split_drives).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         crate::settings::update(cx, |s| s.this_pc_split_drives = !split_drives);
                     }),
                 )
@@ -14793,7 +15045,9 @@ impl FolderView {
         .absolute()
         .size_full();
         let scrollbar = show_scrollbar.then(|| Scrollbar::vertical("thispc-scrollbar", &self.home_scroll, ScrollbarMode::Always));
-        let customize_open = self.this_pc_customize_open;
+        let folders_hdr = show_folders.then(|| group_header("folders", t!("Kullanıcı klasörleri"), folder_count, folders_collapsed, cx));
+        let devices_hdr = show_devices.then(|| group_header("devices", t!("Cihazlar"), dev_count, dev_collapsed, cx));
+        let net_hdr = show_net.then(|| group_header("net_places", t!("Ağ konumları"), net_count, net_collapsed, cx));
 
         div()
             .id("thispc-page")
@@ -14806,85 +15060,42 @@ impl FolderView {
                     .relative()
                     .overflow_y_scroll()
                     .track_scroll(&self.home_scroll)
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_this_pc_selection(cx)))
                     .child(width_probe)
                     .child(
                         v_flex()
-                            .p_6()
+                            .px_6()
+                            .py_4()
                             .gap_4()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_wrap()
-                                    .child(
-                                        h_flex()
-                                            .gap_2p5()
-                                            .items_center()
-                                            .child(Icon::new(L::Monitor).size(px(20.)).text_color(p.accent))
-                                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Bu bilgisayar")))
-                                            .child(div().text_xs().text_color(p.text_secondary).child(format!("· {drive_count}"))),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                h_flex()
-                                                    .id("thispc-map-network-drive")
-                                                    .px_3()
-                                                    .py_1p5()
-                                                    .gap_1p5()
-                                                    .rounded(theme::RADIUS_SM)
-                                                    .bg(p.tile_bg)
-                                                    .border_1()
-                                                    .border_color(p.border)
-                                                    .items_center()
-                                                    .text_xs()
-                                                    .text_color(p.text)
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(p.selection).border_color(p.accent))
-                                                    .child(Icon::new(L::Network).size(px(14.)).text_color(p.accent))
-                                                    .child(t!("Ağ sürücüsüne bağlan"))
-                                                    .on_click(|_, _, cx| {
-                                                        let own = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_drive_dialogs);
-                                                        if own {
-                                                            crate::drive_dialogs::open_map_drive(cx);
-                                                        } else {
-                                                            cx.background_executor().spawn(async { rf_win::network::map_drive_dialog(0); }).detach();
-                                                        }
-                                                    }),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .id("thispc-customize-toggle")
-                                                    .px_3()
-                                                    .py_1p5()
-                                                    .gap_1p5()
-                                                    .rounded(theme::RADIUS_SM)
-                                                    .border_1()
-                                                    .items_center()
-                                                    .text_xs()
-                                                    .cursor_pointer()
-                                                    .when(customize_open, |d| d.bg(p.accent).border_color(p.accent).text_color(p.accent_text))
-                                                    .when(!customize_open, |d| d.bg(p.tile_bg).border_color(p.border).text_color(p.text_secondary).hover(|s| s.bg(p.hover).text_color(p.text)))
-                                                    .child(Icon::new(L::SlidersHorizontal).size(px(13.)).text_color(if customize_open { p.accent_text } else { p.text_secondary }))
-                                                    .child(t!("Özelleştir"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.this_pc_customize_open = !this.this_pc_customize_open;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
-                            )
                             .children(customize_bar)
-                            .when(show_folders, |d| d.child(section(t!("Kullanıcı klasörleri"))).child(folder_grid))
+                            .when(show_folders, |d| {
+                                d.child(
+                                    v_flex()
+                                        .gap_2p5()
+                                        .children(folders_hdr)
+                                        .when(!folders_collapsed, |b| b.child(folder_grid)),
+                                )
+                            })
                             .children(drive_sections)
                             .when(drive_count == 0 && !show_folders && !show_devices && !show_net, |d| {
                                 d.child(div().text_sm().text_color(p.text_secondary).child(t!("Gösterilecek sürücü yok. Bölümleri açmak için Özelleştir'e tıklayın.")))
                             })
-                            .when(show_devices, |d| d.child(section(t!("Cihazlar"))).child(device_grid))
-                            .when(show_net, |d| d.child(section(t!("Ağ konumları"))).child(net_grid)),
+                            .when(show_devices, |d| {
+                                d.child(
+                                    v_flex()
+                                        .gap_2p5()
+                                        .children(devices_hdr)
+                                        .when(!dev_collapsed, |b| b.child(device_grid)),
+                                )
+                            })
+                            .when(show_net, |d| {
+                                d.child(
+                                    v_flex()
+                                        .gap_2p5()
+                                        .children(net_hdr)
+                                        .when(!net_collapsed, |b| b.child(net_grid)),
+                                )
+                            }),
                     ),
             )
             .children(scrollbar)
@@ -17082,7 +17293,7 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &Properties, _, cx| {
                 // Home: the tile a click selected (a drive, a pinned folder, a recent item) is what Alt+Enter is about, whatever
                 // Settings says about the recent items' menu (issue 1456: Alt+Enter on a selected drive did nothing)
-                if let Some(p) = this.home_selected.clone().filter(|_| matches!(this.location(), Location::Home) && this.selection_paths().is_empty()) {
+                if let Some(p) = this.home_selected.clone().filter(|_| matches!(this.location(), Location::Home | Location::ThisPc) && this.selection_paths().is_empty()) {
                     crate::properties_view::open(vec![p], this.images.clone(), cx);
                     return;
                 }

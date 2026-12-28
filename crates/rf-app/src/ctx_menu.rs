@@ -891,16 +891,17 @@ impl FolderView {
                         });
                     }));
                 }
-            } else if rf_win::fileactions::is_disk_image(&p) && !in_archive && rf_win::fileactions::has_verb(&p, "mount") {
-                // a disk image: Windows' own Mount, which was only under "Show more options" (issue 310)
-                v.push(Item::action(t!("Bağla"), icon(L::Disc3), move |_, _| {
-                    let p = p.clone();
-                    rf_win::sta::run(move |owner| {
-                        if let Err(e) = rf_win::ctxmenu::invoke_verb(owner, &ShellTarget::One(p), "mount", cursor()) {
-                            log::warn!("mount: {e:#}");
-                        }
-                    });
-                }));
+            } else if rf_win::fileactions::is_disk_image(&p) && !in_archive {
+                // Native Explorer-free virtual disc mounting via virtdisk.dll (works even without Explorer or when
+                // another archive app claims .iso/.img file associations).
+                let mount_path = p.clone();
+                let unmount_path = p.clone();
+                v.push(Item::action(t!("Bağla"), icon(L::Disc3), act(me, move |_, _, cx| {
+                    cx.emit(FolderEvent::MountDiscImage(mount_path.clone()));
+                })));
+                v.push(Item::action(t!("Bağlantıyı kaldır"), icon(L::Eject), act(me, move |_, _, cx| {
+                    cx.emit(FolderEvent::UnmountDiscImage(unmount_path.clone()));
+                })));
             } else if rf_win::fileactions::is_inf(&p) && !in_archive && rf_win::fileactions::has_verb(&p, "install") {
                 // a setup information file: the Install verb Windows gives it which was only under Show more options (issue 3375)
                 v.push(Item::action(t!("Kur"), icon(L::Package), move |_, _| {

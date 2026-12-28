@@ -180,6 +180,11 @@ pub fn eject(drive_letter: char) -> anyhow::Result<()> {
     if t == 3 {
         return crate::device_eject::eject(letter);
     }
+    // optical / mounted virtual ISO/IMG CD-ROM: eject natively via IOCTL_STORAGE_EJECT_MEDIA
+    // so unmounting disc images works 100% Explorer-free without shell verbs.
+    if t == 5 && crate::disc_mount::eject_optical_drive(letter).is_ok() {
+        return Ok(());
+    }
 
     ensure_com();
     unsafe {

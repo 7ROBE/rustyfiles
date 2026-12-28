@@ -147,6 +147,7 @@ pub mod settingscat;
 pub mod stdhandles;
 pub mod shell;
 pub mod shellfolder;
+pub mod disc_mount;
 pub mod drive_tools;
 pub mod sys_util;
 pub mod sysstatus;
