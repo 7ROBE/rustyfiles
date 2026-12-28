@@ -133,8 +133,15 @@ impl DesktopView {
         let m = &ev.keystroke.modifiers;
         // Ctrl+Alt together is AltGr on Windows (Turkish Q: AltGr+Q = @): that is text
         let altgr = m.control && m.alt;
-        // Alt+F4 on the desktop asks how to shut down, as on Explorer's desktop (issue 4166)
+        // Alt+F4 on the desktop asks how to shut down, as on Explorer's desktop (issue 4166).
+        // With `shell_own_power_dialog` enabled (Milestone 8 default), opens our centered HyperGlass
+        // Power Dialog; when disabled, keeps the classic Windows box / Start Power menu route.
         if self.renaming.is_none() && !ev.is_held && alt_f4(&ev.keystroke.key, m.alt, m.control, m.shift, m.platform) {
+            if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_power_dialog) {
+                crate::power_dialog::open(cx);
+                cx.stop_propagation();
+                return;
+            }
             let explorer = rf_win::desktop::showdesktop::explorer_running();
             match shutdown_route(explorer) {
                 ShutdownRoute::WindowsBox => {

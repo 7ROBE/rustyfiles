@@ -589,6 +589,9 @@ impl LookWindow {
 
     fn open_with(&self) {
         let p = self.path.clone();
+        #[cfg(windows)]
+        std::thread::spawn(move || crate::open_with_dialog::open_or_windows_bg(p));
+        #[cfg(not(windows))]
         rf_win::sta::run(move |_| {
             if let Err(e) = rf_win::shell::open_with(&p) {
                 log::warn!("look open with: {e:#}");

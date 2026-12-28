@@ -1013,6 +1013,7 @@ impl Actions for GpuiActions<'_> {
 
     fn volume(&mut self, action: VolumeAction) {
         rf_win::shellhost::appcmd::volume_key(action);
+        crate::hw_osd::show_current_volume(self.cx);
     }
 
     fn apply(&mut self, effect: Effect) {

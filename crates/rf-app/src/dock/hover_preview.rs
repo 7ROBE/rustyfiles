@@ -641,9 +641,13 @@ impl Action {
 }
 
 fn actions(windows: &[WinRef], key: &str, single: bool) -> Vec<Vec<Action>> {
+    // Allow SMTC controls even when an app has multiple windows (e.g. two browser windows) on the
+    // first matching window when there is a single unambiguous SMTC session (Milestone 8).
+    let mut media_assigned = false;
     windows.iter().map(|&win| {
         let native = toolbar::buttons(win);
-        if native.is_empty() && single && let Some(s) = media::preview_media(win, key, None) {
+        if native.is_empty() && (single || !media_assigned) && let Some(s) = media::preview_media(win, key, None) {
+            media_assigned = true;
             return s.actions.iter().map(|&t| Action::Media(key.to_owned(), s.clone(), t)).collect();
         }
         native.into_iter().map(Action::Native).collect()

@@ -182,13 +182,17 @@ impl StartView {
                 Self::open_in_shell(path);
                 self.finish(cx);
             }
-            AppMenuItem::OpenWith | AppMenuItem::Properties => {
+            AppMenuItem::OpenWith => {
+                Self::let_it_come_forward();
+                crate::open_with_dialog::open_or_windows(path, cx);
+                self.finish(cx);
+            }
+            AppMenuItem::Properties => {
                 Self::let_it_come_forward();
                 // (on the shell's own thread, which lives on: the properties window is closed with the thread that opened it)
                 rf_win::sta::run(move |_| {
-                    let r = if item == AppMenuItem::OpenWith { rf_win::shell::open_with(&path) } else { rf_win::shell::properties(&path) };
-                    if let Err(e) = r {
-                        log::warn!("start: {item:?} of a recommended document: {e:#}");
+                    if let Err(e) = rf_win::shell::properties(&path) {
+                        log::warn!("start: Properties of a recommended document: {e:#}");
                     }
                 });
                 self.finish(cx);

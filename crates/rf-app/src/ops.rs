@@ -2524,6 +2524,9 @@ impl FolderView {
         if let Some(p) = self.selection_paths().into_iter().next() {
             crate::archive_view::with_real_items(cx, vec![p], move |real| {
                 if let Some(p) = real.into_iter().next() {
+                    #[cfg(windows)]
+                    std::thread::spawn(move || crate::open_with_dialog::open_or_windows_bg(p));
+                    #[cfg(not(windows))]
                     rf_win::sta::run(move |_| {
                         let _ = rf_win::shell::open_with(&p);
                     });

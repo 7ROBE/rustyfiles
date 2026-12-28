@@ -2990,6 +2990,18 @@ pub struct Settings {
     pub shell_win10_acrylic: bool,
     /// Periodically flush stale animation caches and trim idle working set in Shell mode every 5 minutes (Milestone 7, off by default).
     pub shell_idle_memory_trim: bool,
+    /// Native HyperGlass Desktop `Alt+F4` Power Dialog instead of Windows' legacy Shut Down box (Milestone 8).
+    pub shell_own_power_dialog: bool,
+    /// Last action selected inside the HyperGlass `Alt+F4` Power Dialog (0=Shutdown, 1=Restart, 2=Sleep, ...).
+    pub power_dialog_last_action: u8,
+    /// Placement / behavior of the Hardware Volume, Brightness & Media Key OSD (Milestone 8).
+    pub shell_hw_osd_mode: HwOsdMode,
+    /// Native HyperGlass "Open With" app picker replacing Windows' `OpenWith.exe` (Milestone 8).
+    pub shell_own_open_with: bool,
+    /// Intercept `winver` in Win+R / Command Palette with RustyFiles' HyperGlass About Windows card (Milestone 8).
+    pub shell_own_winver: bool,
+    /// Native HyperGlass Format Drive & Map Network Drive dialogs instead of Windows' Win32 dialogs (Milestone 8).
+    pub shell_own_drive_dialogs: bool,
     /// `desktop_live_wallpaper` was turned on by itself once, because Wallpaper Engine or Lively was seen running (`shell::cover`), or
     /// that was looked at and the user had it on already. Never again after that: turned off later, it is the user's choice.
     pub live_wallpaper_offered: bool,
@@ -3034,6 +3046,17 @@ pub enum ShellCplPref {
     #[default]
     Modern,
     Classic,
+}
+
+/// Settings -> Dock: Hardware Volume / Brightness / Media Key OSD style (Milestone 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HwOsdMode {
+    #[default]
+    BottomPill,
+    TopPill,
+    HyperIslandOnly,
+    WindowsDefault,
 }
 
 /// Settings -> Files: the number after the name of several items renamed to one name with F2 (issue 5754).
@@ -3800,6 +3823,12 @@ impl Default for Settings {
             shell_own_kbd_osd: true,
             shell_win10_acrylic: true,
             shell_idle_memory_trim: false,
+            shell_own_power_dialog: true,
+            power_dialog_last_action: 0,
+            shell_hw_osd_mode: HwOsdMode::BottomPill,
+            shell_own_open_with: true,
+            shell_own_winver: true,
+            shell_own_drive_dialogs: true,
             live_wallpaper_offered: false,
             live_wallpaper_notice_due: false,
             desktop_copy_windows: false,

@@ -180,6 +180,75 @@ pub fn ext_for_items(items: &[PathBuf]) -> Option<String> {
     items.iter().all(|p| ext(p).as_ref() == Some(&first)).then_some(first)
 }
 
+/// Grouped handlers for the native HyperGlass "Open With" picker (`Milestone 8`): recommended apps
+/// first, then all other registered handlers deduplicated by handler identity.
+#[derive(Debug, Clone, Default)]
+pub struct PickerApps {
+    pub recommended: Vec<App>,
+    pub others: Vec<App>,
+}
+
+/// Enumerates both recommended and other handlers for `ext` (e.g. `".png"`) with 24px icons.
+/// Blocking COM call — run on a background worker thread.
+pub fn picker_apps(ext: &str) -> PickerApps {
+    crate::shell::ensure_com();
+    let mut rec = Vec::new();
+    for app in enumerate(ext, ASSOC_FILTER_RECOMMENDED) {
+        push_handler(&mut rec, app);
+    }
+    let mut others = Vec::new();
+    for app in enumerate(ext, ASSOC_FILTER_NONE) {
+        if !rec.iter().any(|r| r.id == app.id) {
+            push_handler(&mut others, app);
+        }
+    }
+    for app in rec.iter_mut().chain(others.iter_mut()) {
+        app.icon = app_icon(&app.icon_location, app.icon_index);
+    }
+    PickerApps { recommended: rec, others }
+}
+
+/// Directly launches a user-picked `.exe` program passing `items` as arguments.
+pub fn invoke_exe(exe: &Path, items: &[PathBuf]) -> anyhow::Result<()> {
+    let mut cmd = std::process::Command::new(exe);
+    for item in items {
+        cmd.arg(item);
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
+/// Attempts to make the handler `id` the default app for `ext` (used by the "Always" button in
+/// the HyperGlass "Open With" picker). Uses `IAssocHandler::MakeDefault` when available, and also
+/// updates `HKCU\Software\Classes\<ext>` for direct `.exe` paths, then notifies the shell.
+pub fn set_default_for_ext(ext: &str, id: &str, exe_fallback: Option<&Path>) -> anyhow::Result<()> {
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+
+    crate::shell::ensure_com();
+    let ext_dot = if ext.starts_with('.') { ext.to_ascii_lowercase() } else { format!(".{}", ext.to_ascii_lowercase()) };
+    if let Some(h) = find_handler(&ext_dot, id) {
+        let desc = windows::core::HSTRING::from(format!("RustyFiles {ext_dot}"));
+        let _ = unsafe { h.MakeDefault(&desc) };
+    }
+    if let Some(exe) = exe_fallback {
+        let clean: String = ext_dot.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if !clean.is_empty() {
+            let progid = format!("rustyfiles.openwith.{clean}");
+            if let Ok(k) = windows_registry::CURRENT_USER.create(format!(r"Software\Classes\{progid}\shell\open\command")) {
+                let _ = k.set_string("", format!("\"{}\" \"%1\"", exe.display()));
+            }
+            if let Ok(k) = windows_registry::CURRENT_USER.create(format!(r"Software\Classes\{ext_dot}")) {
+                let _ = k.set_string("", &progid);
+            }
+            if let Ok(k) = windows_registry::CURRENT_USER.create(format!(r"Software\Classes\{ext_dot}\OpenWithProgids")) {
+                let _ = k.set_string(&progid, "");
+            }
+        }
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    Ok(())
+}
+
 /// Opens `items` with the handler whose identity is `id` for `ext`: re-enumerates the
 /// handlers on the calling thread (a shell STA, so the data object and the `Invoke` are
 /// on one apartment), finds the one by the identity the menu row carried and invokes it

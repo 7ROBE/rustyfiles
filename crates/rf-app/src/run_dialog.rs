@@ -556,6 +556,27 @@ mod win {
             self.selected = None;
             cx.notify();
 
+            let lower_cmd = raw.to_ascii_lowercase();
+            let own_winver = cx.try_global::<Settings>().map_or(true, |s| s.shell_own_winver);
+            if own_winver && matches!(lower_cmd.as_str(), "winver" | "winver.exe") {
+                let rec = raw.clone();
+                cx.background_executor().spawn(async move { let _ = record_mru(&rec); }).detach();
+                cx.defer(|cx| {
+                    close(false, cx);
+                    crate::sys_dialogs::open_about(cx);
+                });
+                return;
+            }
+            if matches!(lower_cmd.as_str(), "env" | "envvars" | "environment") {
+                let rec = raw.clone();
+                cx.background_executor().spawn(async move { let _ = record_mru(&rec); }).detach();
+                cx.defer(|cx| {
+                    close(false, cx);
+                    crate::sys_dialogs::open_env_vars(cx);
+                });
+                return;
+            }
+
             let shell_mode = crate::shell::live::current() == Some(ShellMode::Shell);
             let cmd_for_run = raw.clone();
             cx.spawn_in(window, async move |this, cx| {

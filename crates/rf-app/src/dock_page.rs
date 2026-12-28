@@ -1695,6 +1695,56 @@ fn tray_rows() -> Vec<Entry> {
             Control::Switch(|s| s.shell_idle_memory_trim, |s, v| s.shell_idle_memory_trim = v),
         ),
         e(
+            "shell-hw-osd-mode",
+            "shell_hw_osd_mode",
+            Tray,
+            dock,
+            L::Volume2,
+            t!("Ses, parlaklık ve medya tuşları göstergesi"),
+            Some(t!("Klavye ses, parlaklık ve medya tuşlarına basıldığında ekranda gösterilecek HyperGlass hap göstergesinin konumunu veya davranışını seçin.")),
+            Control::Pick(hw_osd_mode_of, set_hw_osd_mode, hw_osd_mode_choices),
+        ),
+        e(
+            "shell-own-power-dialog",
+            "shell_own_power_dialog",
+            Tray,
+            dock,
+            L::Power,
+            t!("Masaüstü Alt+F4 için HyperGlass güç penceresi"),
+            Some(t!("Masaüstünde Alt+F4'e basıldığında Windows'un eski kapatma kutusu yerine son seçimi hatırlayan HyperGlass güç kartını açar.")),
+            Control::Switch(|s| s.shell_own_power_dialog, |s, v| s.shell_own_power_dialog = v),
+        ),
+        e(
+            "shell-own-open-with",
+            "shell_own_open_with",
+            Tray,
+            dock,
+            L::AppWindow,
+            t!("HyperGlass Birlikte Aç penceresi"),
+            Some(t!("Dosya menülerinde ve masaüstünde Birlikte aç seçildiğinde Windows'un eski penceresi yerine aranabilir HyperGlass uygulama seçicisini açar.")),
+            Control::Switch(|s| s.shell_own_open_with, |s, v| s.shell_own_open_with = v),
+        ),
+        e(
+            "shell-own-drive-dialogs",
+            "shell_own_drive_dialogs",
+            Tray,
+            dock,
+            L::HardDrive,
+            t!("HyperGlass sürücü biçimlendirme ve ağ sürücüsü pencereleri"),
+            Some(t!("Sürücü sağ tık menüsünde Biçimlendir ve Ağ sürücüsüne bağlan işlemleri için rustyfiles'ın kendi HyperGlass pencerelerini kullanır.")),
+            Control::Switch(|s| s.shell_own_drive_dialogs, |s, v| s.shell_own_drive_dialogs = v),
+        ),
+        e(
+            "shell-own-winver",
+            "shell_own_winver",
+            Tray,
+            dock,
+            L::Monitor,
+            t!("Win+R içinde HyperGlass Windows Hakkında (winver)"),
+            Some(t!("Çalıştır penceresine winver yazıldığında donanım ve sürüm özeti sunan HyperGlass Windows Hakkında kartını açar.")),
+            Control::Switch(|s| s.shell_own_winver, |s, v| s.shell_own_winver = v),
+        ),
+        e(
             "dock-language-hint",
             "dock_language_hint",
             Tray,
@@ -2690,6 +2740,33 @@ fn shell_cpl_choices() -> Vec<(u8, String)> {
     ]
 }
 
+fn hw_osd_mode_of(s: &Settings) -> u8 {
+    match s.shell_hw_osd_mode {
+        crate::settings::HwOsdMode::BottomPill => 0,
+        crate::settings::HwOsdMode::TopPill => 1,
+        crate::settings::HwOsdMode::HyperIslandOnly => 2,
+        crate::settings::HwOsdMode::WindowsDefault => 3,
+    }
+}
+
+fn set_hw_osd_mode(s: &mut Settings, v: u8) {
+    s.shell_hw_osd_mode = match v {
+        1 => crate::settings::HwOsdMode::TopPill,
+        2 => crate::settings::HwOsdMode::HyperIslandOnly,
+        3 => crate::settings::HwOsdMode::WindowsDefault,
+        _ => crate::settings::HwOsdMode::BottomPill,
+    };
+}
+
+fn hw_osd_mode_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, t!("Alt orta hap (Dock üstü)").into()),
+        (1, t!("Üst orta hap").into()),
+        (2, t!("Yalnızca HyperIsland").into()),
+        (3, t!("Windows varsayılanı").into()),
+    ]
+}
+
 fn shell_health_card(p: &Palette) -> AnyElement {
     let h = rf_win::memory::suite_health();
     let (tier_lbl, tier_col) = match h.tier() {
@@ -3335,7 +3412,7 @@ mod tests {
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave", "dock_switcher_alt_tab_location", "dock_switcher_alt_tab_windows", "dock_switcher_win_alt_tab_location", "dock_switcher_win_alt_tab_windows", "shell_virtual_desktops", "dock_vdesktop_pill"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
-        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "shell_own_kbd_osd", "shell_cpl_mode", "shell_win10_acrylic", "shell_idle_memory_trim", "dock_language_hint"]);
+        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "shell_own_kbd_osd", "shell_cpl_mode", "shell_win10_acrylic", "shell_idle_memory_trim", "shell_hw_osd_mode", "shell_own_power_dialog", "shell_own_open_with", "shell_own_drive_dialogs", "shell_own_winver", "dock_language_hint"]);
     }
 
     /// "Reset to defaults" on a page puts back the settings one sees there: a row that moves to another page takes its reset along.

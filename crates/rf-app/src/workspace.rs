@@ -8812,16 +8812,33 @@ impl Workspace {
         // a drive's disk usage, in a tab of its own (it was offered only on Home: a Discord report)
         if root && !rf_win::localized::is_network(&path) {
             items.push(Item::action(t!("Disk kullanımını göster"), MenuIcon::Lucide(L::ChartPie), with(|ws, p, w, cx| ws.open_tab_beside(Location::DiskUsage(p), None, true, w, cx))));
+            #[cfg(windows)]
+            if let Some(letter) = rf_win::drive_tools::drive_letter_of(&path)
+                && !rf_win::drive_tools::is_protected_drive_letter(letter, rf_win::drive_tools::system_drive_letter())
+            {
+                items.push(Item::action(t!("Biçimlendir…"), MenuIcon::Lucide(L::HardDrive), move |_, cx| {
+                    crate::drive_dialogs::open_format(letter, cx);
+                }));
+            }
         }
-        // Windows' own Map / Disconnect network drive, on a drive's row (discussion 1063: they were in the command palette only, and
-        // were looked for here, as in File Explorer's This PC). Not on Linux, where there is no such window and the row did nothing.
+        // Map / Disconnect network drive: native HyperGlass dialog by default, or Windows' Win32 dialog when opted out.
         if !cfg!(target_os = "linux") && path.parent().is_none() {
-            items.push(Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), with(|_, _, w, _| {
+            items.push(Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), with(|_, _, w, cx| {
+                #[cfg(windows)]
+                if cx.global::<crate::settings::Settings>().shell_own_drive_dialogs {
+                    crate::drive_dialogs::open_map_drive(cx);
+                    return;
+                }
                 let owner = Self::hwnd(w).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
             })));
             if rf_win::localized::is_network(&path) {
-                items.push(Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::Network), with(|_, _, w, _| {
+                items.push(Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::Network), with(|_, _, w, cx| {
+                    #[cfg(windows)]
+                    if cx.global::<crate::settings::Settings>().shell_own_drive_dialogs {
+                        crate::drive_dialogs::open_map_drive(cx);
+                        return;
+                    }
                     let owner = Self::hwnd(w).unwrap_or(0);
                     std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
                 })));
@@ -15567,11 +15584,21 @@ impl Render for Workspace {
             // (issue 46: "Clicking on map network drive crashes and closes the explorer window").
             .on_action(cx.listener(|_, _: &RestartApp, _, cx| crate::restart(cx)))
             .on_action(cx.listener(|this, _: &SaveSession, window, cx| this.save_named_session(window, cx)))
-            .on_action(cx.listener(|_, _: &MapNetworkDrive, window, _| {
+            .on_action(cx.listener(|_, _: &MapNetworkDrive, window, cx| {
+                #[cfg(windows)]
+                if cx.global::<crate::settings::Settings>().shell_own_drive_dialogs {
+                    crate::drive_dialogs::open_map_drive(cx);
+                    return;
+                }
                 let owner = Self::hwnd(window).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
             }))
-            .on_action(cx.listener(|_, _: &DisconnectNetworkDrive, window, _| {
+            .on_action(cx.listener(|_, _: &DisconnectNetworkDrive, window, cx| {
+                #[cfg(windows)]
+                if cx.global::<crate::settings::Settings>().shell_own_drive_dialogs {
+                    crate::drive_dialogs::open_map_drive(cx);
+                    return;
+                }
                 let owner = Self::hwnd(window).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
             }))

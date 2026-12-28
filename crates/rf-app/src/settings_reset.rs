@@ -58,7 +58,7 @@ pub(crate) const KEEP_ALWAYS: &[&str] = &[
     "live_wallpaper_offered", "parts_unnamed_in_old_file", "quick_setup_clicked", 
     "seasonal_notice", "seasonal_strip_seen", "star_asked", "starts", "tip_answered_ms", 
     "tips_done", "tips_waiting", "whats_new_seen", 
-    "seasonal_reset_done", "sidebar_devices_split",
+    "seasonal_reset_done", "sidebar_devices_split", "power_dialog_last_action",
 ];
 
 /// Fields no reset touches: this machine's own history, the same ones an export leaves out

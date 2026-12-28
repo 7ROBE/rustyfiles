@@ -203,14 +203,22 @@ impl QuickSearch {
                     }
                 });
             }
-            (OpenWith | Properties, Target::Path { path, .. }) => {
+            (OpenWith, Target::Path { path, .. }) => {
+                let p = path.clone();
+                #[cfg(windows)]
+                std::thread::spawn(move || crate::open_with_dialog::open_or_windows_bg(p));
+                #[cfg(not(windows))]
+                rf_win::sta::run(move |_| {
+                    let _ = rf_win::shell::open_with(&p);
+                });
+            }
+            (Properties, Target::Path { path, .. }) => {
                 let p = path.clone();
                 let guard = LaunchGuard::new();
                 rf_win::sta::run(move |_| {
                     let _guard = guard;
-                    let result = if action == OpenWith { rf_win::shell::open_with(&p) } else { rf_win::shell::properties(&p) };
-                    if let Err(e) = result {
-                        log::warn!("quick search: {action:?}: {e:#}");
+                    if let Err(e) = rf_win::shell::properties(&p) {
+                        log::warn!("quick search: Properties: {e:#}");
                     }
                 });
             }

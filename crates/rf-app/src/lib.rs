@@ -38,6 +38,16 @@ mod cursor_blur;
 #[cfg(windows)]
 pub mod kbd_osd;
 #[cfg(windows)]
+pub mod hw_osd;
+#[cfg(windows)]
+pub mod power_dialog;
+#[cfg(windows)]
+pub mod open_with_dialog;
+#[cfg(windows)]
+pub mod drive_dialogs;
+#[cfg(windows)]
+pub mod sys_dialogs;
+#[cfg(windows)]
 pub mod tiling;
 mod convert_documents;
 mod aliases;
@@ -1806,6 +1816,18 @@ pub fn main() {
     let cast_flyout = std::env::args().nth(1).as_deref() == Some(cast_flyout::LAUNCH_ARG);
     // `--toast-preview`: visual preview of the native Fluent/HyperGlass toast banner stack
     let toast_preview = std::env::args().nth(1).as_deref() == Some(toast_banners::LAUNCH_ARG);
+    // Milestone 8 standalone HyperGlass system dialogs
+    let power_dialog_arg = std::env::args().nth(1).as_deref() == Some(power_dialog::LAUNCH_ARG);
+    let open_with_arg = (std::env::args().nth(1).as_deref() == Some(open_with_dialog::LAUNCH_ARG))
+        .then(|| std::env::args().nth(2).map(PathBuf::from))
+        .flatten();
+    let format_drive_arg = std::env::args()
+        .nth(1)
+        .and_then(|a| a.strip_prefix(drive_dialogs::FORMAT_ARG_PREFIX).and_then(|s| s.chars().next()));
+    let map_drive_arg = std::env::args().nth(1).as_deref() == Some(drive_dialogs::MAP_DRIVE_ARG);
+    let winver_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::WINVER_ARG);
+    let env_vars_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::ENV_VARS_ARG);
+    let m8_standalone = power_dialog_arg || open_with_arg.is_some() || format_drive_arg.is_some() || map_drive_arg || winver_arg || env_vars_arg;
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
     let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
@@ -1830,7 +1852,7 @@ pub fn main() {
         .nth(1)
         .map(|a| decode_file_uri_arg(a.trim().trim_matches('"')))
         .filter(|a| !a.is_empty());
-    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !run_dialog && !display_flyout && !cast_flyout && !toast_preview && !dock && !no_window && !background_start && !snip_only);
+    let arg = arg.filter(|_| !open_look_settings && pick.is_none() && !bar_preview && !quick_search && !run_dialog && !display_flyout && !cast_flyout && !toast_preview && !m8_standalone && !dock && !no_window && !background_start && !snip_only);
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
@@ -2285,7 +2307,7 @@ pub fn main() {
     rf_win::ctxmenu::on_active_look(|on| gpui_platform_windows::KEEP_ACTIVE_LOOK.store(on, std::sync::atomic::Ordering::Relaxed));
     gpui_platform_windows::hybrid::set_mode(settings::start_renderer_mode(dock));
     // (the first window on the CPU renderer or on the card: what this machine was like the last time, see `fast_start`)
-    fast_start::before_app(!dock && !bar_preview && pick.is_none() && !quick_search && !run_dialog && !display_flyout && !cast_flyout && !toast_preview && !snip_only && !no_window && !open_look_settings);
+    fast_start::before_app(!dock && !bar_preview && pick.is_none() && !quick_search && !run_dialog && !display_flyout && !cast_flyout && !toast_preview && !m8_standalone && !snip_only && !no_window && !open_look_settings);
     start_mark("before the app");
     run_ui(rf_ui::Interface::Workspace, move |cx| {
         ui_stall::start(cx);
@@ -2382,6 +2404,20 @@ pub fn main() {
             None if display_flyout => display_flyout::open(cx),
             None if cast_flyout => cast_flyout::open(cx),
             None if toast_preview => toast_banners::open_preview(cx),
+            None if power_dialog_arg => power_dialog::open(cx),
+            None if open_with_arg.is_some() => {
+                if let Some(p) = open_with_arg.clone() {
+                    open_with_dialog::open(p, cx);
+                }
+            }
+            None if format_drive_arg.is_some() => {
+                if let Some(letter) = format_drive_arg {
+                    drive_dialogs::open_format(letter, cx);
+                }
+            }
+            None if map_drive_arg => drive_dialogs::open_map_drive(cx),
+            None if winver_arg => sys_dialogs::open_about(cx),
+            None if env_vars_arg => sys_dialogs::open_env_vars(cx),
             // started by the dock for its file search: no window, no tray icon; it ends by itself when nobody searches for a while
             None if no_window => search_pipe::watch_idle(cx),
             // the start at sign-in: everything but the window
