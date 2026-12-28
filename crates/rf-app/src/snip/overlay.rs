@@ -103,9 +103,19 @@ impl Render for OverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
         let (w, h) = (f32::from(size.width), f32::from(size.height));
-        let (m, target, limit, mode) = {
+        let (m, target, limit, mode, freeform_pts) = {
             let st = self.state.read(cx);
-            (st.model.monitors()[self.ix], st.model.highlight(), st.model.limit(), st.model.mode())
+            (
+                st.model.monitors()[self.ix],
+                st.model.highlight(),
+                st.model.limit(),
+                st.model.mode(),
+                if st.model.mode() == model::Mode::Freeform {
+                    st.model.freeform_points().to_vec()
+                } else {
+                    Vec::new()
+                },
+            )
         };
         let hole = target.map(|r| geom::to_local(&m, r));
         let dim: Hsla = hsla(0.0, 0.0, 0.0, DIM);
@@ -123,9 +133,20 @@ impl Render for OverlayView {
             root = root.child(div().absolute().left(px(x)).top(px(y)).w(px(sw)).h(px(sh)).bg(dim));
         }
         if let Some((x, y, hw, hh)) = hole.and_then(|r| plan::clip_to(r, w, h)) {
-            // the outline: thicker in the window mode (it points at a thing) than around a region
-            let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(accent());
-            root = root.child(if mode == model::Mode::Window { outline.border_4() } else { outline.border_1() });
+            let outline_col = if mode == model::Mode::Record { rgb(0xEF4444).into() } else { accent() };
+            // the outline: thicker in the window/record mode than around a region
+            let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(outline_col);
+            root = root.child(if matches!(mode, model::Mode::Window | model::Mode::Record) { outline.border_4() } else { outline.border_1() });
+        }
+        // Freeform lasso trail points
+        if !freeform_pts.is_empty() {
+            let col = accent();
+            for &(px_s, py_s) in freeform_pts.iter().step_by(2) {
+                if m.rect.contains(px_s, py_s) {
+                    let (lx, ly, ..) = geom::to_local(&m, Rect::new(px_s, py_s, px_s + 1, py_s + 1));
+                    root = root.child(div().absolute().left(px(lx - 2.0)).top(px(ly - 2.0)).size(px(4.5)).rounded_full().bg(col));
+                }
+            }
         }
         if let Some(r) = target {
             // the label goes to the overlay that holds its corner

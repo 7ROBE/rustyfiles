@@ -748,6 +748,16 @@ mod tests {
     }
 
     #[test]
+    fn snip_after_defaults_to_editor_and_roundtrips() {
+        use rf_settings::SnipAfterPref;
+        let def = Settings::default();
+        assert_eq!(def.snip_after, SnipAfterPref::Editor);
+        let custom = Settings { snip_after: SnipAfterPref::Inline, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap();
+        assert_eq!(back.snip_after, SnipAfterPref::Inline);
+    }
+
+    #[test]
     fn shell_clip_panel_is_off_by_default() {
         assert!(!Settings::default().shell_clip_panel);
         assert!(!Settings::parse_lenient("").unwrap().shell_clip_panel, "a file from before the switch reads it as off");

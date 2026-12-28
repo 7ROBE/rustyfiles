@@ -36,10 +36,13 @@
 //! | `toolbar.rs` | Bölge / Pencere / Tam ekran and the close button, on HyperGlass |
 //! | `notice.rs` | "Panoya kopyalandı" and Kaydet, in the dock's tone |
 
+mod editor;
 mod finish;
 mod notice;
 mod overlay;
+mod pin;
 pub mod plan;
+mod record_bar;
 mod toolbar;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -72,6 +75,8 @@ pub fn is_arg(first: Option<&str>) -> bool {
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 /// Threads that are cutting and copying (between the release and the notice).
 static WORKING: AtomicUsize = AtomicUsize::new(0);
+/// A delayed capture countdown (3s / 5s / 10s) is in flight.
+static DELAYING: AtomicBool = AtomicBool::new(false);
 /// This process is `--snip`: it ends when the snip is over.
 static STANDALONE: AtomicBool = AtomicBool::new(false);
 
@@ -107,6 +112,10 @@ impl Global for NoticeHost {}
 /// close would take the others and the notice with it as left-overs of the last window (`last_window::settle`).
 pub fn going_on(cx: &App) -> bool {
     !plan::nothing_left(CAPTURING.load(Ordering::Relaxed), WORKING.load(Ordering::Relaxed), cx.has_global::<Session>(), cx.has_global::<NoticeHost>())
+        || DELAYING.load(Ordering::Relaxed)
+        || editor::is_open(cx)
+        || record_bar::is_recording(cx)
+        || pin::has_pins()
 }
 
 /// A snip is over; a `--snip` process has nothing more to do when nothing of it is left.
@@ -331,6 +340,27 @@ fn full_virtual_rect(monitors: &[Monitor]) -> Option<Rect> {
         bottom = bottom.max(m.rect.bottom);
     }
     Some(Rect::new(left, top, right, bottom))
+}
+
+/// Starts RustyFiles' built-in Snipping Tool directly (bypassing external HyperSnip).
+pub fn start_own_public(cx: &mut App) {
+    start_own(cx);
+}
+
+/// Closes the current capture overlay and starts a fresh capture after `secs` seconds (3s / 5s / 10s timer).
+pub fn start_delayed(secs: u64, cx: &mut App) {
+    DELAYING.store(true, Ordering::Relaxed);
+    close_session(cx);
+    let secs = secs.clamp(1, 30);
+    log::info!("snip: delayed capture scheduled in {secs}s");
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_secs(secs)).await;
+        cx.update(|cx| {
+            DELAYING.store(false, Ordering::Relaxed);
+            start_own(cx);
+        });
+    })
+    .detach();
 }
 
 /// The built-in snip: the screen is captured on a thread, then the overlay opens. An overlay that is already up is closed and the
@@ -600,38 +630,103 @@ pub(crate) fn ui_font(cx: &App) -> gpui::SharedString {
     cx.global::<rf_ui::Theme>().font_family.clone()
 }
 
-/// The user took `region` (device px of the virtual screen): the overlay goes away at once and the rest happens on a thread.
+/// The user took `region` (device px of the virtual screen): routes Record mode to the H.264 MP4
+/// recorder, and routes image captures to the HyperGlass Snip Editor / Inline Annotate / CopyOnly
+/// according to `Settings::snip_after`.
 fn take(region: Rect, cx: &mut App) {
     let Some(session) = close_session(cx) else { return };
-    let (sources, monitors) = {
+    let (sources, monitors, mode, freeform_pts) = {
         let st = session.state.read(cx);
-        (st.sources.clone(), st.model.monitors().to_vec())
+        (
+            st.sources.clone(),
+            st.model.monitors().to_vec(),
+            st.model.mode(),
+            st.model.freeform_points().to_vec(),
+        )
     };
     drop(session);
+
+    if mode == rf_win::snip::model::Mode::Record {
+        record_bar::start(region, cx);
+        return;
+    }
+
     let on = plan::notice_monitor(&region, &monitors);
-    let autosave = cx.try_global::<Settings>().is_some_and(|s| s.snip_autosave);
-    if cx.try_global::<Settings>().is_some_and(|s| s.snip_sound) {
+    let (autosave, after_pref, play_sound) = cx
+        .try_global::<Settings>()
+        .map_or((false, crate::settings::SnipAfterPref::Editor, true), |s| (s.snip_autosave, s.snip_after, s.snip_sound));
+    if play_sound {
         rf_win::sound::shutter();
     }
     work_begin();
     let (tx, rx) = futures::channel::oneshot::channel();
+    let is_freeform = mode == rf_win::snip::model::Mode::Freeform && freeform_pts.len() >= 3;
     let spawned = std::thread::Builder::new().name("rf-snip-copy".into()).spawn(move || {
-        let made = finish::run(&sources, region, autosave);
-        // (the pictures go with this thread: the memory is back before the notice has been read)
+        let parts: Vec<rf_win::snip::frame::Part<'_>> = sources
+            .iter()
+            .map(|s| rf_win::snip::frame::Part {
+                rect: s.rect,
+                width: s.width,
+                height: s.height,
+                bgra: s.image.as_bytes(0).unwrap_or(&[]),
+            })
+            .collect();
+        let mut cut_frame = rf_win::snip::frame::crop_parts(&parts, region);
+        if is_freeform {
+            if let Some(ref mut f) = cut_frame {
+                let local_poly: Vec<(f32, f32)> = freeform_pts
+                    .iter()
+                    .map(|&(px, py)| ((px - region.left) as f32, (py - region.top) as f32))
+                    .collect();
+                rf_core::snip_annot::apply_freeform_mask_bgra(&mut f.bgra, f.width, f.height, &local_poly);
+            }
+        }
+        // In CopyOnly mode run the standard notice pipeline; in Editor/Inline mode also copy immediately
+        // to clipboard (matching Windows 11 Snipping Tool) and hand the Frame straight to the Editor.
+        let made = if after_pref == crate::settings::SnipAfterPref::CopyOnly {
+            if let Some(ref f) = cut_frame {
+                let dir = if autosave { rf_win::snip::save::screenshots_dir() } else { None };
+                let now = rf_win::snip::save::local_time();
+                let one = [rf_win::snip::frame::Part {
+                    rect: Rect::new(0, 0, f.width as i32, f.height as i32),
+                    width: f.width,
+                    height: f.height,
+                    bgra: &f.bgra,
+                }];
+                match rf_win::snip::clip::SystemClipboard::new() {
+                    Ok(mut clip) => finish::process(&one, Rect::new(0, 0, f.width as i32, f.height as i32), dir.as_deref(), &mut clip, &now),
+                    Err(_) => finish::run(&sources, region, autosave),
+                }
+            } else {
+                finish::Made::failed("the region could not be cut")
+            }
+        } else {
+            if let Some(ref f) = cut_frame {
+                let formats = rf_win::snip::encode::Formats::of(f);
+                if let Ok(mut clip) = rf_win::snip::clip::SystemClipboard::new() {
+                    let _ = rf_win::snip::clip::write(&mut clip, &formats);
+                }
+            }
+            finish::Made::failed("")
+        };
         drop(sources);
-        let _ = tx.send(made);
+        let _ = tx.send((made, cut_frame));
     });
     if let Err(e) = spawned {
-        // (the failure notice first: a `--snip` process ends when nothing is left, and the notice is what is left)
         fail(&format!("the copy thread could not be started: {e}"), &monitors, cx);
         return work_end(cx);
     }
     cx.spawn(async move |cx| {
-        let made = rx.await;
+        let res = rx.await;
         cx.update(|cx| {
             WORKING.fetch_sub(1, Ordering::Relaxed);
-            match made {
-                Ok(m) => open_notice(m, on, &monitors, cx),
+            match res {
+                Ok((m, Some(frame))) if after_pref != crate::settings::SnipAfterPref::CopyOnly => {
+                    let _ = m;
+                    let inline = after_pref == crate::settings::SnipAfterPref::Inline;
+                    editor::open(frame, region, inline, autosave, cx);
+                }
+                Ok((m, _)) => open_notice(m, on, &monitors, cx),
                 Err(_) => ended(cx),
             }
         });
@@ -689,12 +784,25 @@ fn close_notice(cx: &mut App) {
 
 /// The Settings page's card for the one setting.
 pub fn settings_cards(p: &crate::theme::Palette, s: &Settings) -> Vec<AnyElement> {
+    use crate::settings::SnipAfterPref;
     use rf_ui::IconName as L;
+    let after_choices = vec![
+        (SnipAfterPref::Editor, t!("Düzenleyici penceresinde aç").into()),
+        (SnipAfterPref::Inline, t!("Ekran üzerinde hızlı işaretle").into()),
+        (SnipAfterPref::CopyOnly, t!("Yalnızca panoya kopyala").into()),
+    ];
     vec![
         crate::settings_view::section(p, t!("Ekran alıntısı (rustyfiles'ın kendi)")),
         // (when the key starts it, once for the group, not inside the first card's line: keylayer.rs `combos_wanted` takes
         // Win+Shift+S only in shell mode, design 2.4, F8)
         crate::settings_spec::note_line(p, t!("Win+Shift+S onu yalnızca rustyfiles Windows kabuğuyken başlatır; öbür durumda denetim merkezindeki düğmeyi ya da rustyfiles.exe --snip'i kullanın."), false).into_any_element(),
+        crate::settings_view::card(
+            p,
+            L::Pencil,
+            t!("Alıntı alındıktan sonra"),
+            Some(t!("Ekran alıntısı sonrası HyperGlass düzenleyiciyi (OCR, hızlı karartma, ok/metin/çizim, kırpma, sabitleme), ekran üzeri hızlı işaretlemeyi ya da anında panoya kopyalamayı seçin.")),
+            crate::settings_view::dropdown("snip-after", p, s.snip_after, after_choices, |s, v| s.snip_after = v),
+        ),
         crate::settings_view::card(
             p,
             L::Scissors,

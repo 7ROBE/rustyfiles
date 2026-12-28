@@ -17,14 +17,21 @@ use crate::glass_watch::{self, PopupGlass};
 use crate::t;
 
 /// The buttons, in order: the mode, its icon, its name.
-fn modes() -> [(Mode, L, &'static str); 3] {
-    [(Mode::Region, L::Crop, t!("Bölge")), (Mode::Window, L::AppWindow, t!("Pencere")), (Mode::Screen, L::Monitor, t!("Tam ekran"))]
+fn modes() -> [(Mode, L, &'static str); 5] {
+    [
+        (Mode::Region, L::Crop, t!("Bölge")),
+        (Mode::Freeform, L::PenTool, t!("Serbest biçim")),
+        (Mode::Window, L::AppWindow, t!("Pencere")),
+        (Mode::Screen, L::Monitor, t!("Tam ekran")),
+        (Mode::Record, L::Video, t!("Kayıt")),
+    ]
 }
 
 pub struct ToolbarView {
     state: Entity<State>,
     hwnd: isize,
     dark: bool,
+    delay_secs: u64,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
     _sub: Subscription,
@@ -33,7 +40,15 @@ pub struct ToolbarView {
 impl ToolbarView {
     pub fn new(state: Entity<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&state, |_, _, cx| cx.notify());
-        ToolbarView { state, hwnd: crate::look::window::hwnd_of(window), dark: rf_win::accent::system_is_dark(), popup: None, _watch: None, _sub: sub }
+        ToolbarView {
+            state,
+            hwnd: crate::look::window::hwnd_of(window),
+            dark: rf_win::accent::system_is_dark(),
+            delay_secs: 0,
+            popup: None,
+            _watch: None,
+            _sub: sub,
+        }
     }
 
     /// The window has its place and is shown: the glass goes behind it. A window that cannot get glass keeps the plain fill.
@@ -75,23 +90,52 @@ impl Render for ToolbarView {
         let mut bar = h_flex().id("snip-toolbar").size_full().font_family(super::ui_font(cx)).bg(fill).px(px(8.)).gap(px(4.)).items_center().text_color(look.pal.text().hsla()).text_size(px(13.));
         for (i, (mode, icon, label)) in modes().into_iter().enumerate() {
             let on = mode == current;
+            let rec_accent = mode == Mode::Record;
             bar = bar.child(
                 h_flex()
                     .id(("snip-mode", i))
                     .h(px(36.))
-                    .px(px(12.))
-                    .gap(px(7.))
+                    .px(px(10.))
+                    .gap(px(6.))
                     .items_center()
                     .rounded(px(8.))
                     .cursor_pointer()
-                    .when(on, |d| d.bg(look.accent).text_color(look.on_accent))
+                    .when(on && !rec_accent, |d| d.bg(look.accent).text_color(look.on_accent))
+                    .when(on && rec_accent, |d| d.bg(rgb(0xEF4444)).text_color(gpui::white()))
                     .when(!on, |d| d.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
                     .child(Icon::new(icon).size(icon::MD))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx))),
             );
         }
-        bar.child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
+        // Delay timer button (cycles 3s -> 5s -> 10s and immediately restarts snip after countdown)
+        let next_delay = match self.delay_secs {
+            0 => 3u64,
+            3 => 5,
+            5 => 10,
+            _ => 3,
+        };
+        bar = bar.child(div().w(px(1.)).h(px(22.)).mx(px(3.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
+            h_flex()
+                .id("snip-delay")
+                .h(px(36.))
+                .px(px(9.))
+                .gap(px(5.))
+                .flex_shrink_0()
+                .items_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(pressed))
+                .tooltip(move |_, cx| rf_ui::tooltip::label(t!("Gecikmeli yakalama (3s / 5s / 10s)"), cx))
+                .child(Icon::new(L::Timer).size(icon::MD))
+                .child(format!("{next_delay}s"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.delay_secs = next_delay;
+                    cx.defer(move |cx| super::start_delayed(next_delay, cx));
+                })),
+        );
+        bar.child(div().w(px(1.)).h(px(22.)).mx(px(3.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
             h_flex()
                 .id("snip-close")
                 .size(px(36.))
@@ -115,10 +159,12 @@ mod tests {
     use super::{Mode, modes};
 
     #[test]
-    fn the_buttons_are_the_three_modes_in_the_order_of_the_brief_and_the_region_one_is_the_default() {
+    fn the_buttons_are_the_five_modes_and_the_region_one_is_the_default() {
         let m = modes();
-        assert_eq!(m.map(|(mode, ..)| mode), [Mode::Region, Mode::Window, Mode::Screen]);
+        assert_eq!(m.map(|(mode, ..)| mode), [Mode::Region, Mode::Freeform, Mode::Window, Mode::Screen, Mode::Record]);
         assert_eq!(Mode::default(), Mode::Region);
-        crate::dock_page::while_turkish(|| assert_eq!(modes().map(|(.., label)| label), ["Bölge", "Pencere", "Tam ekran"]));
+        crate::dock_page::while_turkish(|| {
+            assert_eq!(modes().map(|(.., label)| label), ["Bölge", "Serbest biçim", "Pencere", "Tam ekran", "Kayıt"])
+        });
     }
 }

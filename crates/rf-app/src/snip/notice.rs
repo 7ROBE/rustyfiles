@@ -186,6 +186,33 @@ impl NoticeView {
         .detach();
     }
 
+    /// `Düzenle`: decodes the PNG into a BGRA frame and opens the full HyperGlass Snipping Tool Editor.
+    fn open_in_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(png) = self.png.clone() else { return };
+        cx.spawn(async move |_, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move {
+                    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok()?.to_rgba8();
+                    let (w, h) = (img.width(), img.height());
+                    let mut bgra = img.into_raw();
+                    for px in bgra.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                    Some(rf_win::snip::frame::Frame { width: w, height: h, bgra })
+                })
+                .await;
+            if let Some(frame) = decoded {
+                let _ = cx.update(|cx| {
+                    super::close_notice_window(cx);
+                    let r = rf_core::desktop::geom::Rect::new(0, 0, frame.width as i32, frame.height as i32);
+                    super::editor::open(frame, r, false, false, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     /// `Kaydet`: the PNG is written on a thread of its own.
     fn save(&mut self, cx: &mut Context<Self>) {
         let Some(png) = self.png.clone() else { return };
@@ -264,6 +291,25 @@ impl Render for NoticeView {
                     .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(text_line.unwrap_or(headline_text(headline))))
                     .child(div().truncate().text_size(px(12.)).text_color(look.pal.text_secondary().hsla()).child(subtitle(&self.outcome, self.saving, self.text.as_ref()))),
             )
+            .when(self.png.is_some(), |d| {
+                d.child(
+                    div()
+                        .id("snip-edit")
+                        .h(px(30.))
+                        .px(px(12.))
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .rounded(px(7.))
+                        .bg(look.pal.field_fill().hsla())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(pressed))
+                        .text_size(px(13.))
+                        .child(t!("Düzenle"))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_in_editor(cx))),
+                )
+            })
             .when(offer_text, |d| {
                 d.child(
                     div()

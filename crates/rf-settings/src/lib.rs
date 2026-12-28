@@ -635,6 +635,19 @@ pub enum WinAnimWorkspacePref {
     Off,
 }
 
+/// What happens right after taking a screenshot with RustyFiles' built-in Snipping Tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnipAfterPref {
+    /// Open the full HyperGlass Snipping Tool preview & annotation editor (Windows Snipping Tool style).
+    #[default]
+    Editor,
+    /// Open compact inline on-screen annotation controls right over the captured region (HyperSnip style).
+    Inline,
+    /// Copy immediately to clipboard and show the compact HyperGlass toast notice (with Edit / OCR / Save).
+    CopyOnly,
+}
+
 impl DockAppsWhere {
     /// The rule `rf_win::dock::monitors` works with, on the main screen's dock (`home`) or another's.
     pub fn rule_on(self, home: bool) -> rf_win::dock::monitors::AppsWhere {
@@ -2928,6 +2941,8 @@ pub struct Settings {
     /// (off: the dock's shell hook drops that flight, as since 1.1.6; Discord, 2026-12-10: "app windows lose their transitions").
     /// See `shell/taskbar_hide.rs`.
     pub dock_minimize_flight: bool,
+    /// What happens after taking a snip: open HyperGlass Snip Editor (default), inline on-screen annotate, or instant copy.
+    pub snip_after: SnipAfterPref,
     /// Every screen snip is also saved to Pictures\Screenshots without asking (off: it is only copied to the clipboard, and the
     /// notice's Kaydet button saves it by hand). See `snip/`.
     pub snip_autosave: bool,
@@ -3617,7 +3632,7 @@ impl Default for Settings {
             dock_hypertask: false,
             dock_task_manager_program: String::new(),
             hypertask_key: false,
-            hypersnip_snip: true,
+            hypersnip_snip: false,
             dock_clock_seconds: false,
             dock_clock_hide_date: false,
             dock_battery_level: false,
@@ -3743,6 +3758,7 @@ impl Default for Settings {
             dock_hide_volume_popup: false,
             // on by default since 1.3.2 (the user, 2026-12-19: windows should keep their minimize motion; a genie into the Dock comes as a choice)
             dock_minimize_flight: true,
+            snip_after: SnipAfterPref::Editor,
             snip_autosave: false,
             snip_sound: true,
             dock_one_switch: false,

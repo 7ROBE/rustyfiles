@@ -15,10 +15,14 @@ pub enum Mode {
     /// Bölge: a rectangle the user drags.
     #[default]
     Region,
+    /// Serbest biçim: a freehand lasso polygon the user draws.
+    Freeform,
     /// Pencere: the window under the pointer.
     Window,
     /// Tam ekran: the monitor under the pointer.
     Screen,
+    /// Kayıt: drag a region to record an H.264 MP4 screen video.
+    Record,
 }
 
 /// What an event decided.
@@ -40,14 +44,16 @@ pub struct Model {
     windows: Vec<Win>,
     limit: Rect,
     pointer: Option<Pt>,
-    /// Where the button went down in the region mode.
+    /// Where the button went down in the region/record mode.
     drag_from: Option<Pt>,
+    /// Freehand screen-pixel path collected during `Mode::Freeform`.
+    freeform_pts: Vec<Pt>,
 }
 
 impl Model {
     pub fn new(monitors: Vec<Monitor>, windows: Vec<Win>) -> Model {
         let limit = geom::virtual_screen(&monitors);
-        Model { mode: Mode::Region, monitors, windows, limit, pointer: None, drag_from: None }
+        Model { mode: Mode::Region, monitors, windows, limit, pointer: None, drag_from: None, freeform_pts: Vec::new() }
     }
 
     pub fn mode(&self) -> Mode {
@@ -70,28 +76,64 @@ impl Model {
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.drag_from = None;
+        self.freeform_pts.clear();
+    }
+
+    pub fn freeform_points(&self) -> &[Pt] {
+        &self.freeform_pts
     }
 
     pub fn pointer_moved(&mut self, p: Pt) {
         self.pointer = Some(p);
+        if self.mode == Mode::Freeform && self.drag_from.is_some() {
+            if self.freeform_pts.last().is_none_or(|&(lx, ly)| (lx - p.0).abs() + (ly - p.1).abs() >= 3) {
+                self.freeform_pts.push(p);
+            }
+        }
     }
 
     /// The left button went down at `p`.
     pub fn press(&mut self, p: Pt) {
         self.pointer = Some(p);
-        if self.mode == Mode::Region {
+        if matches!(self.mode, Mode::Region | Mode::Record | Mode::Freeform) {
             self.drag_from = Some(p);
+            self.freeform_pts.clear();
+            if self.mode == Mode::Freeform {
+                self.freeform_pts.push(p);
+            }
         }
+    }
+
+    fn freeform_bounds(&self) -> Option<Rect> {
+        if self.freeform_pts.len() < 3 {
+            return None;
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for &(x, y) in &self.freeform_pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let r = Rect::new(min_x, min_y, max_x, max_y).intersect(&self.limit);
+        (r.width() >= 4 && r.height() >= 4).then_some(r)
     }
 
     /// The left button came up at `p`: a finished drag, or a click.
     pub fn release(&mut self, p: Pt) -> Outcome {
         self.pointer = Some(p);
         match self.mode {
-            Mode::Region => match self.drag_from.take() {
+            Mode::Region | Mode::Record => match self.drag_from.take() {
                 Some(from) => geom::region_of_drag(from, p, &self.limit).map_or(Outcome::Pending, Outcome::Take),
                 None => Outcome::Pending,
             },
+            Mode::Freeform => {
+                if self.drag_from.take().is_none() {
+                    return Outcome::Pending;
+                }
+                self.freeform_pts.push(p);
+                self.freeform_bounds().map_or(Outcome::Pending, Outcome::Take)
+            }
             Mode::Window => self.window_under(p).map_or(Outcome::Pending, Outcome::Take),
             Mode::Screen => self.screen_under(p).map_or(Outcome::Pending, Outcome::Take),
         }
@@ -100,6 +142,7 @@ impl Model {
     /// Escape, a right click, the close button.
     pub fn cancel(&mut self) -> Outcome {
         self.drag_from = None;
+        self.freeform_pts.clear();
         Outcome::Cancel
     }
 
@@ -122,10 +165,11 @@ impl Model {
     pub fn highlight(&self) -> Option<Rect> {
         let p = self.pointer?;
         match self.mode {
-            Mode::Region => {
+            Mode::Region | Mode::Record => {
                 let from = self.drag_from?;
                 geom::region_of_drag(from, p, &self.limit)
             }
+            Mode::Freeform => self.freeform_bounds(),
             Mode::Window => self.window_under(p),
             Mode::Screen => self.screen_under(p),
         }

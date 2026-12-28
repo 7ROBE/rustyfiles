@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rf_core::tiling::{
-    Direction, TileRect, TilingManager, TilingMode, WorkspaceKey, ZoneRect, default_custom_zones,
-    find_neighbor, hit_zone, parse_zones,
+    Direction, SnapPreset, TileRect, TilingManager, TilingMode, WorkspaceKey, ZoneRect,
+    default_custom_zones, find_neighbor, hit_zone, parse_zones, snap_assist_remaining_rect,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -83,7 +83,19 @@ impl Default for Config {
     }
 }
 
-/// Live snapshot for the Shift-drag / top-edge transparent HyperGlass drop-zone overlay.
+/// Geometry & hover state of the Windows 11-style compact HyperGlass Top Snap Bar shown when
+/// dragging a window to the top screen edge.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopSnapBarState {
+    /// Physical screen rect of the centered top pill bar.
+    pub bar_rect: TileRect,
+    /// Six preset layouts shown side-by-side inside the bar.
+    pub presets: Vec<Vec<ZoneRect>>,
+    /// Currently hovered `(preset_index, zone_index)` inside the bar.
+    pub hovered_tile: Option<(usize, usize)>,
+}
+
+/// Live snapshot for the Shift-drag / edge-drag / Top Snap Bar transparent HyperGlass overlay.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragOverlayState {
     pub hwnd: isize,
@@ -93,6 +105,17 @@ pub struct DragOverlayState {
     pub zones: Vec<ZoneRect>,
     pub hovered: Option<usize>,
     pub gap: i32,
+    /// When `Some`, renders the compact HyperGlass Top Snap Bar pill at top-center (and `zones`
+    /// holds the single full-screen drop preview for the hovered tile, if any).
+    pub top_bar: Option<TopSnapBarState>,
+}
+
+/// Request sent to `rf-app::tiling` to open Snap Assist after a drag-drop half snap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapAssistRequest {
+    pub exclude_hwnd: isize,
+    pub remaining: TileRect,
+    pub monitor: isize,
 }
 
 /// Request sent to `rf-app::tiling` when hovering a window's Maximize button (`HTMAXBUTTON`).
@@ -127,6 +150,8 @@ struct Engine {
     top_edge_latched: bool,
     flyout_request: Option<SnapFlyoutRequest>,
     flyout_listener: Option<Arc<dyn Fn() + Send + Sync>>,
+    assist_request: Option<SnapAssistRequest>,
+    assist_listener: Option<Arc<dyn Fn() + Send + Sync>>,
     hover: Option<HoverTrack>,
     saved_reg: SavedWindowsSnapReg,
     thread: Option<JoinHandle<()>>,
@@ -154,6 +179,8 @@ fn engine() -> &'static Mutex<Engine> {
             top_edge_latched: false,
             flyout_request: None,
             flyout_listener: None,
+            assist_request: None,
+            assist_listener: None,
             hover: None,
             saved_reg: SavedWindowsSnapReg::default(),
             thread: None,
@@ -202,6 +229,15 @@ pub fn set_flyout_listener(cb: Arc<dyn Fn() + Send + Sync>) {
 
 pub fn take_flyout_request() -> Option<SnapFlyoutRequest> {
     engine().lock().flyout_request.take()
+}
+
+/// Registers a wake callback notified when dropping a window into a half zone should open Snap Assist.
+pub fn set_assist_listener(cb: Arc<dyn Fn() + Send + Sync>) {
+    engine().lock().assist_listener = Some(cb);
+}
+
+pub fn take_assist_request() -> Option<SnapAssistRequest> {
+    engine().lock().assist_request.take()
 }
 
 /// Current Shift-drag drop-zone overlay state (`None` when not dragging in a zone).
@@ -761,6 +797,54 @@ pub fn on_desktop_changed() {
     });
 }
 
+/// Computes the compact Windows 11-style HyperGlass Top Snap Bar geometry and hit-tests `(cx, cy)`.
+/// Shared by both the drag poller (`rf-win`) and the overlay renderer (`rf-app`). Pure.
+pub fn compute_top_snap_bar(work: TileRect, scale: f32, custom_zones: &[ZoneRect], cx: i32, cy: i32) -> TopSnapBarState {
+    let presets: Vec<Vec<ZoneRect>> = vec![
+        SnapPreset::Halves.zones(),
+        SnapPreset::WideLeft.zones(),
+        SnapPreset::LeftAndStack.zones(),
+        SnapPreset::ThreeColumns.zones(),
+        SnapPreset::Quarters.zones(),
+        if custom_zones.is_empty() { default_custom_zones() } else { custom_zones.to_vec() },
+    ];
+    let s = scale.max(1.0);
+    let n = presets.len() as f32;
+    let card_w = (88.0 * s).round() as i32;
+    let card_h = (52.0 * s).round() as i32;
+    let card_gap = (10.0 * s).round() as i32;
+    let pad_x = (14.0 * s).round() as i32;
+    let pad_y = (11.0 * s).round() as i32;
+    let top_margin = (10.0 * s).round() as i32;
+
+    let bar_w = (n as i32) * card_w + ((n as i32) - 1) * card_gap + 2 * pad_x;
+    let bar_h = card_h + 2 * pad_y;
+    let bar_l = work.left + (work.width() - bar_w) / 2;
+    let bar_t = work.top + top_margin;
+    let bar_rect = TileRect::from_xywh(bar_l, bar_t, bar_w, bar_h);
+
+    let mut hovered_tile = None;
+    for (pi, zones) in presets.iter().enumerate() {
+        let cl = bar_l + pad_x + (pi as i32) * (card_w + card_gap);
+        let ct = bar_t + pad_y;
+        if cx < cl || cx > cl + card_w || cy < ct || cy > ct + card_h {
+            continue;
+        }
+        let fx = (cx - cl) as f32 / (card_w.max(1) as f32);
+        let fy = (cy - ct) as f32 / (card_h.max(1) as f32);
+        for (zi, z) in zones.iter().enumerate() {
+            if fx >= z.x && fx <= z.x + z.w && fy >= z.y && fy <= z.y + z.h {
+                hovered_tile = Some((pi, zi));
+                break;
+            }
+        }
+        if hovered_tile.is_some() {
+            break;
+        }
+    }
+    TopSnapBarState { bar_rect, presets, hovered_tile }
+}
+
 fn poll_shift_drag() {
     let drag_h = DRAG_HWND.load(Ordering::Relaxed);
     if drag_h == 0 || !is_alive(drag_h) {
@@ -773,7 +857,12 @@ fn poll_shift_drag() {
     };
     let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT_I32) } < 0;
     let work = to_tile_rect(screen.work);
+    let scale = crate::dock::monitors::displays()
+        .into_iter()
+        .find(|d| d.info.handle == screen.handle)
+        .map_or(1.0, |d| (d.info.dpi as f32 / 96.0).max(1.0));
     let at_top_edge = cy <= work.top + 12;
+    let latch_limit = work.top + (132.0 * scale).round() as i32;
     let at_left_edge = cx <= work.left + 8;
     let at_right_edge = cx >= work.right - 8;
 
@@ -781,7 +870,7 @@ fn poll_shift_drag() {
         let mut e = engine().lock();
         if at_top_edge && e.cfg.replace_windows_snap_layouts {
             e.top_edge_latched = true;
-        } else if cy > work.top + 180 {
+        } else if cy > latch_limit {
             e.top_edge_latched = false;
         }
         (
@@ -799,11 +888,24 @@ fn poll_shift_drag() {
     }
 
     // Priority:
-    // 1. Shift-drag OR latched top-edge drag -> full HyperGlass Custom Zones (replaces Win11 Snap Bar).
-    // 2. Left/right screen edge drag (when replacing Windows snap) -> native HyperGlass half/quarter snap!
-    let (zones, hovered) = if (shift_drag && shift_down) || (replace_snap && top_latched) {
+    // 1. Shift-drag -> full-screen HyperGlass Custom Zones.
+    // 2. Top-edge drag -> Windows 11-style compact HyperGlass Top Snap Bar (all 6 layouts + live preview).
+    // 3. Left/right screen edge drag -> native HyperGlass half/quarter snap preview.
+    let (zones, hovered, top_bar) = if shift_drag && shift_down {
         let h = hit_zone(&custom_zones, work, gap, gap, cx, cy);
-        (custom_zones, h)
+        (custom_zones, h, None)
+    } else if replace_snap && top_latched {
+        let bar = compute_top_snap_bar(work, scale, &custom_zones, cx, cy);
+        let (z, h) = if let Some((pi, zi)) = bar.hovered_tile {
+            if let Some(zone) = bar.presets.get(pi).and_then(|p| p.get(zi)).copied() {
+                (vec![zone], Some(0))
+            } else {
+                (Vec::new(), None)
+            }
+        } else {
+            (Vec::new(), None)
+        };
+        (z, h, Some(bar))
     } else if replace_snap && (at_left_edge || at_right_edge) {
         let corner_h = (work.height() / 5).max(80);
         let z = match (at_left_edge, cy <= work.top + corner_h, cy >= work.bottom - corner_h) {
@@ -814,17 +916,13 @@ fn poll_shift_drag() {
             (false, _, true) => ZoneRect::new(0.5, 0.5, 0.5, 0.5),
             (false, _, _) => ZoneRect::new(0.5, 0.0, 0.5, 1.0),
         };
-        (vec![z], Some(0))
+        (vec![z], Some(0), None)
     } else {
         clear_drag_overlay();
         return;
     };
 
-    let scale = crate::dock::monitors::displays()
-        .into_iter()
-        .find(|d| d.info.handle == screen.handle)
-        .map_or(1.0, |d| (d.info.dpi as f32 / 96.0).max(1.0));
-    let next = DragOverlayState { hwnd: drag_h, monitor: screen.handle, work, scale, zones, hovered, gap };
+    let next = DragOverlayState { hwnd: drag_h, monitor: screen.handle, work, scale, zones, hovered, gap, top_bar };
     let changed = {
         let mut e = engine().lock();
         if e.drag_overlay.as_ref() != Some(&next) {
@@ -1016,6 +1114,20 @@ unsafe extern "system" fn winevent_proc(
                         let rect = zone.to_pixel_rect(ov.work, ov.gap, ov.gap);
                         let target = if drag_h != 0 { drag_h } else { raw };
                         snap_window_to_rect(target, rect);
+                        if let Some(rem) = snap_assist_remaining_rect(rect, ov.work) {
+                            let cb = {
+                                let mut e = engine().lock();
+                                e.assist_request = Some(SnapAssistRequest {
+                                    exclude_hwnd: target,
+                                    remaining: rem,
+                                    monitor: ov.monitor,
+                                });
+                                e.assist_listener.clone()
+                            };
+                            if let Some(f) = cb {
+                                f();
+                            }
+                        }
                         return;
                     }
                 }
@@ -1209,5 +1321,24 @@ mod tests {
         assert!(!is_tileable_style(app_style, WS_EX_TOOLWINDOW.0, false, Some("notepad.exe"), &excl));
         assert!(!is_tileable_style(WS_CAPTION.0, 0, false, Some("dialog.exe"), &excl), "fixed-size dialogs must float");
         assert!(!is_tileable_style(app_style, 0, false, Some("Taskmgr.exe"), &excl));
+    }
+
+    #[test]
+    fn top_snap_bar_geometry_and_hit_testing_work_cleanly() {
+        let work = TileRect::new(0, 0, 2560, 1400);
+        let custom = default_custom_zones();
+        let bar = compute_top_snap_bar(work, 1.0, &custom, 0, 0);
+        assert_eq!(bar.presets.len(), 6);
+        assert!(bar.bar_rect.left > 0 && bar.bar_rect.right < 2560);
+        assert_eq!(bar.hovered_tile, None);
+        // Hover left half of preset 0 (50/50)
+        let left_tile_x = bar.bar_rect.left + 14 + 20;
+        let left_tile_y = bar.bar_rect.top + 11 + 26;
+        let hit0 = compute_top_snap_bar(work, 1.0, &custom, left_tile_x, left_tile_y);
+        assert_eq!(hit0.hovered_tile, Some((0, 0)));
+        // Hover right half of preset 0 (50/50)
+        let right_tile_x = bar.bar_rect.left + 14 + 68;
+        let hit1 = compute_top_snap_bar(work, 1.0, &custom, right_tile_x, left_tile_y);
+        assert_eq!(hit1.hovered_tile, Some((0, 1)));
     }
 }

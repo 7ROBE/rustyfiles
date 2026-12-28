@@ -26,4 +26,6 @@ pub mod frame;
 pub mod geom;
 pub mod model;
 pub mod place;
+pub mod record;
 pub mod save;
+pub mod text_draw;

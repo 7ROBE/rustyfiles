@@ -4,6 +4,7 @@
 //! - Shift-Drag visual drop-zone overlay (transparent, click-through, created on demand, destroyed immediately on drop)
 //! - Interactive Visual Zone & Layout Editor (pick template, split vertical/horizontal, delete zone, save to Settings)
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,7 +15,9 @@ use rf_core::tiling::{
     snap_assist_remaining_rect, split_zone_horizontal, split_zone_vertical,
 };
 use rf_ui::{FluentBuilder as _, Icon, IconName as L};
+use rf_win::dock::icons::icon_bgra_chain;
 use rf_win::dock::panel as geo;
+use rf_win::switcher::thumbs::{Dwm, Picture, ThumbSet};
 use rf_win::tiling::{DragOverlayState, SnapFlyoutRequest};
 
 use crate::glass_watch::{self, PopupGlass};
@@ -22,6 +25,11 @@ use crate::t;
 use crate::theme::Palette as ThemePalette;
 
 const RIM_CAP: f32 = 1.0;
+
+fn bgra_to_render_image(b: rf_win::thumbs::Bgra) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
 
 fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
     c.a = a;
@@ -177,6 +185,8 @@ fn open_snap_layouts_inner(
 struct SnapLayoutsView {
     hwnd: isize,
     target_hwnd: isize,
+    target_title: String,
+    target_icon: Option<Arc<RenderImage>>,
     mon_handle: isize,
     cur_mode: TilingMode,
     custom_zones: Vec<ZoneRect>,
@@ -188,6 +198,7 @@ struct SnapLayoutsView {
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
     _hover_guard: Option<Task<()>>,
+    _icon_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
     been_active: bool,
 }
@@ -217,9 +228,32 @@ impl SnapLayoutsView {
             cx.defer(|cx| close_snap_layouts(cx));
             false
         });
+        let icon_task = (target_hwnd != 0).then(|| {
+            cx.spawn(async move |this, cx| {
+                let found = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let listing = rf_win::switcher::list(rf_win::switcher::ComRoute::OwnThread, rf_win::switcher::Options::default());
+                        let item = listing.items.into_iter().find(|it| it.hwnd == target_hwnd)?;
+                        let title = item.title.clone();
+                        let img = icon_bgra_chain(&item.icon_chain(), 24).ok().and_then(bgra_to_render_image);
+                        Some((title, img))
+                    })
+                    .await;
+                if let Some((title, img)) = found {
+                    let _ = this.update(cx, |this, cx| {
+                        this.target_title = title;
+                        this.target_icon = img;
+                        cx.notify();
+                    });
+                }
+            })
+        });
         Self {
             hwnd: crate::look::window::hwnd_of(window),
             target_hwnd,
+            target_title: String::new(),
+            target_icon: None,
             mon_handle,
             cur_mode,
             custom_zones,
@@ -231,6 +265,7 @@ impl SnapLayoutsView {
             popup: None,
             _watch: None,
             _hover_guard: None,
+            _icon_task: icon_task,
             _subs: vec![sub],
             been_active: false,
         }
@@ -405,8 +440,24 @@ impl Render for SnapLayoutsView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(Icon::new(L::LayoutGrid).size(px(15.)).text_color(theme.accent))
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Yerleşim ve Döşeme"))),
+                            .min_w_0()
+                            .when_some(self.target_icon.clone(), |d, ic| {
+                                d.child(img(ic).size(px(16.)).rounded(px(3.)))
+                            })
+                            .when(self.target_icon.is_none(), |d| {
+                                d.child(Icon::new(L::LayoutGrid).size(px(15.)).text_color(theme.accent))
+                            })
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Yerleşim ve Döşeme")))
+                            .when(!self.target_title.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_secondary)
+                                        .max_w(px(210.))
+                                        .truncate()
+                                        .child(format!("· {}", self.target_title)),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -494,6 +545,7 @@ pub fn close_snap_assist(cx: &mut App) {
     let Some(active) = cx.try_global::<ActiveSnapAssist>().map(|a| a.handle) else { return };
     cx.remove_global::<ActiveSnapAssist>();
     let _ = active.update(cx, |v, window, _| {
+        v.thumbs = None;
         v.popup = None;
         window.remove_window();
     });
@@ -530,15 +582,22 @@ pub fn maybe_open_snap_assist_after_hotkey(snapped_hwnd: isize, cx: &mut App) {
     .detach();
 }
 
+const ASSIST_PAD: f32 = 14.0;
+const ASSIST_HEADER_H: f32 = 30.0;
+const ASSIST_GAP: f32 = 10.0;
+const ASSIST_CARD_W: f32 = 210.0;
+const ASSIST_CARD_H: f32 = 152.0;
+const ASSIST_CARD_PAD: f32 = 8.0;
+const ASSIST_PREVIEW_H: f32 = 108.0;
+
 pub fn open_snap_assist(exclude_hwnd: isize, remaining: TileRect, mon_handle: isize, cx: &mut App) {
     close_snap_assist(cx);
     let listing = rf_win::switcher::list(rf_win::switcher::ComRoute::OwnThread, rf_win::switcher::Options::default());
-    let items: Vec<(isize, String)> = listing
+    let items: Vec<rf_win::switcher::SwitchItem> = listing
         .items
         .into_iter()
         .filter(|it| it.hwnd != exclude_hwnd && it.monitor == mon_handle && !it.title.trim().is_empty())
-        .take(8)
-        .map(|it| (it.hwnd, it.title))
+        .take(9)
         .collect();
     if items.is_empty() {
         return;
@@ -549,9 +608,16 @@ pub fn open_snap_assist(exclude_hwnd: isize, remaining: TileRect, mon_handle: is
         .map_or(1.0, |d| (d.info.dpi as f32 / 96.0).max(1.0));
     let dark = rf_win::accent::system_is_dark();
 
-    let panel_w: f32 = ((remaining.width() as f32 / scale) - 48.0).clamp(280.0, 440.0);
-    let rows = items.len().min(6) as f32;
-    let panel_h: f32 = 54.0 + rows * 38.0;
+    let avail_w = (remaining.width() as f32 / scale) - 36.0;
+    let avail_h = (remaining.height() as f32 / scale) - 36.0;
+    let max_cols = (((avail_w - ASSIST_PAD * 2.0 + ASSIST_GAP) / (ASSIST_CARD_W + ASSIST_GAP)).floor() as usize).clamp(1, 3);
+    let cols = items.len().min(max_cols).max(1);
+    let max_rows = (((avail_h - ASSIST_PAD * 2.0 - ASSIST_HEADER_H + ASSIST_GAP) / (ASSIST_CARD_H + ASSIST_GAP)).floor() as usize).clamp(1, 3);
+    let shown_items: Vec<rf_win::switcher::SwitchItem> = items.into_iter().take(cols * max_rows).collect();
+    let rows = (shown_items.len() + cols - 1) / cols;
+
+    let panel_w = (ASSIST_PAD * 2.0 + (cols as f32) * ASSIST_CARD_W + ((cols - 1) as f32) * ASSIST_GAP).max(260.0);
+    let panel_h = ASSIST_PAD * 2.0 + ASSIST_HEADER_H + (rows as f32) * ASSIST_CARD_H + ((rows.saturating_sub(1)) as f32) * ASSIST_GAP;
     let w_px = (panel_w * scale).round() as i32;
     let h_px = (panel_h * scale).round() as i32;
     let left = remaining.left + (remaining.width() - w_px) / 2;
@@ -575,7 +641,7 @@ pub fn open_snap_assist(exclude_hwnd: isize, remaining: TileRect, mon_handle: is
     };
 
     let Ok(handle) = cx.open_window_sync(opts, move |window, cx| {
-        cx.new(|cx| SnapAssistView::new(items, remaining, dark, window, cx))
+        cx.new(|cx| SnapAssistView::new(shown_items, cols, scale, remaining, dark, window, cx))
     }) else {
         return;
     };
@@ -597,18 +663,33 @@ pub fn open_snap_assist(exclude_hwnd: isize, remaining: TileRect, mon_handle: is
 
 struct SnapAssistView {
     hwnd: isize,
-    items: Vec<(isize, String)>,
+    items: Vec<rf_win::switcher::SwitchItem>,
+    cols: usize,
+    scale: f32,
+    selected: usize,
     target_rect: TileRect,
     dark: bool,
     focus: FocusHandle,
     popup: Option<PopupGlass>,
+    thumbs: Option<ThumbSet<Dwm>>,
+    pictures: Vec<Option<Picture>>,
+    icons: HashMap<isize, Arc<RenderImage>>,
+    _icon_tasks: Vec<Task<()>>,
     _watch: Option<Task<()>>,
     _subs: Vec<Subscription>,
     been_active: bool,
 }
 
 impl SnapAssistView {
-    fn new(items: Vec<(isize, String)>, target_rect: TileRect, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        items: Vec<rf_win::switcher::SwitchItem>,
+        cols: usize,
+        scale: f32,
+        target_rect: TileRect,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.been_active = true;
@@ -620,24 +701,91 @@ impl SnapAssistView {
             cx.defer(|cx| close_snap_assist(cx));
             false
         });
+        let count = items.len();
         Self {
             hwnd: crate::look::window::hwnd_of(window),
             items,
+            cols: cols.max(1),
+            scale: scale.max(1.0),
+            selected: 0,
             target_rect,
             dark,
             focus: cx.focus_handle(),
             popup: None,
+            thumbs: None,
+            pictures: vec![None; count],
+            icons: HashMap::new(),
+            _icon_tasks: Vec::new(),
             _watch: None,
             _subs: vec![sub],
             been_active: false,
         }
     }
 
+    fn card_preview_rect_px(&self, i: usize) -> rf_win::dock::Rect {
+        let col = i % self.cols;
+        let row = i / self.cols;
+        let cx_lg = ASSIST_PAD + (col as f32) * (ASSIST_CARD_W + ASSIST_GAP) + ASSIST_CARD_PAD;
+        let cy_lg = ASSIST_PAD + ASSIST_HEADER_H + (row as f32) * (ASSIST_CARD_H + ASSIST_GAP) + ASSIST_CARD_PAD;
+        let cw_lg = ASSIST_CARD_W - ASSIST_CARD_PAD * 2.0;
+        let ch_lg = ASSIST_PREVIEW_H;
+        let l = (cx_lg * self.scale).round() as i32;
+        let t = (cy_lg * self.scale).round() as i32;
+        let r = ((cx_lg + cw_lg) * self.scale).round() as i32;
+        let b = ((cy_lg + ch_lg) * self.scale).round() as i32;
+        rf_win::dock::Rect::new(l, t, r, b)
+    }
+
     fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.popup = Some(PopupGlass::start_dock_panel_thin_rim(self.hwnd, self.dark, RIM_CAP));
         self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
+        // Register live DWM thumbnails directly into each card's preview rectangle.
+        let cards: Vec<(isize, bool, rf_win::dock::Rect)> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (it.hwnd, it.no_live_picture(), self.card_preview_rect_px(i)))
+            .collect();
+        let mut set = ThumbSet::new(Dwm, self.hwnd);
+        self.pictures = set.show(&cards).into_iter().map(Some).collect();
+        self.thumbs = Some(set);
+        // Load crisp app icons asynchronously off the UI thread.
+        let side = (32.0 * self.scale).round().clamp(24.0, 64.0) as u32;
+        for it in &self.items {
+            let hwnd = it.hwnd;
+            let chain = it.icon_chain();
+            let task = cx.spawn(async move |this, cx| {
+                let img = cx
+                    .background_executor()
+                    .spawn(async move { icon_bgra_chain(&chain, side).ok().and_then(bgra_to_render_image) })
+                    .await;
+                if let Some(img) = img {
+                    let _ = this.update(cx, |this, cx| {
+                        this.icons.insert(hwnd, img);
+                        cx.notify();
+                    });
+                }
+            });
+            self._icon_tasks.push(task);
+        }
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    fn choose(&self, idx: usize, cx: &mut Context<Self>) {
+        let Some(item) = self.items.get(idx) else { return };
+        let win_h = item.hwnd;
+        let gap = cx.try_global::<crate::settings::Settings>().map_or(8, |s| s.shell_tiling_gap as i32);
+        let target = self.target_rect.inset(gap);
+        cx.defer(move |cx| {
+            close_snap_assist(cx);
+            cx.background_executor()
+                .spawn(async move {
+                    rf_win::tiling::snap_window_to_rect(win_h, target);
+                    rf_win::window::bring_to_front_quietly(win_h);
+                })
+                .detach();
+        });
     }
 }
 
@@ -646,12 +794,89 @@ impl Render for SnapAssistView {
         let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
         let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
         let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.07) } else { with_alpha(gpui::black(), 0.06) };
-        let gap = cx.try_global::<crate::settings::Settings>().map_or(8, |s| s.shell_tiling_gap as i32);
-        let target = self.target_rect.inset(gap);
+        let wash = if self.dark { with_alpha(gpui::white(), 0.06) } else { with_alpha(gpui::black(), 0.05) };
+        let thumb_bg = if self.dark { with_alpha(gpui::black(), 0.24) } else { with_alpha(gpui::black(), 0.06) };
+
+        let count = self.items.len();
+        let cols = self.cols;
+        let mut cards = Vec::with_capacity(count);
+        for (i, it) in self.items.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let x = ASSIST_PAD + (col as f32) * (ASSIST_CARD_W + ASSIST_GAP);
+            let y = ASSIST_PAD + ASSIST_HEADER_H + (row as f32) * (ASSIST_CARD_H + ASSIST_GAP);
+            let selected = i == self.selected;
+            let icon = self.icons.get(&it.hwnd).cloned();
+            let has_live = matches!(self.pictures.get(i).copied().flatten(), Some(Picture::Live(_)));
+            let title = it.title.clone();
+
+            cards.push(
+                div()
+                    .id(("snap-assist-card", i))
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(ASSIST_CARD_W))
+                    .h(px(ASSIST_CARD_H))
+                    .p(px(ASSIST_CARD_PAD))
+                    .rounded(px(10.))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(with_alpha(theme.accent, 0.22)).border_color(theme.accent)
+                    })
+                    .when(!selected, |d| {
+                        d.bg(wash).border_color(border).hover(|s| {
+                            s.bg(with_alpha(theme.accent, 0.16)).border_color(with_alpha(theme.accent, 0.75))
+                        })
+                    })
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        // Preview box (DWM paints live window thumbnail right over this rect)
+                        div()
+                            .w_full()
+                            .h(px(ASSIST_PREVIEW_H))
+                            .rounded(px(6.))
+                            .bg(thumb_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(!has_live, |d| {
+                                d.when_some(icon.clone(), |d, ic| d.child(img(ic).size(px(40.)).rounded(px(6.))))
+                                    .when(icon.is_none(), |d| {
+                                        d.child(Icon::new(L::AppWindow).size(px(32.)).text_color(theme.text_secondary))
+                                    })
+                            }),
+                    )
+                    .child(
+                        // Bottom app icon + window title row
+                        div()
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .when_some(icon, |d, ic| d.child(img(ic).size(px(16.)).rounded(px(3.)).flex_shrink_0()))
+                            .when(self.icons.get(&it.hwnd).is_none(), |d| {
+                                d.child(div().flex_shrink_0().child(Icon::new(L::AppWindow).size(px(14.)).text_color(theme.text_secondary)))
+                            })
+                            .child(div().text_xs().truncate().child(title)),
+                    )
+                    .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        if *on && this.selected != i {
+                            this.selected = i;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose(i, cx))),
+            );
+        }
 
         div()
             .id("snap-assist-root")
+            .relative()
             .size_full()
             .rounded(px(14.))
             .bg(fill)
@@ -659,58 +884,47 @@ impl Render for SnapAssistView {
             .border_color(border)
             .text_color(theme.text)
             .track_focus(&self.focus)
-            .on_key_down(|ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    cx.defer(|cx| close_snap_assist(cx));
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                match ev.keystroke.key.as_str() {
+                    "escape" => cx.defer(|cx| close_snap_assist(cx)),
+                    "enter" => this.choose(this.selected, cx),
+                    "right" | "tab" if count > 0 => {
+                        this.selected = (this.selected + 1) % count;
+                        cx.notify();
+                    }
+                    "left" if count > 0 => {
+                        this.selected = (this.selected + count - 1) % count;
+                        cx.notify();
+                    }
+                    "down" if count > 0 => {
+                        this.selected = (this.selected + cols).min(count - 1);
+                        cx.notify();
+                    }
+                    "up" if count > 0 => {
+                        this.selected = this.selected.saturating_sub(cols);
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-            })
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_1p5()
+            }))
             .child(
                 div()
+                    .absolute()
+                    .left(px(ASSIST_PAD))
+                    .top(px(ASSIST_PAD))
+                    .h(px(ASSIST_HEADER_H - 6.0))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .pb_1()
                     .child(Icon::new(L::Columns2).size(px(14.)).text_color(theme.accent))
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(t!("Diğer yarıyı doldur"))),
             )
-            .children(self.items.iter().enumerate().map(|(i, (h, title))| {
-                let win_h = *h;
-                div()
-                    .id(("snap-assist-item", i))
-                    .h(px(32.))
-                    .px_2p5()
-                    .rounded(px(7.))
-                    .bg(wash)
-                    .border_1()
-                    .border_color(transparent_black())
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .truncate()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(with_alpha(theme.accent, 0.24)).border_color(theme.accent))
-                    .child(title.clone())
-                    .on_click(move |_, _, cx| {
-                        cx.defer(move |cx| {
-                            close_snap_assist(cx);
-                            cx.background_executor()
-                                .spawn(async move {
-                                    rf_win::tiling::snap_window_to_rect(win_h, target);
-                                    rf_win::window::bring_to_front_quietly(win_h);
-                                })
-                                .detach();
-                        });
-                    })
-            }))
+            .children(cards)
     }
 }
 
 // ================================================================================================
-// 3. Shift-Drag Drop-Zone Overlay (zero-idle: opens ONLY while Shift-dragging, closes on release)
+// 3. Shift-Drag Drop-Zone & Windows 11-Style Compact HyperGlass Top Snap Bar Overlay
 // ================================================================================================
 
 struct ActiveDragOverlay {
@@ -730,12 +944,18 @@ impl Render for DragOverlayView {
         let scale = self.state.scale.max(1.0);
         let work = self.state.work;
         let gap = self.state.gap;
+        let show_numbers = self.state.top_bar.is_none() && self.state.zones.len() > 1;
+        let bg_dim = if self.state.top_bar.is_some() {
+            transparent_black()
+        } else {
+            with_alpha(gpui::black(), 0.14)
+        };
 
-        div()
+        let mut root = div()
             .id("tiling-drag-overlay")
             .relative()
             .size_full()
-            .bg(with_alpha(gpui::black(), 0.16))
+            .bg(bg_dim)
             .children(self.state.zones.iter().enumerate().map(|(i, z)| {
                 let px_r = z.to_pixel_rect(work, gap, gap);
                 let l = (px_r.left - work.left) as f32 / scale;
@@ -752,29 +972,90 @@ impl Render for DragOverlayView {
                     .rounded(px(14.))
                     .border_2()
                     .when(active, |d| {
-                        d.bg(with_alpha(theme.accent, 0.34))
-                            .border_color(theme.accent)
+                        d.bg(with_alpha(theme.accent, 0.28)).border_color(theme.accent)
                     })
                     .when(!active, |d| {
                         d.bg(if self.dark { with_alpha(gpui::white(), 0.08) } else { with_alpha(gpui::black(), 0.08) })
                             .border_color(if self.dark { with_alpha(gpui::white(), 0.28) } else { with_alpha(gpui::black(), 0.25) })
                     })
+                    .when(show_numbers, |d| {
+                        d.flex().items_center().justify_center().child(
+                            div()
+                                .size(px(40.))
+                                .rounded_full()
+                                .bg(if active { theme.accent } else { with_alpha(gpui::black(), 0.48) })
+                                .text_color(gpui::white())
+                                .font_weight(FontWeight::BOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(format!("{}", i + 1)),
+                        )
+                    })
+            }));
+
+        // Compact Windows 11-style HyperGlass Top Snap Bar pill centered along the top edge
+        if let Some(ref bar) = self.state.top_bar {
+            let bl = (bar.bar_rect.left - work.left) as f32 / scale;
+            let bt = (bar.bar_rect.top - work.top) as f32 / scale;
+            let bw = bar.bar_rect.width() as f32 / scale;
+            let bh = bar.bar_rect.height() as f32 / scale;
+            let bar_bg = if self.dark { with_alpha(rgb(0x16181D).into(), 0.88) } else { with_alpha(rgb(0xF5F7FA).into(), 0.90) };
+            let bar_border = if self.dark { with_alpha(gpui::white(), 0.20) } else { with_alpha(gpui::black(), 0.16) };
+            let tile_idle = if self.dark { with_alpha(gpui::white(), 0.13) } else { with_alpha(gpui::black(), 0.10) };
+            let tile_border = if self.dark { with_alpha(gpui::white(), 0.22) } else { with_alpha(gpui::black(), 0.18) };
+            let card_w: f32 = 88.0;
+            let card_h: f32 = 52.0;
+            let pad: f32 = 3.0;
+
+            root = root.child(
+                div()
+                    .id("hyperglass-top-snap-bar")
+                    .absolute()
+                    .left(px(bl))
+                    .top(px(bt))
+                    .w(px(bw))
+                    .h(px(bh))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .rounded(px(14.))
+                    .bg(bar_bg)
+                    .border_1()
+                    .border_color(bar_border)
+                    .shadow_lg()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .child(
+                    .gap(px(10.))
+                    .children(bar.presets.iter().enumerate().map(|(pi, zones)| {
                         div()
-                            .size(px(40.))
-                            .rounded_full()
-                            .bg(if active { theme.accent } else { with_alpha(gpui::black(), 0.45) })
-                            .text_color(gpui::white())
-                            .font_weight(FontWeight::BOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(format!("{}", i + 1)),
-                    )
-            }))
+                            .relative()
+                            .w(px(card_w))
+                            .h(px(card_h))
+                            .flex_shrink_0()
+                            .children(zones.iter().enumerate().map(|(zi, z)| {
+                                let x = z.x * card_w + pad * 0.5;
+                                let y = z.y * card_h + pad * 0.5;
+                                let w = (z.w * card_w - pad).max(8.0);
+                                let h = (z.h * card_h - pad).max(8.0);
+                                let active = bar.hovered_tile == Some((pi, zi));
+                                div()
+                                    .absolute()
+                                    .left(px(x))
+                                    .top(px(y))
+                                    .w(px(w))
+                                    .h(px(h))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .when(active, |d| {
+                                        d.bg(with_alpha(theme.accent, 0.72)).border_color(gpui::white())
+                                    })
+                                    .when(!active, |d| d.bg(tile_idle).border_color(tile_border))
+                            }))
+                    })),
+            );
+        }
+
+        root
     }
 }
 
@@ -868,6 +1149,25 @@ pub fn init_drag_overlay_watcher(cx: &mut App) {
             while frx.try_recv().is_ok() {}
             if let Some(req) = rf_win::tiling::take_flyout_request() {
                 let _ = cx.update(|cx| open_snap_layouts_at(req, cx));
+            }
+        }
+    })
+    .detach();
+
+    let (atx, mut arx) = futures::channel::mpsc::unbounded::<()>();
+    rf_win::tiling::set_assist_listener(Arc::new(move || {
+        let _ = atx.unbounded_send(());
+    }));
+    cx.spawn(async move |cx| {
+        use futures::StreamExt as _;
+        while arx.next().await.is_some() {
+            while arx.try_recv().is_ok() {}
+            if let Some(req) = rf_win::tiling::take_assist_request() {
+                let _ = cx.update(|cx| {
+                    if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_snap_assist && s.shell_tiling_enabled) {
+                        open_snap_assist(req.exclude_hwnd, req.remaining, req.monitor, cx);
+                    }
+                });
             }
         }
     })

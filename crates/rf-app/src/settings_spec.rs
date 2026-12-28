@@ -807,6 +807,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("emoji_panel_stay_open", Some(ShortcutsGlobal), Child),
     p("usb_stop_hotkey", Some(ShortcutsGlobal), Top),
     p("usb_stop_hotkey_keys", Some(ShortcutsGlobal), Child),
+    p("snip_after", Some(ShortcutsGlobal), Top),
     p("snip_autosave", Some(ShortcutsGlobal), Top),
     p("snip_sound", Some(ShortcutsGlobal), Top),
     // 1.9 input/mouse
