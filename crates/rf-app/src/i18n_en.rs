@@ -4946,6 +4946,16 @@ pub const EN: &[(&str, &str)] = &[
     ("Değişken adı boş olamaz.", "Variable name cannot be empty."),
     ("Kaydedildi ve Windows'a bildirildi.", "Saved and broadcast to Windows."),
     ("Sürücü", "Drive"),
+    ("Cihazlar ve sürücüler", "Devices and drives"),
+    ("Yalnızca diskler", "Disks only"),
+    ("Gruplara ayır", "Split into groups"),
+    ("Gösterilecek sürücü yok. Bölümleri açmak için Özelleştir'e tıklayın.", "No drives to show. Click Customize to turn sections on."),
+    ("Kenar çubuğunda \"Bu bilgisayar\"ı göster", "Show \"This PC\" in the sidebar"),
+    ("Kenar çubuğunda ayrı bir \"Bu bilgisayar\" öğesi gösterir; yalnızca diskleri gösterecek şekilde özelleştirilebilir.", "Shows a dedicated \"This PC\" item in the sidebar; customizable to show only disks."),
+    ("Bu bilgisayar bölümleri", "This PC sections"),
+    ("Varsayılan olarak yalnızca diskleri gösterir; kullanıcı klasörlerini, cihazları ve ağ konumlarını buradan veya Bu bilgisayar sayfasındaki Özelleştir düğmesinden açabilirsiniz.", "Shows only disks by default; toggle user folders, devices, and network locations here or from the Customize button on the This PC page."),
+    ("Bu bilgisayar'da sürücüleri gruplara ayır", "Group drives by type on This PC"),
+    ("Bu bilgisayar'da sürücüleri liste olarak göster", "Show drives as a list on This PC"),
 ];
 
 

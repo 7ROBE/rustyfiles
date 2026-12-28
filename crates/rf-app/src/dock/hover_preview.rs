@@ -673,7 +673,7 @@ fn watch_controls(handle: WindowHandle<PreviewView>, generation: u64, windows: V
 }
 
 fn bar_height(picture: f32, populated: bool) -> f32 {
-    if populated { (picture - 12.).clamp(0., 32.) } else { 0. }
+    if populated { (picture - 12.).clamp(0., 24.) } else { 0. }
 }
 
 pub struct PreviewView {
@@ -946,18 +946,18 @@ impl Render for PreviewView {
                         })),
                 );
             let mut bar = div().absolute().left(px(b.picture_in_card[0])).bottom(px(preview::CARD_PAD))
-                .w(px(b.picture_in_card[2])).h(px(bar_h)).flex().items_center().justify_center()
+                .w(px(b.picture_in_card[2])).h(px(bar_h)).flex().items_center().justify_center().gap(px(4.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             for (j, action) in actions.iter().cloned().enumerate() {
-                let (tip, enabled, content) = match &action {
+                let (tip, enabled, is_media, content) = match &action {
                     Action::Native(btn) => {
                         let content = match self.images[i][j].clone() {
-                            Some(img) => gpui::img(img).size(px(16.)).into_any_element(),
+                            Some(img) => gpui::img(img).size(px(14.)).into_any_element(),
                             None => div().truncate().text_size(px(11.)).child(btn.tip.clone()).into_any_element(),
                         };
-                        (btn.tip.clone(), btn.enabled(), content)
+                        (btn.tip.clone(), btn.enabled(), false, content)
                     }
                     Action::Media(_, state, command) => {
                         let (icon_name, tip) = match command {
@@ -966,14 +966,16 @@ impl Render for PreviewView {
                             Transport::PlayPause => (L::Play, crate::t!("Oynat")),
                             Transport::Next => (L::SkipForward, crate::t!("Sonraki")),
                         };
-                        (tip.to_owned(), true, Icon::new(icon_name).size(icon::SM).text_color(text).into_any_element())
+                        let ok = state.is_enabled(*command);
+                        (tip.to_owned(), ok, true, Icon::new(icon_name).size(icon::XS).text_color(if ok { text } else { secondary }).into_any_element())
                     }
                 };
-                let width = (b.picture_in_card[2] / actions.len() as f32).min(if self.images[i][j].is_none() { 56. } else { 36. });
-                bar = bar.child(div().id(("preview-action", i * 8 + j)).w(px(width)).h(px((bar_h - 2.).max(0.)))
-                    .flex().items_center().justify_center().rounded(px(6.)).overflow_hidden()
+                let max_w = if is_media { 28. } else if self.images[i][j].is_none() { 52. } else { 30. };
+                let width = ((b.picture_in_card[2] - 8.).max(16.) / actions.len() as f32).min(max_w);
+                bar = bar.child(div().id(("preview-action", i * 8 + j)).w(px(width)).h(px((bar_h - 3.).max(0.)))
+                    .flex().items_center().justify_center().rounded(px(5.)).overflow_hidden()
                     .when(!tip.is_empty(), |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx)))
-                    .when(!enabled, |d| d.opacity(0.42))
+                    .when(!enabled, |d| d.opacity(0.32))
                     .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(card_hot))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             cx.stop_propagation();
@@ -1040,7 +1042,7 @@ mod tests {
         let off = Settings { dock_preview_controls: false, ..Default::default() };
         assert!(!Settings::parse_lenient_pub(&toml::to_string_pretty(&off).unwrap()).unwrap().dock_preview_controls);
         assert_eq!(super::bar_height(96., false), 0.);
-        assert_eq!(super::bar_height(96., true), 32.);
+        assert_eq!(super::bar_height(96., true), 24.);
         assert_eq!(super::bar_height(26., true), 14.);
         assert_eq!(super::bar_height(10., true), 0.);
     }

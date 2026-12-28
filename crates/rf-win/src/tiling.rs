@@ -555,9 +555,11 @@ pub(crate) fn restore_and_wait_unmaximized(h: HWND) -> bool {
     true
 }
 
-/// Schedules a one-shot non-moving frame/paint commit on a Chromium window after a maximize or
+/// Schedules a one-shot frame/swapchain commit on a Chromium window after a maximize or
 /// leftward/widening placement so DirectComposition commits aligned at `(0, 0)` with zero blank
-/// `#202020` left gutter.
+/// `#202020` left/right gutter. For non-maximized windows, performs a 1px width round-trip so
+/// `win32k` dispatches a genuine `WM_SIZE` (clearing `SWP_NOSIZE`), forcing Chromium's
+/// `HWNDMessageHandler::OnWindowPosChanged -> ClientAreaSizeChanged()` to realign its GPU surface.
 pub(crate) fn schedule_chromium_frame_settle(raw: isize) {
     if raw == 0 || !is_alive(raw) || !is_chromium_window(hwnd_of(raw)) {
         return;
@@ -568,6 +570,27 @@ pub(crate) fn schedule_chromium_frame_settle(raw: isize) {
             return;
         }
         let h = hwnd_of(raw);
+        let zoomed = unsafe { IsZoomed(h) }.as_bool();
+        let iconic = unsafe { IsIconic(h) }.as_bool();
+        if iconic {
+            return;
+        }
+        if !zoomed {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(h, &mut r) }.is_ok() {
+                let w = r.right - r.left;
+                let h_px = r.bottom - r.top;
+                if w >= 200 && h_px >= 120 {
+                    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED;
+                    unsafe {
+                        let _ = SetWindowPos(h, None, 0, 0, w - 1, h_px, flags);
+                        let _ = SetWindowPos(h, None, 0, 0, w, h_px, flags);
+                        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                    }
+                    return;
+                }
+            }
+        }
         unsafe {
             let _ = SetWindowPos(
                 h,

@@ -8,6 +8,8 @@ pub static HOME_AS_THIS_PC: std::sync::atomic::AtomicBool = std::sync::atomic::A
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Location {
     Home,
+    /// Native customizable "This PC" page (devices and drives, optional folders/devices/network).
+    ThisPc,
     Path(PathBuf),
     RecycleBin,
     Search { root: PathBuf, query: String },
@@ -59,6 +61,8 @@ impl Location {
             }
             // (HyperDownload's page, as a saved session names it)
             "rustyfiles:downloads" => Some(Location::Downloads),
+            // (the native This PC page, as a saved session names it)
+            "rustyfiles:thispc" => Some(Location::ThisPc),
             // (the Settings page, as a saved session names it)
             "rustyfiles:settings" => Some(Location::Settings),
             _ => None,
@@ -167,7 +171,7 @@ impl Location {
                 Path::new(parsing).parent().map(|p| Location::Path(p.to_path_buf()))
             }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
-            Location::Home => None,
+            Location::Home | Location::ThisPc => None,
         }
     }
 
@@ -176,6 +180,7 @@ impl Location {
             // (Settings > Appearance > Home: the page can be named "This PC"; the interface translates either)
             Location::Home if HOME_AS_THIS_PC.load(std::sync::atomic::Ordering::Relaxed) => "Bu bilgisayar".into(),
             Location::Home => "Ana Sayfa".into(),
+            Location::ThisPc => "Bu bilgisayar".into(),
             Location::RecycleBin => "Geri Dönüşüm Kutusu".into(),
             Location::Settings => "Ayarlar".into(),
             Location::Tag(_) => "Etiket".into(),

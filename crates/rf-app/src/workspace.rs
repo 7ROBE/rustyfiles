@@ -1809,6 +1809,7 @@ fn session_text(loc: &Location) -> String {
         Location::Search { root, .. } if !rf_core::history::is_library_file(root) => root.to_string_lossy().into_owned(),
         Location::RecycleBin => "shell:RecycleBinFolder".into(),
         Location::Downloads => "rustyfiles:downloads".into(),
+        Location::ThisPc => "rustyfiles:thispc".into(),
         // (a Settings tab came back as Home after a restart, Discord 2026-12-20)
         Location::Settings => "rustyfiles:settings".into(),
         Location::Shell { parsing, name } => format!("{SHELL_PREFIX}{parsing}\t{name}"),
@@ -8650,9 +8651,13 @@ impl Workspace {
         #[cfg(windows)]
         items.extend([
             Item::Separator,
-            Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), |w, _| {
-                let owner = Self::hwnd(w).unwrap_or(0);
-                std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+            Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), |w, cx| {
+                if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_drive_dialogs) {
+                    crate::drive_dialogs::open_map_drive(cx);
+                } else {
+                    let owner = Self::hwnd(w).unwrap_or(0);
+                    std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+                }
             }),
             Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::Network), |w, _| {
                 let owner = Self::hwnd(w).unwrap_or(0);
@@ -8660,7 +8665,64 @@ impl Workspace {
             }),
             Item::Separator,
             Item::action(t!("Bilgisayarı yönet"), MenuIcon::Lucide(L::Wrench), shell_open("compmgmt.msc")),
-            Item::action(t!("Özellikler"), MenuIcon::Lucide(L::Info), shell_open("ms-settings:about")),
+            Item::action(t!("Özellikler"), MenuIcon::Lucide(L::Info), |_, cx| {
+                if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_winver) {
+                    crate::sys_dialogs::open_about(cx);
+                } else {
+                    rf_win::sta::run(|_| {
+                        let _ = rf_win::shell::open(Path::new("ms-settings:about"));
+                    });
+                }
+            }),
+        ]);
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
+    fn this_pc_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let other = me.clone();
+        let shell_open = |what: &'static str| {
+            move |_: &mut Window, _: &mut App| rf_win::sta::run(move |_| {
+                if let Err(e) = rf_win::shell::open(Path::new(what)) {
+                    log::warn!("cannot open {what}: {e:#}");
+                }
+            })
+        };
+        let mut items = vec![
+            Item::action(t!("Aç"), MenuIcon::Lucide(L::SquareArrowOutUpRight), move |w, cx| {
+                let _ = me.update(cx, |ws, cx| ws.navigate(Location::ThisPc, w, cx));
+            }),
+            Item::action(t!("Yeni sekmede aç"), MenuIcon::Lucide(L::SquarePlus), move |w, cx| {
+                let _ = other.update(cx, |ws, cx| ws.open_tab_as_set(Location::ThisPc, false, w, cx));
+            }),
+        ];
+        #[cfg(windows)]
+        items.extend([
+            Item::Separator,
+            Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::Network), |w, cx| {
+                if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_drive_dialogs) {
+                    crate::drive_dialogs::open_map_drive(cx);
+                } else {
+                    let owner = Self::hwnd(w).unwrap_or(0);
+                    std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+                }
+            }),
+            Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::Network), |w, _| {
+                let owner = Self::hwnd(w).unwrap_or(0);
+                std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
+            }),
+            Item::Separator,
+            Item::action(t!("Bilgisayarı yönet"), MenuIcon::Lucide(L::Wrench), shell_open("compmgmt.msc")),
+            Item::action(t!("Özellikler"), MenuIcon::Lucide(L::Info), |_, cx| {
+                if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_winver) {
+                    crate::sys_dialogs::open_about(cx);
+                } else {
+                    rf_win::sta::run(|_| {
+                        let _ = rf_win::shell::open(Path::new("ms-settings:about"));
+                    });
+                }
+            }),
         ]);
         crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
@@ -9698,11 +9760,12 @@ impl Workspace {
         // inside an archive opened like a folder the Extract button stands on the bar even when it is not turned on, and extracts that
         // archive whatever is selected in it: a ZIP opened by a double click had no way out but the right click on the file outside it
         let in_archive = tab.location().path().is_some_and(|p| crate::archive_view::open_archive_by_name(p).is_some());
-        // the Extract button (discussion 677) is for a selection of archives only; worked out only while the button is on, and only for a
-        // selection a glance can take in
+        // Contextual Extract button (like Explorer's "Extract all"): show automatically whenever
+        // inside an open archive OR when the current selection consists of supported archive files
+        // (.zip, .7z, .rar, .tar, etc.; O(1) name check with zero disk I/O), as well as when pinned
+        // in `toolbar_extra`.
         let archives_sel = in_archive || has_sel
             && sel <= 200
-            && cx.global::<crate::settings::Settings>().toolbar_extra.iter().any(|k| k == "extract")
             && tab.selected.iter().all(|&i| tab.entries.get(i as usize).is_some_and(|e| !e.is_dir() && rf_archive::is_supported_name(e.name.as_ref())));
         // a phone's folder takes a cut, a delete and a paste through Windows' engine (issue 221); its items are not renamed here
         let in_shell = matches!(tab.location(), Location::Shell { .. });
@@ -10017,7 +10080,10 @@ impl Workspace {
                 // (with nothing to offer, no button: issue 443)
                 // (off unless asked for: discussion 677) the archive submenus of the right-click menu, for the selection
                 "compress" => extra("compress").then(|| drop("cb-compress", L::Archive, None, "Sıkıştır", has_sel && in_folder, look("compress"), cx, |_, _| crate::ctx_menu::BarMenu::Compress).into_any_element()),
-                "extract" => (extra("extract") || in_archive).then(|| drop("cb-extract", L::FolderOutput, None, "Çıkar", archives_sel, look("extract"), cx, |_, _| crate::ctx_menu::BarMenu::Extract).into_any_element()),
+                "extract" => (on("extract") && (extra("extract") || in_archive || archives_sel)).then(|| {
+                    let label = (archives_sel || in_archive).then(|| crate::i18n::t("Çıkar"));
+                    drop("cb-extract", L::FolderOutput, label, "Çıkar", archives_sel, look("extract"), cx, |_, _| crate::ctx_menu::BarMenu::Extract).into_any_element()
+                }),
                 "viewdetails" => layout_button(name, "cb-viewdetails", L::List, t!("Ayrıntılar"), ViewMode::Details, GridStyle::Tiles, cx, |this, _, cx| {
                     this.with_tab(cx, |v, cx| v.set_layout(ViewMode::Details, GridStyle::Tiles, cx))
                 }),
@@ -11103,6 +11169,15 @@ impl Workspace {
                     }),
                 )
             })
+            .when(matches!(target3, Location::ThisPc), |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.this_pc_menu(window, cx);
+                    }),
+                )
+            })
             .when(matches!(target3, Location::Downloads), |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
@@ -11711,6 +11786,24 @@ impl Workspace {
         }
         if !rail_peek {
             col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
+        }
+        // Dedicated "This PC" item (Explorer-style, right above Drives; opens our customizable
+        // disks-only-by-default This PC page).
+        if cx.global::<crate::settings::Settings>().sidebar_show_this_pc {
+            let active = cur == Location::ThisPc || cur.is_this_pc();
+            col = col.child(self.sidebar_item(
+                "sb-this-pc".into(),
+                L::Monitor,
+                p.accent,
+                t!("Bu bilgisayar").into(),
+                Location::ThisPc,
+                active,
+                false,
+                None,
+                p,
+                cx,
+                &["computer", "drive-harddisk"],
+            ));
         }
         // the user's own places of the Drives section, after the drives (issue 408)
         let drive_places: Vec<PathBuf> = if shown("drives") { cx.global::<crate::settings::Settings>().drive_places.clone() } else { Vec::new() };

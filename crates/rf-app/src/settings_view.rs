@@ -6217,6 +6217,63 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         },
         cx,
     )));
+    let this_pc_hidden = s.this_pc_hidden.clone();
+    let this_pc_split = s.this_pc_split_drives;
+    let this_pc_list = s.this_pc_drives_list;
+    v.push((AppearanceGroup::Home, card(
+        p,
+        L::Monitor,
+        t!("Kenar çubuğunda \"Bu bilgisayar\"ı göster"),
+        Some(t!("Kenar çubuğunda ayrı bir \"Bu bilgisayar\" öğesi gösterir; yalnızca diskleri gösterecek şekilde özelleştirilebilir.")),
+        sw("sidebar-show-this-pc", p, s.sidebar_show_this_pc, |s, v| s.sidebar_show_this_pc = v),
+    )));
+    let pp2 = p.clone();
+    v.push((ag(AppearanceGroup::Home), expander(
+        "this-pc-sections",
+        p,
+        L::HardDrive,
+        t!("Bu bilgisayar bölümleri"),
+        Some(t!("Varsayılan olarak yalnızca diskleri gösterir; kullanıcı klasörlerini, cihazları ve ağ konumlarını buradan veya Bu bilgisayar sayfasındaki Özelleştir düğmesinden açabilirsiniz.")),
+        None,
+        move || {
+            const SECTIONS: [(&str, &str, &str); 6] = [
+                ("drives_local", "tp-drives-local", "Yerel diskler"),
+                ("drives_removable", "tp-drives-rem", "Çıkarılabilir sürücüler"),
+                ("drives_network", "tp-drives-net", "Ağ sürücüleri"),
+                ("folders", "tp-folders", "Kullanıcı klasörleri"),
+                ("devices", "tp-devices", "Cihazlar"),
+                ("network_locations", "tp-netloc", "Ağ konumları"),
+            ];
+            let mut rows: Vec<AnyElement> = SECTIONS
+                .iter()
+                .map(|&(key, id, label)| {
+                    let on = !this_pc_hidden.iter().any(|h| h == key);
+                    sub(&pp2, crate::i18n::t(label), None, switch(id, &pp2, on, move |_, cx| {
+                        settings::update(cx, |s| {
+                            s.this_pc_hidden.retain(|h| h != key);
+                            if on {
+                                s.this_pc_hidden.push(key.to_string());
+                            }
+                        });
+                    }))
+                })
+                .collect();
+            rows.push(sub(
+                &pp2,
+                t!("Bu bilgisayar'da sürücüleri gruplara ayır"),
+                None,
+                switch("tp-split-drives", &pp2, this_pc_split, move |_, cx| settings::update(cx, |s| s.this_pc_split_drives = !this_pc_split)),
+            ));
+            rows.push(sub(
+                &pp2,
+                t!("Bu bilgisayar'da sürücüleri liste olarak göster"),
+                None,
+                switch("tp-drives-list", &pp2, this_pc_list, move |_, cx| settings::update(cx, |s| s.this_pc_drives_list = !this_pc_list)),
+            ));
+            rows
+        },
+        cx,
+    )));
     // under headings, each group's settings in the order they were added above
     let mut out = Vec::with_capacity(v.len() + AppearanceGroup::ALL.len());
     for group in AppearanceGroup::ALL {

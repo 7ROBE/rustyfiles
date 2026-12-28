@@ -1461,6 +1461,16 @@ pub struct Settings {
     /// The Home page's drives are rows of a table, as This PC's Details view has them (name, a bar of how full, total size, free
     /// space, file system), instead of cards. Off. A user asked for it on 2026-12-14, with a picture of This PC.
     pub home_drives_list: bool,
+    /// Show a dedicated "This PC" item in the sidebar that opens the customizable This PC page (on by default).
+    pub sidebar_show_this_pc: bool,
+    /// Sections hidden on the dedicated This PC page: "folders", "drives_local", "drives_removable",
+    /// "drives_network", "devices", "network_locations". Defaults to hiding non-disk sections so This PC
+    /// shows only disks unless customized.
+    pub this_pc_hidden: Vec<String>,
+    /// Group drives on the This PC page into Local disks, Removable drives, and Network drives (off: single "Devices and drives" group).
+    pub this_pc_split_drives: bool,
+    /// Show drives on the This PC page as a Details table instead of tiles (off: tiles with capacity bars).
+    pub this_pc_drives_list: bool,
     /// "Clear" on Home's recent items: only items used after this moment are listed (Windows'
     /// own list of recent items is left alone).
     pub recent_cleared_ms: i64,
@@ -3244,6 +3254,10 @@ impl Default for Settings {
             home_hidden: Vec::new(),
             home_split_drives: false,
             home_drives_list: false,
+            sidebar_show_this_pc: true,
+            this_pc_hidden: vec!["folders".into(), "devices".into(), "network_locations".into()],
+            this_pc_split_drives: false,
+            this_pc_drives_list: false,
             recent_cleared_ms: 0,
             recent_hidden: Vec::new(),
             recent_removed: Vec::new(),

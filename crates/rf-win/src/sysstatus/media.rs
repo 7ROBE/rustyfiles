@@ -391,7 +391,21 @@ fn take_off(mgr: &GlobalSystemMediaTransportControlsSessionManager, sessions: Op
 pub struct PreviewMedia {
     pub source: String,
     pub playing: bool,
+    pub can_previous: bool,
+    pub can_toggle: bool,
+    pub can_next: bool,
     pub actions: Vec<Transport>,
+}
+
+impl PreviewMedia {
+    /// Whether `command` is currently enabled by the underlying SMTC session.
+    pub fn is_enabled(&self, command: Transport) -> bool {
+        match command {
+            Transport::Previous => self.can_previous,
+            Transport::PlayPause => self.can_toggle,
+            Transport::Next => self.can_next,
+        }
+    }
 }
 
 // Never send a global media key. Matches the best SMTC session belonging to this window's app
@@ -445,14 +459,18 @@ pub fn preview_media(win: crate::dock::winops::WinRef, key: &str, action: Option
     let playing = info.PlaybackStatus().ok()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     let c = info.Controls().ok()?;
     let toggle = c.IsPlayPauseToggleEnabled().unwrap_or(false);
-    let mut actions = Vec::new();
-    if c.IsPreviousEnabled().unwrap_or(false) { actions.push(Transport::Previous); }
-    if toggle || (if playing { c.IsPauseEnabled() } else { c.IsPlayEnabled() }).unwrap_or(false) { actions.push(Transport::PlayPause); }
-    if c.IsNextEnabled().unwrap_or(false) { actions.push(Transport::Next); }
-    if actions.is_empty() { return None; }
-    let state = PreviewMedia { source: id_of(&session), playing, actions };
+    let can_previous = c.IsPreviousEnabled().unwrap_or(false);
+    let can_toggle = toggle || (if playing { c.IsPauseEnabled() } else { c.IsPlayEnabled() }).unwrap_or(false);
+    let can_next = c.IsNextEnabled().unwrap_or(false);
+    if !can_previous && !can_toggle && !can_next {
+        return None;
+    }
+    // Always expose the full compact Previous / Play-Pause / Next cluster so the hover card stays
+    // balanced; disabled controls render dimmed cleanly in the UI.
+    let actions = vec![Transport::Previous, Transport::PlayPause, Transport::Next];
+    let state = PreviewMedia { source: id_of(&session), playing, can_previous, can_toggle, can_next, actions };
     if let Some((expected, command)) = action {
-        if &state != expected || !state.actions.contains(&command) || !win.is_still() { return None; }
+        if &state != expected || !state.is_enabled(command) || !win.is_still() { return None; }
         let op = match command {
             Transport::Previous => session.TrySkipPreviousAsync(),
             Transport::Next => session.TrySkipNextAsync(),
