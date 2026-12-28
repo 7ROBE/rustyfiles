@@ -467,16 +467,27 @@ fn is_phone_digits(s: &str) -> bool {
     allowed && (7..=15).contains(&digits)
 }
 
-/// Detects email addresses and phone numbers across OCR word lines (Windows 11 Snipping Tool
+/// Detects email addresses and/or phone numbers across OCR word lines (Windows 11 Snipping Tool
 /// "Quick Redact" parity) and returns padded pixel bounding boxes `(x, y, w, h)` to redact.
-pub fn detect_sensitive_boxes(lines: &[Vec<OcrWordBox>]) -> Vec<(f32, f32, f32, f32)> {
+pub fn detect_sensitive_boxes_filtered(
+    lines: &[Vec<OcrWordBox>],
+    redact_emails: bool,
+    redact_phones: bool,
+) -> Vec<(f32, f32, f32, f32)> {
+    if !redact_emails && !redact_phones {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for line in lines {
         let mut i = 0;
         while i < line.len() {
             let w = &line[i];
-            if is_email_token(&w.text) || is_phone_digits(&w.text) {
+            if (redact_emails && is_email_token(&w.text)) || (redact_phones && is_phone_digits(&w.text)) {
                 out.push((w.x - 3.0, w.y - 2.0, w.w + 6.0, w.h + 4.0));
+                i += 1;
+                continue;
+            }
+            if !redact_phones {
                 i += 1;
                 continue;
             }
@@ -517,6 +528,190 @@ pub fn detect_sensitive_boxes(lines: &[Vec<OcrWordBox>]) -> Vec<(f32, f32, f32, 
         }
     }
     out
+}
+
+/// Detects both email addresses and phone numbers across OCR word lines.
+pub fn detect_sensitive_boxes(lines: &[Vec<OcrWordBox>]) -> Vec<(f32, f32, f32, f32)> {
+    detect_sensitive_boxes_filtered(lines, true, true)
+}
+
+/// Builds a Windows 11 Snipping Tool style "Text Actions" dim-backdrop layer:
+/// subtly darkens non-text pixels across `bgra` while leaving detected OCR line bands
+/// 100% crisp, uncovered, and readable (zero borders/boxes drawn over text!).
+pub fn apply_ocr_dim_backdrop_bgra(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    line_rects: &[(f32, f32, f32, f32)],
+    dim_alpha: f32,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || buf.len() < w * h * 4 {
+        return;
+    }
+    let alpha = dim_alpha.clamp(0.0, 0.85);
+    if alpha <= 0.001 {
+        return;
+    }
+    // 1-bit-per-pixel mask of cleared (text) pixels so overlapping/adjacent lines never double-process.
+    let mut clear = vec![0u8; w * h];
+    let pad_x = 5.0f32;
+    let pad_y = 3.0f32;
+    for &(rx, ry, rw, rh) in line_rects {
+        if rw <= 0.0 || rh <= 0.0 {
+            continue;
+        }
+        let x0 = (rx - pad_x).floor().clamp(0.0, w as f32) as usize;
+        let y0 = (ry - pad_y).floor().clamp(0.0, h as f32) as usize;
+        let x1 = (rx + rw + pad_x).ceil().clamp(0.0, w as f32) as usize;
+        let y1 = (ry + rh + pad_y).ceil().clamp(0.0, h as f32) as usize;
+        for y in y0..y1 {
+            let row = y * w;
+            clear[row + x0..row + x1].fill(1);
+        }
+    }
+    // Blend dark wash `(18, 18, 22)` over every non-text pixel only.
+    let keep = 1.0 - alpha;
+    let add_b = 22.0 * alpha;
+    let add_g = 18.0 * alpha;
+    let add_r = 18.0 * alpha;
+    for (idx, &is_text) in clear.iter().enumerate() {
+        if is_text == 0 {
+            let i = idx * 4;
+            buf[i] = (buf[i] as f32 * keep + add_b).round().clamp(0.0, 255.0) as u8;
+            buf[i + 1] = (buf[i + 1] as f32 * keep + add_g).round().clamp(0.0, 255.0) as u8;
+            buf[i + 2] = (buf[i + 2] as f32 * keep + add_r).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Converts OCR word lines into a tab-separated table (TSV) for Excel / Word ("Copy as table").
+/// Groups visually co-planar lines into rows and clusters X-segments separated by wide column gaps.
+pub fn format_ocr_as_table(lines: &[Vec<OcrWordBox>], spaced: bool) -> String {
+    #[derive(Clone)]
+    struct Seg {
+        x0: f32,
+        y_mid: f32,
+        h: f32,
+        text: String,
+    }
+
+    let gap_str = if spaced { " " } else { "" };
+    let mut segs: Vec<Seg> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut sorted: Vec<&OcrWordBox> = line.iter().collect();
+        sorted.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let avg_h = (sorted.iter().map(|w| w.h).sum::<f32>() / sorted.len() as f32).max(8.0);
+        // A horizontal gap wider than ~1.6× average line height separates table columns.
+        let col_gap = (avg_h * 1.65).max(18.0);
+
+        let mut cur_x0 = sorted[0].x;
+        let mut cur_x1 = sorted[0].x + sorted[0].w;
+        let mut cur_y0 = sorted[0].y;
+        let mut cur_y1 = sorted[0].y + sorted[0].h;
+        let mut cur_txt = sorted[0].text.clone();
+        for w in &sorted[1..] {
+            let gap = w.x - cur_x1;
+            if gap > col_gap {
+                segs.push(Seg {
+                    x0: cur_x0,
+                    y_mid: (cur_y0 + cur_y1) * 0.5,
+                    h: (cur_y1 - cur_y0).max(8.0),
+                    text: cur_txt,
+                });
+                cur_x0 = w.x;
+                cur_x1 = w.x + w.w;
+                cur_y0 = w.y;
+                cur_y1 = w.y + w.h;
+                cur_txt = w.text.clone();
+            } else {
+                if !cur_txt.is_empty() && !gap_str.is_empty() {
+                    cur_txt.push_str(gap_str);
+                }
+                cur_txt.push_str(&w.text);
+                cur_x1 = cur_x1.max(w.x + w.w);
+                cur_y0 = cur_y0.min(w.y);
+                cur_y1 = cur_y1.max(w.y + w.h);
+            }
+        }
+        segs.push(Seg {
+            x0: cur_x0,
+            y_mid: (cur_y0 + cur_y1) * 0.5,
+            h: (cur_y1 - cur_y0).max(8.0),
+            text: cur_txt,
+        });
+    }
+    if segs.is_empty() {
+        return String::new();
+    }
+
+    // Group segments sharing roughly the same vertical band into rows.
+    segs.sort_by(|a, b| a.y_mid.total_cmp(&b.y_mid).then_with(|| a.x0.total_cmp(&b.x0)));
+    let mut rows: Vec<Vec<Seg>> = Vec::new();
+    for seg in segs {
+        let matched = rows.last_mut().and_then(|row| {
+            let row_y = row.iter().map(|s| s.y_mid).sum::<f32>() / row.len() as f32;
+            let row_h = (row.iter().map(|s| s.h).fold(8.0f32, f32::max)).max(seg.h);
+            ((seg.y_mid - row_y).abs() <= row_h * 0.65).then_some(row)
+        });
+        if let Some(row) = matched {
+            row.push(seg);
+        } else {
+            rows.push(vec![seg]);
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    }
+
+    // Build column anchor X positions across all rows so cells align into consistent TSV columns.
+    let mut all_x0: Vec<f32> = rows.iter().flat_map(|r| r.iter().map(|s| s.x0)).collect();
+    all_x0.sort_by(|a, b| a.total_cmp(b));
+    let avg_h = (rows.iter().flat_map(|r| r.iter().map(|s| s.h)).sum::<f32>()
+        / rows.iter().map(Vec::len).sum::<usize>().max(1) as f32)
+        .max(10.0);
+    let anchor_tol = (avg_h * 1.4).max(20.0);
+    let mut anchors: Vec<f32> = Vec::new();
+    for x in all_x0 {
+        if let Some(last) = anchors.last_mut() {
+            if (x - *last).abs() <= anchor_tol {
+                *last = (*last + x) * 0.5;
+                continue;
+            }
+        }
+        anchors.push(x);
+    }
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if anchors.len() <= 1 {
+            out_lines.push(row.into_iter().map(|s| s.text).collect::<Vec<_>>().join("\t"));
+            continue;
+        }
+        let mut cols = vec![String::new(); anchors.len()];
+        for seg in row {
+            let col_idx = anchors
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (a.1 - seg.x0).abs().total_cmp(&(b.1 - seg.x0).abs()))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            if !cols[col_idx].is_empty() {
+                cols[col_idx].push(' ');
+            }
+            cols[col_idx].push_str(&seg.text);
+        }
+        // Trim trailing empty columns per row
+        while cols.last().is_some_and(String::is_empty) {
+            cols.pop();
+        }
+        out_lines.push(cols.join("\t"));
+    }
+    out_lines.join("\r\n")
 }
 
 #[cfg(test)]
@@ -593,5 +788,47 @@ mod tests {
         apply_freeform_mask_bgra(&mut bgra, 20, 20, &poly);
         assert_eq!(bgra[(10 * 20 + 10) * 4 + 3], 255, "inside kept");
         assert_eq!(bgra[(1 * 20 + 1) * 4 + 3], 0, "outside cleared");
+    }
+
+    #[test]
+    fn ocr_dim_backdrop_keeps_text_band_untouched_and_dims_background() {
+        let mut bgra = vec![240u8; 40 * 40 * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        apply_ocr_dim_backdrop_bgra(&mut bgra, 40, 40, &[(10.0, 10.0, 12.0, 8.0)], 0.5);
+        // Inside text band stays bright untouched (240)
+        let inside = sample_pixel_rgb(&bgra, 40, 40, 15, 14).unwrap();
+        assert_eq!(inside, [240, 240, 240]);
+        // Far outside text band is dimmed down
+        let outside = sample_pixel_rgb(&bgra, 40, 40, 1, 1).unwrap();
+        assert!(outside[0] < 160 && outside[1] < 160 && outside[2] < 160, "outside dimmed: {outside:?}");
+    }
+
+    #[test]
+    fn format_ocr_as_table_groups_rows_and_aligns_columns() {
+        let lines = vec![
+            vec![
+                OcrWordBox { text: "Name".into(), x: 10.0, y: 10.0, w: 40.0, h: 14.0 },
+                OcrWordBox { text: "Score".into(), x: 180.0, y: 10.0, w: 45.0, h: 14.0 },
+            ],
+            vec![
+                OcrWordBox { text: "Alice".into(), x: 12.0, y: 36.0, w: 36.0, h: 14.0 },
+                OcrWordBox { text: "Smith".into(), x: 52.0, y: 36.0, w: 40.0, h: 14.0 },
+                OcrWordBox { text: "98".into(), x: 182.0, y: 36.0, w: 20.0, h: 14.0 },
+            ],
+        ];
+        assert_eq!(format_ocr_as_table(&lines, true), "Name\tScore\r\nAlice Smith\t98");
+    }
+
+    #[test]
+    fn quick_redact_filter_can_toggle_emails_and_phones_independently() {
+        let lines = vec![vec![
+            OcrWordBox { text: "bob@test.org".into(), x: 10.0, y: 10.0, w: 80.0, h: 14.0 },
+            OcrWordBox { text: "555-123-4567".into(), x: 120.0, y: 10.0, w: 80.0, h: 14.0 },
+        ]];
+        assert_eq!(detect_sensitive_boxes_filtered(&lines, true, false).len(), 1);
+        assert_eq!(detect_sensitive_boxes_filtered(&lines, false, true).len(), 1);
+        assert_eq!(detect_sensitive_boxes_filtered(&lines, false, false).len(), 0);
     }
 }

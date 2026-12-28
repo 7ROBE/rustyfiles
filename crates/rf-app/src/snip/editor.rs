@@ -1,13 +1,23 @@
-//! HyperGlass Snipping Tool Preview & Editor Window (`rf-app::snip::editor`).
+//! Windows 11 Snipping Tool + HyperSnip HyperGlass Preview & Editor Window (`rf-app::snip::editor`).
 //!
-//! Combines the best of Windows 11 Snipping Tool and HyperSnip in pure Rust + GPUI:
-//! - Full interactive annotation suite: Pen, Highlighter, Arrow, Line, Rectangle, Ellipse, Text,
-//!   Blur/Pixelate, Redact, Eraser, Crop, Eyedropper, 8-color palette, stroke sizes, Undo/Redo.
-//! - Windows WinRT OCR Text Actions: click/drag selectable word boxes directly over the capture,
-//!   one-click "Copy all text", one-click "Quick redact" (auto-redacts emails & phone numbers),
-//!   and click any OCR word box to redact it individually.
-//! - One-click Pin-on-Top floating reference card, New Snip (with delay), Copy (Ctrl+C), Save (Ctrl+S).
-//! - Supports both full Editor Window mode and compact Inline On-Screen Annotation mode.
+//! Layout modeled directly on Windows 11 Snipping Tool:
+//! - Native window title bar (`rf_ui::title_bar`) with Minimize / Maximize / Close and Snap support.
+//! - Clean single-row top command bar:
+//!   - Left: `[+ New]` `[Snip | Record]` `[Mode ▾]` `[Delay ▾]`
+//!   - Center: Pen, Highlighter, Shapes/Arrows (`▾`), Text, Privacy Blur/Redact (`▾`), Eraser, Crop,
+//!     Color & Thickness (`▾`), Text Actions (OCR), Eyedropper, Undo, Redo
+//!   - Right: `[Edit in Paint]` `[Pin]` `[Copy]` `[Save]` `[⋯]`
+//! - Windows 11 "Text Actions" OCR mode:
+//!   - Subtly dims ONLY the non-text background pixels while leaving detected text lines 100% sharp
+//!     and completely uncovered (zero borders or boxes drawn over text).
+//!   - Smooth I-beam click-and-drag across detected text with clean translucent accent selection
+//!     highlight, `Ctrl+C` to copy selected text (or all text), `Ctrl+A` to select all, and
+//!     right-click context menu (`Copy selected text`, `Redact selected`, `Blur selected`,
+//!     `Copy all text`, `Select all`).
+//!   - Slim centered Text Actions sub-bar: `[Copy all text]` `[Copy as table]` `[Quick redact ▾]`
+//!     (with independent Email / Phone toggles).
+//! - Bottom Windows 11-style status & zoom bar: dimensions, active tool / eyedropper swatch, zoom
+//!   controls (`-` / `%` / `+` / `Fit` / `100%`), plus pan when zoomed (middle-drag or Space+drag).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -17,16 +27,15 @@ use std::time::Duration;
 use gpui::*;
 use rf_core::desktop::geom::Rect;
 use rf_core::snip_annot::{
-    AnnotDoc, Annotation, CropBox, OcrWordBox, PALETTE, Tool, detect_sensitive_boxes,
-    rgb_to_hex, sample_pixel_rgb,
+    AnnotDoc, Annotation, CropBox, OcrWordBox, PALETTE, Tool, apply_ocr_dim_backdrop_bgra,
+    detect_sensitive_boxes_filtered, format_ocr_as_table, rgb_to_hex, sample_pixel_rgb,
 };
 use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex};
-use rf_win::dock::panel as geo;
-use rf_win::ocr::Text as OcrText;
+use rf_win::ocr::{At as OcrAt, Text as OcrText};
 use rf_win::snip::frame::Frame;
+use rf_win::snip::model::Mode as CaptureMode;
 use rf_win::snip::text_draw::render_annotated_frame;
 
-use crate::glass_watch::{self, PopupGlass};
 use crate::t;
 use crate::theme::Palette as ThemePalette;
 
@@ -59,14 +68,13 @@ pub fn is_open(cx: &App) -> bool {
 pub fn close(cx: &mut App) {
     let Some(active) = cx.try_global::<ActiveEditor>().map(|a| a.handle) else { return };
     cx.remove_global::<ActiveEditor>();
-    let _ = active.update(cx, |v, window, _| {
-        v.popup = None;
+    let _ = active.update(cx, |_, window, _| {
         window.remove_window();
     });
     super::ended(cx);
 }
 
-/// Opens the HyperGlass Snipping Tool Editor (or compact Inline Annotation frame) on `frame`.
+/// Opens the Snipping Tool Editor (or compact Inline Annotation frame) on `frame`.
 pub fn open(frame: Frame, region: Rect, inline_mode: bool, autosave: bool, cx: &mut App) {
     close(cx);
     let dark = rf_win::accent::system_is_dark();
@@ -90,58 +98,68 @@ pub fn open(frame: Frame, region: Rect, inline_mode: bool, autosave: bool, cx: &
     let img_h = frame.height as f32 / scale;
 
     let (win_w, win_h) = if inline_mode {
-        ((img_w + 28.0).clamp(560.0, work_w - 40.0), (img_h + 116.0).clamp(320.0, work_h - 40.0))
-    } else {
-        ((img_w + 120.0).clamp(760.0, (work_w - 60.0).min(1220.0)), (img_h + 190.0).clamp(480.0, (work_h - 60.0).min(860.0)))
-    };
-
-    let w_px = (win_w * scale).round() as i32;
-    let h_px = (win_h * scale).round() as i32;
-    let (left, top) = if inline_mode {
-        let l = (region.left - (14.0 * scale).round() as i32).clamp(screen.work.left + 8, (screen.work.right - w_px - 8).max(screen.work.left + 8));
-        let t = (region.top - (52.0 * scale).round() as i32).clamp(screen.work.top + 8, (screen.work.bottom - h_px - 8).max(screen.work.top + 8));
-        (l, t)
+        ((img_w + 48.0).clamp(680.0, work_w - 40.0), (img_h + 152.0).clamp(380.0, work_h - 40.0))
     } else {
         (
-            screen.work.left + (screen.work.width() - w_px) / 2,
-            screen.work.top + (screen.work.height() - h_px) / 2,
+            (img_w + 140.0).clamp(920.0, (work_w - 60.0).min(1380.0)),
+            (img_h + 190.0).clamp(560.0, (work_h - 60.0).min(920.0)),
         )
     };
-    let win_rect = rf_win::dock::Rect::new(left, top, left + w_px, top + h_px);
-    let display = DisplayId::new(screen.handle as u64);
-    let bounds = Bounds::centered(Some(display), size(px(win_w), px(win_h)), cx);
+
+    let display = cx
+        .displays()
+        .into_iter()
+        .find(|d| {
+            let b = d.bounds();
+            let sx = screen.rect.left as f32 / scale;
+            let sy = screen.rect.top as f32 / scale;
+            (f32::from(b.origin.x) - sx).abs() < 4.0 && (f32::from(b.origin.y) - sy).abs() < 4.0
+        })
+        .map(|d| d.id());
+
+    let bounds = if inline_mode {
+        let l = (region.left as f32 / scale - 24.0).clamp(screen.work.left as f32 / scale + 8.0, (screen.work.right as f32 / scale - win_w - 8.0).max(screen.work.left as f32 / scale + 8.0));
+        let t = (region.top as f32 / scale - 84.0).clamp(screen.work.top as f32 / scale + 8.0, (screen.work.bottom as f32 / scale - win_h - 8.0).max(screen.work.top as f32 / scale + 8.0));
+        Bounds::new(point(px(l), px(t)), size(px(win_w), px(win_h)))
+    } else {
+        Bounds::centered(display, size(px(win_w), px(win_h)), cx)
+    };
+
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        display_id: Some(display),
-        titlebar: None,
+        window_min_size: Some(size(px(720.), px(420.))),
+        display_id: display,
         focus: true,
-        show: false,
-        kind: WindowKind::Normal,
-        is_movable: true,
-        is_resizable: true,
-        is_minimizable: true,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
+        show: true,
+        window_background: crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+        ..rf_ui::title_bar::window_options()
     };
 
     let Ok(handle) = cx.open_window_sync(opts, move |window, cx| {
+        window.set_window_title(t!("Ekran Alıntısı Aracı"));
+        let hwnd = crate::look::window::hwnd_of(window);
+        rf_win::window::set_dark_mode(hwnd, dark);
         cx.new(|cx| SnipEditorView::new(frame, dark, inline_mode, autosave, window, cx))
     }) else {
         return;
     };
-    let Ok(hwnd) = handle.update(cx, |v, _, _| v.hwnd) else { return };
     cx.set_global(ActiveEditor { handle });
+    let _ = handle.update(cx, |v, window, cx| {
+        window.activate_window();
+        window.focus(&v.focus, cx);
+        cx.notify();
+    });
+}
 
-    cx.spawn(async move |cx| {
-        rf_win::window::set_dark_mode(hwnd, dark);
-        geo::show_at(hwnd, win_rect);
-        geo::show_at(hwnd, win_rect);
-        rf_win::window::bring_to_front_quietly(hwnd);
-        let _ = cx.update(|cx| {
-            let _ = handle.update(cx, |v, window, cx| v.on_shown(window, cx));
-        });
-    })
-    .detach();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Popover {
+    Mode,
+    Delay,
+    Shapes,
+    Privacy,
+    Style,
+    QuickRedact,
+    More,
 }
 
 enum DragAction {
@@ -149,15 +167,85 @@ enum DragAction {
     Shape { tool: Tool, x0: f32, y0: f32, x1: f32, y1: f32 },
     Crop { x0: f32, y0: f32, x1: f32, y1: f32 },
     Erase,
+    OcrSelect { anchor: OcrAt },
+    Pan { start_win: (f32, f32), start_pan: (f32, f32) },
+}
+
+/// Computes the merged per-line bounding boxes `(x, y, w, h)` of detected OCR lines in image pixels.
+fn ocr_line_rects(ocr: &OcrText) -> Vec<(f32, f32, f32, f32)> {
+    ocr.lines
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for w in l {
+                min_x = min_x.min(w.x);
+                min_y = min_y.min(w.y);
+                max_x = max_x.max(w.x + w.w);
+                max_y = max_y.max(w.y + w.h);
+            }
+            (min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0))
+        })
+        .collect()
+}
+
+/// Computes per-line merged highlight rectangles `(x, y, w, h)` in image pixels for an OCR word
+/// selection range `(a, b)`, so multi-word selections look like one smooth continuous text highlight
+/// (no awkward gaps between adjacent words on the same line).
+fn ocr_selection_line_rects(ocr: &OcrText, a: OcrAt, b: OcrAt) -> Vec<(f32, f32, f32, f32)> {
+    let (from, to) = if a <= b { (a, b) } else { (b, a) };
+    let mut rects = Vec::new();
+    for (li, line) in ocr.lines.iter().enumerate() {
+        if li < from.0 || li > to.0 || line.is_empty() {
+            continue;
+        }
+        let s = if li == from.0 { from.1 } else { 0 };
+        let e = if li == to.0 { (to.1 + 1).min(line.len()) } else { line.len() };
+        if s >= e {
+            continue;
+        }
+        let slice = &line[s..e];
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for w in slice {
+            min_x = min_x.min(w.x);
+            min_y = min_y.min(w.y);
+            max_x = max_x.max(w.x + w.w);
+            max_y = max_y.max(w.y + w.h);
+        }
+        rects.push((min_x - 2.0, min_y - 1.5, (max_x - min_x) + 4.0, (max_y - min_y) + 3.0));
+    }
+    rects
+}
+
+fn ocr_to_word_boxes(ocr: &OcrText) -> Vec<Vec<OcrWordBox>> {
+    ocr.lines
+        .iter()
+        .map(|l| {
+            l.iter()
+                .map(|w| OcrWordBox { text: w.text.clone(), x: w.x, y: w.y, w: w.w, h: w.h })
+                .collect()
+        })
+        .collect()
 }
 
 pub struct SnipEditorView {
-    hwnd: isize,
     base: Frame,
     rendered: Frame,
     preview_img: Option<Arc<RenderImage>>,
+    /// Cached Windows 11 Text Actions dim-backdrop image (non-text dimmed, text bands 100% crisp).
+    ocr_backdrop_img: Option<Arc<RenderImage>>,
     doc: AnnotDoc,
     tool: Tool,
+    /// Last selected shape tool so the grouped Shapes toolbar button remembers the user's pick.
+    last_shape_tool: Tool,
+    /// Last selected privacy tool (`Blur` or `Redact`).
+    last_privacy_tool: Tool,
     color: [u8; 4],
     stroke_w: f32,
     drag: Option<DragAction>,
@@ -166,23 +254,40 @@ pub struct SnipEditorView {
     text_entry: Option<(f32, f32, String)>,
     /// Eyedropper live hovered pixel RGB & coordinate.
     eyedrop: Option<([u8; 3], u32, u32)>,
+    /// Capture settings for "+ New" button right inside the Snipping Tool window.
+    capture_record: bool,
+    capture_mode: CaptureMode,
+    capture_delay: u64,
+    /// Open toolbar popover (only one at a time).
+    popover: Option<Popover>,
     /// OCR Text Actions state.
     ocr_open: bool,
     ocr_loading: bool,
     ocr_text: Option<OcrText>,
     ocr_err: Option<String>,
-    /// Transient status banner (e.g. "Copied to clipboard", "Saved PNG", "#38BDF8 copied").
+    /// Smooth drag selection range across OCR words `(anchor, focus)`.
+    ocr_sel: Option<(OcrAt, OcrAt)>,
+    /// Whether the pointer is currently hovering over detected OCR text (switches cursor to I-beam).
+    ocr_hover_text: bool,
+    /// Quick Redact filter toggles (matching Win11 Snipping Tool dropdown).
+    redact_emails: bool,
+    redact_phones: bool,
+    /// Right-click context menu anchored in canvas coordinates `(local_x, local_y)`.
+    ocr_ctx_menu: Option<(f32, f32)>,
+    /// Transient status banner in the bottom bar.
     status_msg: Option<String>,
-    /// Exact laid-out bounds of the canvas div in window coordinates (updated by `gpui::canvas`).
+    /// Exact laid-out bounds of the canvas div in window coordinates.
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Last computed canvas display geometry `(origin_x, origin_y, disp_w, disp_h)` in canvas-box coords.
     canvas_fit: (f32, f32, f32, f32),
+    /// Zoom factor (1.0 = fit-to-canvas; `zoom_fit` tracks fit mode vs explicit zoom).
     zoom: f32,
+    zoom_fit: bool,
+    pan: (f32, f32),
+    space_down: bool,
     dark: bool,
     inline_mode: bool,
     focus: FocusHandle,
-    popup: Option<PopupGlass>,
-    _watch: Option<Task<()>>,
     _status_task: Option<Task<()>>,
 }
 
@@ -195,44 +300,49 @@ impl SnipEditorView {
         let preview_img = frame_to_render_image(&base);
         let rendered = base.clone();
         let mut this = Self {
-            hwnd: crate::look::window::hwnd_of(window),
             base,
             rendered,
             preview_img,
+            ocr_backdrop_img: None,
             doc: AnnotDoc::default(),
             tool: Tool::Pen,
+            last_shape_tool: Tool::Arrow,
+            last_privacy_tool: Tool::Blur,
             color: PALETTE[0],
-            stroke_w: 4.0,
+            stroke_w: 4.5,
             drag: None,
             pending_crop: None,
             text_entry: None,
             eyedrop: None,
+            capture_record: false,
+            capture_mode: CaptureMode::Region,
+            capture_delay: 0,
+            popover: None,
             ocr_open: false,
             ocr_loading: false,
             ocr_text: None,
             ocr_err: None,
+            ocr_sel: None,
+            ocr_hover_text: false,
+            redact_emails: true,
+            redact_phones: true,
+            ocr_ctx_menu: None,
             status_msg: None,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             canvas_fit: (0.0, 0.0, 1.0, 1.0),
             zoom: 1.0,
+            zoom_fit: true,
+            pan: (0.0, 0.0),
+            space_down: false,
             dark,
             inline_mode,
             focus: cx.focus_handle(),
-            popup: None,
-            _watch: None,
             _status_task: None,
         };
         if autosave {
             this.save_to_disk(cx);
         }
         this
-    }
-
-    fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.popup = Some(PopupGlass::start_dock_panel_thin_rim(self.hwnd, self.dark, 1.0));
-        self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
-        window.focus(&self.focus, cx);
-        cx.notify();
     }
 
     fn flash_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -247,6 +357,21 @@ impl SnipEditorView {
         cx.notify();
     }
 
+    fn rebuild_ocr_backdrop(&mut self) {
+        if !self.ocr_open {
+            self.ocr_backdrop_img = None;
+            return;
+        }
+        let Some(ref ocr) = self.ocr_text else {
+            self.ocr_backdrop_img = None;
+            return;
+        };
+        let mut dimmed = self.rendered.clone();
+        let line_rects = ocr_line_rects(ocr);
+        apply_ocr_dim_backdrop_bgra(&mut dimmed.bgra, dimmed.width, dimmed.height, &line_rects, 0.44);
+        self.ocr_backdrop_img = frame_to_render_image(&dimmed);
+    }
+
     fn rebuild_preview(&mut self, cx: &mut Context<Self>) {
         let mut temp_doc = self.doc.clone();
         if let Some(ref drag) = self.drag {
@@ -256,6 +381,9 @@ impl SnipEditorView {
         }
         self.rendered = render_annotated_frame(&self.base, &temp_doc);
         self.preview_img = frame_to_render_image(&self.rendered);
+        if self.ocr_open {
+            self.rebuild_ocr_backdrop();
+        }
         cx.notify();
     }
 
@@ -296,6 +424,44 @@ impl SnipEditorView {
             }),
             _ => None,
         }
+    }
+
+    fn select_tool(&mut self, tl: Tool, cx: &mut Context<Self>) {
+        self.commit_text_entry(cx);
+        self.popover = None;
+        self.ocr_ctx_menu = None;
+        if self.ocr_open {
+            // Switching to an annotation tool exits OCR text-selection mode cleanly
+            self.ocr_open = false;
+            self.ocr_sel = None;
+            self.ocr_hover_text = false;
+            self.ocr_backdrop_img = None;
+        }
+        self.tool = tl;
+        if matches!(tl, Tool::Arrow | Tool::Line | Tool::Rect | Tool::Ellipse) {
+            self.last_shape_tool = tl;
+        }
+        if matches!(tl, Tool::Blur | Tool::Redact) {
+            self.last_privacy_tool = tl;
+        }
+        if tl != Tool::Eyedropper {
+            self.eyedrop = None;
+        }
+        cx.notify();
+    }
+
+    fn start_new_capture(&mut self, cx: &mut Context<Self>) {
+        let mode = if self.capture_record { CaptureMode::Record } else { self.capture_mode };
+        let delay = self.capture_delay;
+        self.popover = None;
+        cx.defer(move |cx| {
+            close(cx);
+            if delay > 0 {
+                super::start_delayed_with_mode(delay, mode, cx);
+            } else {
+                super::start_own_with_mode(mode, cx);
+            }
+        });
     }
 
     fn copy_image(&mut self, close_after: bool, cx: &mut Context<Self>) {
@@ -350,7 +516,36 @@ impl SnipEditorView {
         .detach();
     }
 
+    fn open_in_external(&mut self, paint: bool, cx: &mut Context<Self>) {
+        self.popover = None;
+        let frame = render_annotated_frame(&self.base, &self.doc);
+        let msg_err = t!("Paint başlatılamadı").to_string();
+        cx.spawn(async move |this, cx| {
+            let ok = cx
+                .background_executor()
+                .spawn(async move {
+                    let formats = rf_win::snip::encode::Formats::of(&frame);
+                    let dir = std::env::temp_dir().join("rustyfiles-snip");
+                    let now = rf_win::snip::save::local_time();
+                    let path = rf_win::snip::save::save_png(&dir, &formats.png, "snip-edit", &now).ok()?;
+                    if paint {
+                        std::process::Command::new("mspaint.exe").arg(&path).spawn().ok()?;
+                    } else {
+                        rf_win::shell::open(&path).ok()?;
+                    }
+                    Some(())
+                })
+                .await
+                .is_some();
+            if !ok {
+                let _ = this.update(cx, |this, cx| this.flash_status(msg_err, cx));
+            }
+        })
+        .detach();
+    }
+
     fn pin_on_screen(&mut self, cx: &mut Context<Self>) {
+        self.popover = None;
         let frame = render_annotated_frame(&self.base, &self.doc);
         cx.defer(move |cx| {
             super::pin::open(frame, cx);
@@ -359,13 +554,25 @@ impl SnipEditorView {
     }
 
     fn toggle_ocr(&mut self, cx: &mut Context<Self>) {
+        self.popover = None;
+        self.ocr_ctx_menu = None;
         if self.ocr_open {
             self.ocr_open = false;
+            self.ocr_sel = None;
+            self.ocr_hover_text = false;
+            self.ocr_backdrop_img = None;
             cx.notify();
             return;
         }
+        self.commit_text_entry(cx);
         self.ocr_open = true;
-        if self.ocr_text.is_some() || self.ocr_loading {
+        self.ocr_sel = None;
+        if self.ocr_text.is_some() {
+            self.rebuild_ocr_backdrop();
+            cx.notify();
+            return;
+        }
+        if self.ocr_loading {
             cx.notify();
             return;
         }
@@ -376,16 +583,27 @@ impl SnipEditorView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let formats = rf_win::snip::encode::Formats::of(&frame);
-                    rf_win::ocr::recognize_encoded(&formats.png)
+                    let bgra = rf_win::thumbs::Bgra {
+                        width: frame.width,
+                        height: frame.height,
+                        data: frame.bgra,
+                    };
+                    rf_win::ocr::recognize(&bgra)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.ocr_loading = false;
                 match res {
                     Ok(txt) if txt.is_empty() => this.ocr_err = Some(t!("Alıntıda metin bulunamadı").into()),
-                    Ok(txt) => this.ocr_text = Some(txt),
-                    Err(rf_win::ocr::OcrError::NoLanguage) => this.ocr_err = Some(t!("Windows'ta OCR dili yüklü değil").into()),
+                    Ok(txt) => {
+                        this.ocr_text = Some(txt);
+                        if this.ocr_open {
+                            this.rebuild_ocr_backdrop();
+                        }
+                    }
+                    Err(rf_win::ocr::OcrError::NoLanguage) => {
+                        this.ocr_err = Some(t!("Windows'ta OCR dili yüklü değil").into());
+                    }
                     Err(_) => this.ocr_err = Some(t!("Metin okunamadı").into()),
                 }
                 cx.notify();
@@ -395,18 +613,64 @@ impl SnipEditorView {
         cx.notify();
     }
 
+    fn copy_selected_ocr(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(ocr), Some((a, b))) = (&self.ocr_text, self.ocr_sel) else {
+            return false;
+        };
+        let txt = ocr.between(a, b);
+        if txt.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+        self.ocr_ctx_menu = None;
+        self.flash_status(t!("Metin panoya kopyalandı"), cx);
+        true
+    }
+
+    fn copy_all_ocr(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref txt) = self.ocr_text {
+            cx.write_to_clipboard(ClipboardItem::new_string(txt.all()));
+            self.ocr_ctx_menu = None;
+            self.flash_status(t!("Metin panoya kopyalandı"), cx);
+        }
+    }
+
+    fn copy_ocr_as_table(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref txt) = self.ocr_text {
+            let boxes = ocr_to_word_boxes(txt);
+            let tsv = format_ocr_as_table(&boxes, txt.spaced);
+            if !tsv.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+                self.flash_status(t!("Tablo panoya kopyalandı"), cx);
+            }
+        }
+    }
+
+    fn redact_selected_ocr(&mut self, blur: bool, cx: &mut Context<Self>) {
+        let (Some(ocr), Some((a, b))) = (&self.ocr_text, self.ocr_sel) else {
+            return;
+        };
+        let rects = ocr_selection_line_rects(ocr, a, b);
+        if rects.is_empty() {
+            return;
+        }
+        for (x, y, w, h) in rects {
+            if blur {
+                self.doc.push(Annotation::Blur { x, y, w, h, block_px: 10 });
+            } else {
+                self.doc.push(Annotation::Redact { x, y, w, h });
+            }
+        }
+        self.ocr_sel = None;
+        self.ocr_ctx_menu = None;
+        self.rebuild_preview(cx);
+    }
+
     fn quick_redact_ocr(&mut self, cx: &mut Context<Self>) {
+        self.popover = None;
         let Some(ref ocr) = self.ocr_text else { return };
-        let lines: Vec<Vec<OcrWordBox>> = ocr
-            .lines
-            .iter()
-            .map(|l| {
-                l.iter()
-                    .map(|w| OcrWordBox { text: w.text.clone(), x: w.x, y: w.y, w: w.w, h: w.h })
-                    .collect()
-            })
-            .collect();
-        let boxes = detect_sensitive_boxes(&lines);
+        let lines = ocr_to_word_boxes(ocr);
+        let boxes = detect_sensitive_boxes_filtered(&lines, self.redact_emails, self.redact_phones);
         if boxes.is_empty() {
             self.flash_status(t!("E-posta veya telefon bulunamadı"), cx);
             return;
@@ -438,7 +702,6 @@ impl SnipEditorView {
 
     fn apply_pending_crop(&mut self, cx: &mut Context<Self>) {
         if let Some(c) = self.pending_crop.take() {
-            // Bake current annotations + crop into new base frame cleanly
             let mut doc = self.doc.clone();
             doc.crop = Some(c);
             let next_base = render_annotated_frame(&self.base, &doc);
@@ -446,6 +709,11 @@ impl SnipEditorView {
             self.doc = AnnotDoc::default();
             self.ocr_text = None;
             self.ocr_open = false;
+            self.ocr_sel = None;
+            self.ocr_backdrop_img = None;
+            self.pan = (0.0, 0.0);
+            self.zoom = 1.0;
+            self.zoom_fit = true;
             self.rebuild_preview(cx);
             self.flash_status(t!("Kırpma uygulandı"), cx);
         }
@@ -464,19 +732,110 @@ impl SnipEditorView {
         Some((u * self.rendered.width as f32, v * self.rendered.height as f32))
     }
 
-    fn on_canvas_down(&mut self, local: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some((ix, iy)) = self.canvas_pos_to_img(f32::from(local.x), f32::from(local.y)) else { return };
-        if self.ocr_open {
-            if let Some(ref ocr) = self.ocr_text {
-                if let Some(at) = ocr.word_under(ix, iy, 6.0) {
-                    if let Some(w) = ocr.lines.get(at.0).and_then(|l| l.get(at.1)) {
-                        self.doc.push(Annotation::Redact { x: w.x - 2.0, y: w.y - 2.0, w: w.w + 4.0, h: w.h + 4.0 });
-                        self.rebuild_preview(cx);
-                        return;
+    fn canvas_local(&self, win_pos: Point<Pixels>) -> (f32, f32) {
+        let cb = self.canvas_bounds.get();
+        (f32::from(win_pos.x) - f32::from(cb.origin.x), f32::from(win_pos.y) - f32::from(cb.origin.y))
+    }
+
+    fn set_zoom_explicit(&mut self, next_scale: f32, cx: &mut Context<Self>) {
+        self.zoom_fit = false;
+        self.zoom = next_scale.clamp(0.25, 4.0);
+        if self.zoom <= 1.0 {
+            self.pan = (0.0, 0.0);
+        }
+        cx.notify();
+    }
+
+    fn zoom_step(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let cur = self.effective_scale();
+        self.set_zoom_explicit(cur * factor, cx);
+    }
+
+    fn zoom_to_fit(&mut self, cx: &mut Context<Self>) {
+        self.zoom_fit = true;
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        cx.notify();
+    }
+
+    fn effective_scale(&self) -> f32 {
+        let cb = self.canvas_bounds.get();
+        let cw = f32::from(cb.size.width).max(200.0) - 32.0;
+        let ch = f32::from(cb.size.height).max(160.0) - 32.0;
+        let iw = self.rendered.width.max(1) as f32;
+        let ih = self.rendered.height.max(1) as f32;
+        let fit = (cw / iw).min(ch / ih).min(1.0);
+        if self.zoom_fit { fit } else { self.zoom }
+    }
+
+    fn on_canvas_down(&mut self, pos: Point<Pixels>, button: MouseButton, click_count: usize, cx: &mut Context<Self>) {
+        // Any canvas click dismisses toolbar popovers
+        self.popover = None;
+        if button == MouseButton::Middle || (button == MouseButton::Left && self.space_down) {
+            self.ocr_ctx_menu = None;
+            self.drag = Some(DragAction::Pan {
+                start_win: (f32::from(pos.x), f32::from(pos.y)),
+                start_pan: self.pan,
+            });
+            cx.notify();
+            return;
+        }
+        if button == MouseButton::Right {
+            if self.ocr_open && self.ocr_text.is_some() {
+                let (lx, ly) = self.canvas_local(pos);
+                // If user right-clicked a word outside existing selection, select that word first
+                if let (Some((ix, iy)), Some(ocr)) = (self.canvas_pos_to_img(f32::from(pos.x), f32::from(pos.y)), &self.ocr_text) {
+                    if let Some(at) = ocr.word_under(ix, iy, 6.0) {
+                        let already_selected = self
+                            .ocr_sel
+                            .is_some_and(|(a, b)| OcrText::is_between(at, a, b));
+                        if !already_selected {
+                            self.ocr_sel = Some((at, at));
+                        }
                     }
                 }
+                self.ocr_ctx_menu = Some((lx, ly));
+                cx.notify();
             }
+            return;
         }
+        if button != MouseButton::Left {
+            return;
+        }
+        self.ocr_ctx_menu = None;
+        let Some((ix, iy)) = self.canvas_pos_to_img(f32::from(pos.x), f32::from(pos.y)) else { return };
+
+        // Smooth Windows 11 Text Actions selection (zero redaction on plain click!)
+        if self.ocr_open {
+            if let Some(ref ocr) = self.ocr_text {
+                if click_count >= 3 {
+                    // Triple-click selects the entire line under the cursor
+                    if let Some((line_idx, _)) = ocr.word_under(ix, iy, 10.0) {
+                        if let Some(line) = ocr.lines.get(line_idx) {
+                            if !line.is_empty() {
+                                self.ocr_sel = Some(((line_idx, 0), (line_idx, line.len() - 1)));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Some(at) = ocr.word_under(ix, iy, 8.0) {
+                    self.ocr_sel = Some((at, at));
+                    self.drag = Some(DragAction::OcrSelect { anchor: at });
+                    cx.notify();
+                    return;
+                }
+                // Clicking empty space clears selection; dragging from empty space can still sweep into nearby text
+                self.ocr_sel = None;
+                if let Some(near) = ocr.nearest(ix, iy) {
+                    self.drag = Some(DragAction::OcrSelect { anchor: near });
+                }
+                cx.notify();
+            }
+            return;
+        }
+
         match self.tool {
             Tool::Eyedropper => {
                 if let Some(rgb) = sample_pixel_rgb(&self.rendered.bgra, self.rendered.width, self.rendered.height, ix as u32, iy as u32) {
@@ -512,8 +871,40 @@ impl SnipEditorView {
         }
     }
 
-    fn on_canvas_move(&mut self, local: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some((ix, iy)) = self.canvas_pos_to_img(f32::from(local.x), f32::from(local.y)) else { return };
+    fn on_canvas_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(DragAction::Pan { start_win, start_pan }) = self.drag {
+            self.pan = (
+                start_pan.0 + (f32::from(pos.x) - start_win.0),
+                start_pan.1 + (f32::from(pos.y) - start_win.1),
+            );
+            cx.notify();
+            return;
+        }
+        let Some((ix, iy)) = self.canvas_pos_to_img(f32::from(pos.x), f32::from(pos.y)) else { return };
+
+        if self.ocr_open {
+            if let Some(DragAction::OcrSelect { anchor }) = self.drag {
+                if let Some(ref ocr) = self.ocr_text {
+                    if let Some(end) = ocr.nearest(ix, iy) {
+                        if self.ocr_sel != Some((anchor, end)) {
+                            self.ocr_sel = Some((anchor, end));
+                            cx.notify();
+                        }
+                    }
+                }
+                return;
+            }
+            let over = self
+                .ocr_text
+                .as_ref()
+                .is_some_and(|ocr| ocr.word_under(ix, iy, 8.0).is_some());
+            if over != self.ocr_hover_text {
+                self.ocr_hover_text = over;
+                cx.notify();
+            }
+            return;
+        }
+
         if self.tool == Tool::Eyedropper {
             if let Some(rgb) = sample_pixel_rgb(&self.rendered.bgra, self.rendered.width, self.rendered.height, ix as u32, iy as u32) {
                 self.eyedrop = Some((rgb, ix as u32, iy as u32));
@@ -544,6 +935,7 @@ impl SnipEditorView {
                     self.rebuild_preview(cx);
                 }
             }
+            DragAction::OcrSelect { .. } | DragAction::Pan { .. } => {}
         }
     }
 
@@ -560,7 +952,7 @@ impl SnipEditorView {
                 }
                 cx.notify();
             }
-            DragAction::Erase => {}
+            DragAction::Erase | DragAction::OcrSelect { .. } | DragAction::Pan { .. } => {}
             other => {
                 if let Some(a) = self.drag_to_annotation(&other) {
                     self.doc.push(a);
@@ -569,71 +961,1323 @@ impl SnipEditorView {
             }
         }
     }
+
+    fn toggle_popover(&mut self, p: Popover, cx: &mut Context<Self>) {
+        self.ocr_ctx_menu = None;
+        self.popover = if self.popover == Some(p) { None } else { Some(p) };
+        cx.notify();
+    }
+}
+
+fn shape_icon(t: Tool) -> L {
+    match t {
+        Tool::Arrow => L::ArrowUpRight,
+        Tool::Line => L::Minus,
+        Tool::Rect => L::Square,
+        Tool::Ellipse => L::Disc3,
+        _ => L::ArrowUpRight,
+    }
+}
+
+fn capture_mode_icon(m: CaptureMode) -> L {
+    match m {
+        CaptureMode::Region => L::Square,
+        CaptureMode::Freeform => L::PenTool,
+        CaptureMode::Window => L::AppWindow,
+        CaptureMode::Screen => L::Monitor,
+        CaptureMode::Record => L::Video,
+    }
 }
 
 impl Render for SnipEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let fill = glass_watch::dock_panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()));
-        let border = if self.dark { with_alpha(gpui::white(), 0.14) } else { with_alpha(gpui::black(), 0.14) };
-        let wash = if self.dark { with_alpha(gpui::white(), 0.07) } else { with_alpha(gpui::black(), 0.06) };
+        let bg: Hsla = if self.dark { rgb(0x202020).into() } else { rgb(0xF3F3F3).into() };
+        let bar_bg: Hsla = if self.dark { rgb(0x2B2B2B).into() } else { rgb(0xFBFBFB).into() };
+        let canvas_bg: Hsla = if self.dark { rgb(0x191919).into() } else { rgb(0xE8E8E8).into() };
+        let card_bg: Hsla = if self.dark { rgb(0x2E2E2E).into() } else { rgb(0xFFFFFF).into() };
+        let border = if self.dark { with_alpha(gpui::white(), 0.09) } else { with_alpha(gpui::black(), 0.10) };
+        let hover_bg = if self.dark { with_alpha(gpui::white(), 0.07) } else { with_alpha(gpui::black(), 0.06) };
+        let active_bg = if self.dark { with_alpha(gpui::white(), 0.12) } else { with_alpha(gpui::black(), 0.10) };
+        let divider = if self.dark { with_alpha(gpui::white(), 0.10) } else { with_alpha(gpui::black(), 0.10) };
+        let accent = theme.accent;
 
+        // Compute display geometry of screenshot inside the canvas
         let vp = window.viewport_size();
         let cb = self.canvas_bounds.get();
-        let top_h: f32 = if self.ocr_open || self.text_entry.is_some() || self.pending_crop.is_some() { 138.0 } else { 98.0 };
         let canvas_w = if f32::from(cb.size.width) > 40.0 {
             f32::from(cb.size.width)
         } else {
-            (f32::from(vp.width) - 24.0).max(200.0)
+            f32::from(vp.width).max(320.0)
         };
         let canvas_h = if f32::from(cb.size.height) > 40.0 {
             f32::from(cb.size.height)
         } else {
-            (f32::from(vp.height) - top_h - 16.0).max(160.0)
+            (f32::from(vp.height) - 120.0).max(200.0)
         };
+        let pad = 20.0f32;
         let iw = self.rendered.width.max(1) as f32;
         let ih = self.rendered.height.max(1) as f32;
-        let base_scale = (canvas_w / iw).min(canvas_h / ih).min(1.0);
-        let fit_scale = (base_scale * self.zoom).clamp(0.15, 3.0);
-        let disp_w = iw * fit_scale;
-        let disp_h = ih * fit_scale;
-        let ox = ((canvas_w - disp_w) * 0.5).max(0.0);
-        let oy = ((canvas_h - disp_h) * 0.5).max(0.0);
+        let fit_scale = ((canvas_w - pad * 2.0).max(40.0) / iw)
+            .min((canvas_h - pad * 2.0).max(40.0) / ih)
+            .min(1.0);
+        let disp_scale = if self.zoom_fit { fit_scale } else { self.zoom };
+        let disp_w = iw * disp_scale;
+        let disp_h = ih * disp_scale;
+        let ox = (canvas_w - disp_w) * 0.5 + self.pan.0;
+        let oy = (canvas_h - disp_h) * 0.5 + self.pan.1;
         self.canvas_fit = (ox, oy, disp_w, disp_h);
 
-        let tools: [(Tool, L, &'static str); 12] = [
-            (Tool::Pen, L::Pencil, t!("Kalem")),
-            (Tool::Highlighter, L::PenTool, t!("Fosforlu kalem")),
-            (Tool::Arrow, L::ArrowUpRight, t!("Ok")),
-            (Tool::Line, L::Minus, t!("Çizgi")),
-            (Tool::Rect, L::Square, t!("Dikdörtgen")),
-            (Tool::Ellipse, L::Disc3, t!("Daire")),
-            (Tool::Text, L::Type, t!("Metin")),
-            (Tool::Blur, L::EyeOff, t!("Bulanıklaştır")),
-            (Tool::Redact, L::ShieldAlert, t!("Karart")),
-            (Tool::Eraser, L::Eraser, t!("Silgi")),
-            (Tool::Crop, L::Crop, t!("Kırp")),
-            (Tool::Eyedropper, L::Palette, t!("Renk seçici")),
-        ];
+        let zoom_pct = (disp_scale * 100.0).round() as u32;
+        let is_shape_active = !self.ocr_open && matches!(self.tool, Tool::Arrow | Tool::Line | Tool::Rect | Tool::Ellipse);
+        let is_privacy_active = !self.ocr_open && matches!(self.tool, Tool::Blur | Tool::Redact);
 
-        // Live crop rectangle overlay in canvas coordinates
+        // Live crop rectangle overlay in image coordinates
         let live_crop_box = match &self.drag {
             Some(DragAction::Crop { x0, y0, x1, y1 }) => Some((x0.min(*x1), y0.min(*y1), (x1 - x0).abs(), (y1 - y0).abs())),
             _ => self.pending_crop.map(|c| (c.x as f32, c.y as f32, c.w as f32, c.h as f32)),
         };
 
-        let mut root = div()
+        // Precompute OCR selection line rects (if any) for crisp continuous highlight
+        let ocr_sel_rects: Vec<(f32, f32, f32, f32)> = if self.ocr_open {
+            match (&self.ocr_text, self.ocr_sel) {
+                (Some(ocr), Some((a, b))) => ocr_selection_line_rects(ocr, a, b),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        // Native Windows 11 Title Bar (`Snipping Tool` + Minimize / Maximize / Close)
+        let title_bar = theme.title_bar(
+            px(32.),
+            h_flex()
+                .h_full()
+                .items_center()
+                .gap_2()
+                .pl_1()
+                .child(Icon::new(L::Scissors).size(px(14.)).text_color(accent))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text)
+                        .child(t!("Ekran Alıntısı Aracı")),
+                ),
+        );
+
+        // Helper closure-like builder for icon buttons on the single-row Win11 toolbar
+        let icon_btn = |id: &'static str, icon: L, active: bool, tip: &'static str| {
+            div()
+                .id(id)
+                .size(px(32.))
+                .rounded(px(5.))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
+                .when(active, |d| d.bg(active_bg).border_color(with_alpha(accent, 0.70)))
+                .when(!active, |d| d.border_color(transparent_black()).hover(|s| s.bg(hover_bg)))
+                .child(Icon::new(icon).size(px(15.)).text_color(if active { accent } else { theme.text }))
+        };
+
+        // ── Row 1: Single-Row Windows 11 Snipping Tool Command Bar ──
+        let command_bar = h_flex()
+            .id("snip-win11-bar")
+            .h(px(46.))
+            .w_full()
+            .px_3()
+            .bg(bar_bg)
+            .border_b_1()
+            .border_color(border)
+            .justify_between()
+            .items_center()
+            .gap_2()
+            // LEFT CLUSTER: [+ New] [Snip | Record] [Mode ▾] [Delay ▾]
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    // + New button
+                    .child(
+                        h_flex()
+                            .id("snip-btn-new")
+                            .h(px(30.))
+                            .px_2p5()
+                            .gap_1p5()
+                            .rounded(px(5.))
+                            .bg(hover_bg)
+                            .border_1()
+                            .border_color(border)
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(active_bg))
+                            .child(Icon::new(L::Plus).size(px(13.)))
+                            .child(t!("Yeni"))
+                            .on_click(cx.listener(|this, _, _, cx| this.start_new_capture(cx))),
+                    )
+                    // Snip / Record segmented toggle
+                    .child(
+                        h_flex()
+                            .h(px(30.))
+                            .p(px(2.))
+                            .rounded(px(5.))
+                            .bg(if self.dark { with_alpha(gpui::black(), 0.28) } else { with_alpha(gpui::black(), 0.05) })
+                            .border_1()
+                            .border_color(border)
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .id("snip-seg-photo")
+                                    .w(px(28.))
+                                    .h(px(24.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Görüntü yakalama"), cx))
+                                    .when(!self.capture_record, |d| d.bg(active_bg))
+                                    .when(self.capture_record, |d| d.hover(|s| s.bg(hover_bg)))
+                                    .child(Icon::new(L::Camera).size(px(14.)).text_color(if !self.capture_record { theme.text } else { theme.text_secondary }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.capture_record = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("snip-seg-video")
+                                    .w(px(28.))
+                                    .h(px(24.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Video kaydı"), cx))
+                                    .when(self.capture_record, |d| d.bg(with_alpha(rgb(0xEF4444).into(), 0.30)))
+                                    .when(!self.capture_record, |d| d.hover(|s| s.bg(hover_bg)))
+                                    .child(Icon::new(L::Video).size(px(14.)).text_color(if self.capture_record { rgb(0xEF4444).into() } else { theme.text_secondary }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.capture_record = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Mode dropdown button
+                    .child(
+                        h_flex()
+                            .id("snip-drop-mode")
+                            .h(px(30.))
+                            .px_1p5()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .items_center()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yakalama modu"), cx))
+                            .when(self.popover == Some(Popover::Mode), |d| d.bg(active_bg))
+                            .when(self.popover != Some(Popover::Mode), |d| d.hover(|s| s.bg(hover_bg)))
+                            .child(Icon::new(capture_mode_icon(self.capture_mode)).size(px(14.)))
+                            .child(Icon::new(L::ChevronDown).size(px(11.)).text_color(theme.text_secondary))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_popover(Popover::Mode, cx))),
+                    )
+                    // Delay timer dropdown button
+                    .child(
+                        h_flex()
+                            .id("snip-drop-delay")
+                            .h(px(30.))
+                            .px_1p5()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .items_center()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Gecikme zamanlayıcısı"), cx))
+                            .when(self.popover == Some(Popover::Delay) || self.capture_delay > 0, |d| d.bg(active_bg))
+                            .when(self.popover != Some(Popover::Delay) && self.capture_delay == 0, |d| d.hover(|s| s.bg(hover_bg)))
+                            .child(Icon::new(L::Timer).size(px(14.)).text_color(if self.capture_delay > 0 { accent } else { theme.text }))
+                            .when(self.capture_delay > 0, |d| {
+                                d.child(div().text_xs().text_color(accent).child(format!("{}s", self.capture_delay)))
+                            })
+                            .child(Icon::new(L::ChevronDown).size(px(11.)).text_color(theme.text_secondary))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_popover(Popover::Delay, cx))),
+                    ),
+            )
+            // CENTER CLUSTER: Clean Windows 11 Annotation + Text Actions tools
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .items_center()
+                    // Pen
+                    .child(
+                        icon_btn("snip-t-pen", L::Pencil, !self.ocr_open && self.tool == Tool::Pen, t!("Kalem"))
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Pen, cx))),
+                    )
+                    // Highlighter
+                    .child(
+                        icon_btn("snip-t-hi", L::PenTool, !self.ocr_open && self.tool == Tool::Highlighter, t!("Fosforlu kalem"))
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Highlighter, cx))),
+                    )
+                    // Grouped Shapes & Arrows (click selects active shape, chevron opens picker)
+                    .child(
+                        h_flex()
+                            .id("snip-t-shapes")
+                            .h(px(32.))
+                            .px_1p5()
+                            .gap_0p5()
+                            .rounded(px(5.))
+                            .border_1()
+                            .items_center()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Şekiller ve oklar"), cx))
+                            .when(is_shape_active || self.popover == Some(Popover::Shapes), |d| {
+                                d.bg(active_bg).border_color(with_alpha(accent, 0.70))
+                            })
+                            .when(!is_shape_active && self.popover != Some(Popover::Shapes), |d| {
+                                d.border_color(transparent_black()).hover(|s| s.bg(hover_bg))
+                            })
+                            .child(Icon::new(shape_icon(self.last_shape_tool)).size(px(15.)).text_color(if is_shape_active { accent } else { theme.text }))
+                            .child(Icon::new(L::ChevronDown).size(px(10.)).text_color(theme.text_secondary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.popover == Some(Popover::Shapes) {
+                                    this.popover = None;
+                                    cx.notify();
+                                } else {
+                                    let shape = this.last_shape_tool;
+                                    this.select_tool(shape, cx);
+                                    this.popover = Some(Popover::Shapes);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    // Text
+                    .child(
+                        icon_btn("snip-t-text", L::Type, !self.ocr_open && self.tool == Tool::Text, t!("Metin"))
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Text, cx))),
+                    )
+                    // Privacy Blur / Redact
+                    .child(
+                        h_flex()
+                            .id("snip-t-privacy")
+                            .h(px(32.))
+                            .px_1p5()
+                            .gap_0p5()
+                            .rounded(px(5.))
+                            .border_1()
+                            .items_center()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Gizlilik araçları"), cx))
+                            .when(is_privacy_active || self.popover == Some(Popover::Privacy), |d| {
+                                d.bg(active_bg).border_color(with_alpha(accent, 0.70))
+                            })
+                            .when(!is_privacy_active && self.popover != Some(Popover::Privacy), |d| {
+                                d.border_color(transparent_black()).hover(|s| s.bg(hover_bg))
+                            })
+                            .child(
+                                Icon::new(if self.last_privacy_tool == Tool::Redact { L::ShieldAlert } else { L::EyeOff })
+                                    .size(px(15.))
+                                    .text_color(if is_privacy_active { accent } else { theme.text }),
+                            )
+                            .child(Icon::new(L::ChevronDown).size(px(10.)).text_color(theme.text_secondary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.popover == Some(Popover::Privacy) {
+                                    this.popover = None;
+                                    cx.notify();
+                                } else {
+                                    let priv_tool = this.last_privacy_tool;
+                                    this.select_tool(priv_tool, cx);
+                                    this.popover = Some(Popover::Privacy);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    // Eraser
+                    .child(
+                        icon_btn("snip-t-eraser", L::Eraser, !self.ocr_open && self.tool == Tool::Eraser, t!("Silgi"))
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Eraser, cx))),
+                    )
+                    // Color & Stroke Thickness swatch button (popover)
+                    .child(
+                        h_flex()
+                            .id("snip-t-style")
+                            .h(px(32.))
+                            .px_1p5()
+                            .gap_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .items_center()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Renk ve kalınlık"), cx))
+                            .when(self.popover == Some(Popover::Style), |d| d.bg(active_bg).border_color(with_alpha(accent, 0.70)))
+                            .when(self.popover != Some(Popover::Style), |d| d.border_color(transparent_black()).hover(|s| s.bg(hover_bg)))
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded_full()
+                                    .bg(rgba_to_hsla(self.color))
+                                    .border_1()
+                                    .border_color(if self.dark { with_alpha(gpui::white(), 0.45) } else { with_alpha(gpui::black(), 0.35) }),
+                            )
+                            .child(Icon::new(L::ChevronDown).size(px(10.)).text_color(theme.text_secondary))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_popover(Popover::Style, cx))),
+                    )
+                    .child(div().w(px(1.)).h(px(20.)).mx_1().bg(divider))
+                    // Crop
+                    .child(
+                        icon_btn("snip-t-crop", L::Crop, !self.ocr_open && self.tool == Tool::Crop, t!("Kırp"))
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Crop, cx))),
+                    )
+                    // Text Actions (OCR) — Windows 11 ScanEye / FileText toggle
+                    .child(
+                        icon_btn("snip-t-ocr", L::ScanEye, self.ocr_open, t!("Metin işlemleri"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_ocr(cx))),
+                    )
+                    // Eyedropper
+                    .child(
+                        icon_btn("snip-t-eye", L::Palette, !self.ocr_open && self.tool == Tool::Eyedropper, t!("Renk seçici"))
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Eyedropper, cx))),
+                    )
+                    .child(div().w(px(1.)).h(px(20.)).mx_1().bg(divider))
+                    // Undo & Redo
+                    .child(
+                        div()
+                            .id("snip-t-undo")
+                            .size(px(30.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .opacity(if self.doc.can_undo() { 1.0 } else { 0.35 })
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Geri al"), cx))
+                            .hover(|s| s.bg(hover_bg))
+                            .child(Icon::new(L::Undo2).size(px(14.)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.doc.undo() {
+                                    this.rebuild_preview(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("snip-t-redo")
+                            .size(px(30.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .opacity(if self.doc.can_redo() { 1.0 } else { 0.35 })
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yinele"), cx))
+                            .hover(|s| s.bg(hover_bg))
+                            .child(Icon::new(L::Redo2).size(px(14.)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.doc.redo() {
+                                    this.rebuild_preview(cx);
+                                }
+                            })),
+                    ),
+            )
+            // RIGHT CLUSTER: [Edit in Paint] [Pin] [Save] [Copy] [⋯]
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .id("snip-btn-paint")
+                            .h(px(30.))
+                            .px_2()
+                            .gap_1p5()
+                            .rounded(px(5.))
+                            .items_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover_bg))
+                            .child(Icon::new(L::Paintbrush).size(px(14.)).text_color(accent))
+                            .child(t!("Paint'te düzenle"))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_in_external(true, cx))),
+                    )
+                    .child(
+                        icon_btn("snip-btn-pin", L::Pin, false, t!("Sabitle"))
+                            .on_click(cx.listener(|this, _, _, cx| this.pin_on_screen(cx))),
+                    )
+                    .child(
+                        icon_btn("snip-btn-save", L::Save, false, t!("Kaydet"))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_to_disk(cx))),
+                    )
+                    .child(
+                        icon_btn("snip-btn-copy", L::Copy, false, t!("Kopyala"))
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_image(this.inline_mode, cx))),
+                    )
+                    .child(
+                        icon_btn("snip-btn-more", L::Ellipsis, self.popover == Some(Popover::More), t!("Diğer seçenekler"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_popover(Popover::More, cx))),
+                    ),
+            );
+
+        // ── Optional Slim Contextual Sub-Bar (Windows 11 Text Actions / Inline Text Entry / Crop Confirm) ──
+        let sub_bar: Option<AnyElement> = if self.ocr_open {
+            Some(
+                h_flex()
+                    .id("snip-ocr-subbar")
+                    .h(px(40.))
+                    .w_full()
+                    .px_3()
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .when(self.ocr_loading, |d| {
+                        d.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .child(Icon::new(L::LoaderCircle).size(px(14.)).text_color(accent))
+                                .child(t!("Metin okunuyor…")),
+                        )
+                    })
+                    .when(!self.ocr_loading && self.ocr_err.is_some(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .child(self.ocr_err.clone().unwrap_or_default()),
+                        )
+                    })
+                    .when(!self.ocr_loading && self.ocr_text.is_some(), |d| {
+                        d
+                            // Copy all text
+                            .child(
+                                h_flex()
+                                    .id("snip-ocr-copy-all")
+                                    .h(px(28.))
+                                    .px_2p5()
+                                    .gap_1p5()
+                                    .rounded(px(5.))
+                                    .items_center()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hover_bg))
+                                    .child(Icon::new(L::Copy).size(px(13.)))
+                                    .child(t!("Tüm metni kopyala"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy_all_ocr(cx))),
+                            )
+                            // Copy as table
+                            .child(
+                                h_flex()
+                                    .id("snip-ocr-copy-table")
+                                    .h(px(28.))
+                                    .px_2p5()
+                                    .gap_1p5()
+                                    .rounded(px(5.))
+                                    .items_center()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hover_bg))
+                                    .child(Icon::new(L::Grid2x2).size(px(13.)))
+                                    .child(t!("Tablo olarak kopyala"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy_ocr_as_table(cx))),
+                            )
+                            // Quick redact split button + dropdown chevron (exact Win11 look)
+                            .child(
+                                h_flex()
+                                    .h(px(28.))
+                                    .rounded(px(5.))
+                                    .bg(hover_bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .id("snip-ocr-quick-redact")
+                                            .h_full()
+                                            .px_2p5()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(active_bg))
+                                            .child(Icon::new(L::ShieldAlert).size(px(13.)))
+                                            .child(t!("Hızlı karart"))
+                                            .on_click(cx.listener(|this, _, _, cx| this.quick_redact_ocr(cx))),
+                                    )
+                                    .child(div().w(px(1.)).h(px(16.)).bg(divider))
+                                    .child(
+                                        div()
+                                            .id("snip-ocr-redact-drop")
+                                            .w(px(24.))
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(active_bg))
+                                            .child(Icon::new(L::ChevronDown).size(px(11.)))
+                                            .on_click(cx.listener(|this, _, _, cx| this.toggle_popover(Popover::QuickRedact, cx))),
+                                    ),
+                            )
+                            // If text is selected, show quick Copy Selection + Redact Selection pill
+                            .when(self.ocr_sel.is_some(), |d| {
+                                d.child(div().w(px(1.)).h(px(16.)).mx_1().bg(divider))
+                                    .child(
+                                        h_flex()
+                                            .id("snip-ocr-copy-sel")
+                                            .h(px(28.))
+                                            .px_2p5()
+                                            .gap_1()
+                                            .rounded(px(5.))
+                                            .bg(with_alpha(accent, 0.22))
+                                            .border_1()
+                                            .border_color(with_alpha(accent, 0.65))
+                                            .items_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(with_alpha(accent, 0.34)))
+                                            .child(Icon::new(L::ClipboardCopy).size(px(13.)))
+                                            .child(t!("Seçili metni kopyala"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.copy_selected_ocr(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("snip-ocr-redact-sel")
+                                            .h(px(28.))
+                                            .px_2()
+                                            .gap_1()
+                                            .rounded(px(5.))
+                                            .bg(hover_bg)
+                                            .items_center()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(active_bg))
+                                            .child(Icon::new(L::ShieldAlert).size(px(13.)))
+                                            .child(t!("Seçimi karart"))
+                                            .on_click(cx.listener(|this, _, _, cx| this.redact_selected_ocr(false, cx))),
+                                    )
+                            })
+                    })
+                    .into_any_element(),
+            )
+        } else if let Some((_, _, ref txt)) = self.text_entry {
+            let shown = if txt.is_empty() { t!("Yazın ve Enter'a basın…").to_string() } else { format!("{txt}|") };
+            Some(
+                h_flex()
+                    .h(px(38.))
+                    .w_full()
+                    .px_4()
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(L::Type).size(px(14.)).text_color(accent))
+                            .child(div().text_xs().child(shown)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("snip-text-ok")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(5.))
+                                    .bg(with_alpha(accent, 0.28))
+                                    .border_1()
+                                    .border_color(accent)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .child(t!("Ekle"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.commit_text_entry(cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("snip-text-cancel")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.))
+                                    .bg(hover_bg)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .child(t!("İptal"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.text_entry = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else if self.pending_crop.is_some() {
+            Some(
+                h_flex()
+                    .h(px(38.))
+                    .w_full()
+                    .px_4()
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .justify_center()
+                    .items_center()
+                    .gap_3()
+                    .child(div().text_xs().child(t!("Seçili alanı kırpmak için onaylayın")))
+                    .child(
+                        div()
+                            .id("snip-crop-apply")
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(5.))
+                            .bg(with_alpha(accent, 0.30))
+                            .border_1()
+                            .border_color(accent)
+                            .text_xs()
+                            .cursor_pointer()
+                            .child(t!("Kırpmayı uygula"))
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_pending_crop(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("snip-crop-cancel")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .bg(hover_bg)
+                            .text_xs()
+                            .cursor_pointer()
+                            .child(t!("İptal"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pending_crop = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        // ── Interactive Screenshot Canvas ──
+        let displayed_image = if self.ocr_open {
+            self.ocr_backdrop_img.clone().or_else(|| self.preview_img.clone())
+        } else {
+            self.preview_img.clone()
+        };
+
+        let bounds_probe = self.canvas_bounds.clone();
+        let canvas_cursor = if matches!(self.drag, Some(DragAction::Pan { .. })) || self.space_down {
+            CursorStyle::ClosedHand
+        } else if self.ocr_open {
+            if self.ocr_hover_text || matches!(self.drag, Some(DragAction::OcrSelect { .. })) {
+                CursorStyle::IBeam
+            } else {
+                CursorStyle::Arrow
+            }
+        } else if self.tool == Tool::Text {
+            CursorStyle::IBeam
+        } else {
+            CursorStyle::Crosshair
+        };
+
+        let mut canvas_el = div()
+            .id("snip-editor-canvas")
+            .relative()
+            .flex_1()
+            .w_full()
+            .bg(canvas_bg)
+            .overflow_hidden()
+            .cursor(canvas_cursor)
+            .child(canvas(move |b, _, _| bounds_probe.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
+            .when_some(displayed_image, |d, image| {
+                d.child(
+                    img(image)
+                        .absolute()
+                        .left(px(ox))
+                        .top(px(oy))
+                        .w(px(disp_w))
+                        .h(px(disp_h))
+                        .object_fit(ObjectFit::Fill),
+                )
+            })
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y,
+                    ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+                };
+                if dy.abs() > 0.01 {
+                    let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    this.zoom_step(factor, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| this.on_canvas_down(ev.position, MouseButton::Left, ev.click_count, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| this.on_canvas_down(ev.position, MouseButton::Right, ev.click_count, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| this.on_canvas_down(ev.position, MouseButton::Middle, ev.click_count, cx)),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_canvas_move(ev.position, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
+            .on_mouse_up(MouseButton::Middle, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)));
+
+        // Smooth continuous OCR text selection highlight ONLY for the currently selected span
+        // (Zero idle word boxes / borders drawn over text!)
+        for (sx, sy, sw, sh) in ocr_sel_rects {
+            canvas_el = canvas_el.child(
+                div()
+                    .absolute()
+                    .left(px(ox + (sx / iw) * disp_w))
+                    .top(px(oy + (sy / ih) * disp_h))
+                    .w(px(((sw / iw) * disp_w).max(4.0)))
+                    .h(px(((sh / ih) * disp_h).max(4.0)))
+                    .rounded(px(3.))
+                    .bg(with_alpha(accent, 0.36)),
+            );
+        }
+
+        // Inline live text-placement caret indicator on the image
+        if let Some((tx, ty, ref txt)) = self.text_entry {
+            let lx = ox + (tx / iw) * disp_w;
+            let ly = oy + (ty / ih) * disp_h;
+            let preview_txt = if txt.is_empty() { "|".to_string() } else { format!("{txt}|") };
+            canvas_el = canvas_el.child(
+                div()
+                    .absolute()
+                    .left(px(lx))
+                    .top(px(ly))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .bg(with_alpha(gpui::black(), 0.55))
+                    .border_1()
+                    .border_color(accent)
+                    .text_color(rgba_to_hsla(self.color))
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(preview_txt),
+            );
+        }
+
+        // Pending / active crop outline
+        if let Some((cx0, cy0, cw, ch)) = live_crop_box {
+            canvas_el = canvas_el.child(
+                div()
+                    .absolute()
+                    .left(px(ox + (cx0 / iw) * disp_w))
+                    .top(px(oy + (cy0 / ih) * disp_h))
+                    .w(px((cw / iw) * disp_w))
+                    .h(px((ch / ih) * disp_h))
+                    .border_2()
+                    .border_color(accent)
+                    .bg(with_alpha(accent, 0.10)),
+            );
+        }
+
+        // Eyedropper live HUD badge
+        if let Some((c_rgb, ex, ey)) = self.eyedrop {
+            let hex = rgb_to_hex(c_rgb);
+            canvas_el = canvas_el.child(
+                h_flex()
+                    .absolute()
+                    .left(px(14.))
+                    .bottom(px(14.))
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .rounded(px(7.))
+                    .bg(with_alpha(gpui::black(), 0.84))
+                    .border_1()
+                    .border_color(border)
+                    .items_center()
+                    .child(div().size(px(16.)).rounded(px(4.)).bg(rgba_to_hsla([c_rgb[0], c_rgb[1], c_rgb[2], 255])))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(gpui::white())
+                            .child(format!("{hex}  ·  rgb({}, {}, {})  ·  ({ex}, {ey})", c_rgb[0], c_rgb[1], c_rgb[2])),
+                    ),
+            );
+        }
+
+        // Right-click OCR Context Menu (Copy selected, Redact selected, Blur selected, Copy all, Select all)
+        if let Some((mx, my)) = self.ocr_ctx_menu {
+            let menu_w = 210.0f32;
+            let menu_x = mx.clamp(8.0, (canvas_w - menu_w - 8.0).max(8.0));
+            let menu_y = my.clamp(8.0, (canvas_h - 190.0).max(8.0));
+            let has_sel = self.ocr_sel.is_some();
+            canvas_el = canvas_el.child(
+                div()
+                    .id("snip-ocr-ctx-menu")
+                    .absolute()
+                    .left(px(menu_x))
+                    .top(px(menu_y))
+                    .w(px(menu_w))
+                    .p_1()
+                    .rounded(px(8.))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(has_sel, |m| {
+                        m.child(
+                            h_flex()
+                                .id("ctx-copy-sel")
+                                .h(px(30.))
+                                .px_2()
+                                .gap_2()
+                                .rounded(px(5.))
+                                .items_center()
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hover_bg))
+                                .child(Icon::new(L::Copy).size(px(13.)))
+                                .child(t!("Seçili metni kopyala"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_selected_ocr(cx);
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .id("ctx-redact-sel")
+                                .h(px(30.))
+                                .px_2()
+                                .gap_2()
+                                .rounded(px(5.))
+                                .items_center()
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hover_bg))
+                                .child(Icon::new(L::ShieldAlert).size(px(13.)))
+                                .child(t!("Seçimi karart"))
+                                .on_click(cx.listener(|this, _, _, cx| this.redact_selected_ocr(false, cx))),
+                        )
+                        .child(
+                            h_flex()
+                                .id("ctx-blur-sel")
+                                .h(px(30.))
+                                .px_2()
+                                .gap_2()
+                                .rounded(px(5.))
+                                .items_center()
+                                .text_xs()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hover_bg))
+                                .child(Icon::new(L::EyeOff).size(px(13.)))
+                                .child(t!("Seçimi bulanıklaştır"))
+                                .on_click(cx.listener(|this, _, _, cx| this.redact_selected_ocr(true, cx))),
+                        )
+                        .child(div().h(px(1.)).my_0p5().bg(divider))
+                    })
+                    .child(
+                        h_flex()
+                            .id("ctx-copy-all")
+                            .h(px(30.))
+                            .px_2()
+                            .gap_2()
+                            .rounded(px(5.))
+                            .items_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover_bg))
+                            .child(Icon::new(L::ClipboardCopy).size(px(13.)))
+                            .child(t!("Tüm metni kopyala"))
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_all_ocr(cx))),
+                    )
+                    .child(
+                        h_flex()
+                            .id("ctx-select-all")
+                            .h(px(30.))
+                            .px_2()
+                            .gap_2()
+                            .rounded(px(5.))
+                            .items_center()
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover_bg))
+                            .child(Icon::new(L::ScanEye).size(px(13.)))
+                            .child(t!("Tümünü seç"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref ocr) = this.ocr_text {
+                                    this.ocr_sel = ocr.bounds();
+                                }
+                                this.ocr_ctx_menu = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        // ── Bottom Status & Zoom Bar (Windows 11 Snipping Tool style) ──
+        let bottom_bar = h_flex()
+            .id("snip-status-bar")
+            .h(px(30.))
+            .w_full()
+            .px_3()
+            .bg(bar_bg)
+            .border_t_1()
+            .border_color(border)
+            .justify_between()
+            .items_center()
+            .text_xs()
+            .text_color(theme.text_secondary)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(format!("{} × {} px", self.rendered.width, self.rendered.height))
+                    .when_some(self.status_msg.clone(), |d, msg| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(with_alpha(accent, 0.22))
+                                .text_color(theme.text)
+                                .child(msg),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("snip-zoom-out")
+                            .size(px(22.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Uzaklaştır"), cx))
+                            .hover(|s| s.bg(hover_bg))
+                            .child(Icon::new(L::ZoomOut).size(px(13.)))
+                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.0 / 1.18, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("snip-zoom-100")
+                            .px_1p5()
+                            .h(px(22.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hover_bg))
+                            .child(format!("{zoom_pct}%"))
+                            .on_click(cx.listener(|this, _, _, cx| this.set_zoom_explicit(1.0, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("snip-zoom-in")
+                            .size(px(22.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yakınlaştır"), cx))
+                            .hover(|s| s.bg(hover_bg))
+                            .child(Icon::new(L::ZoomIn).size(px(13.)))
+                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.18, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("snip-zoom-fit")
+                            .px_1p5()
+                            .h(px(22.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(self.zoom_fit, |d| d.bg(active_bg).text_color(theme.text))
+                            .when(!self.zoom_fit, |d| d.hover(|s| s.bg(hover_bg)))
+                            .child(t!("Sığdır"))
+                            .on_click(cx.listener(|this, _, _, cx| this.zoom_to_fit(cx))),
+                    ),
+            );
+
+        // ── Floating Toolbar Popovers (Mode / Delay / Shapes / Privacy / Color+Size / Quick Redact / More) ──
+        let popover_el: Option<AnyElement> = self.popover.map(|pop| {
+            let menu_row = |id: &'static str, icon: L, label: &'static str, selected: bool| {
+                h_flex()
+                    .id(id)
+                    .h(px(30.))
+                    .px_2p5()
+                    .gap_2()
+                    .rounded(px(5.))
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(active_bg))
+                    .when(!selected, |d| d.hover(|s| s.bg(hover_bg)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(icon).size(px(14.)).text_color(if selected { accent } else { theme.text }))
+                            .child(label),
+                    )
+                    .when(selected, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(accent)))
+            };
+
+            let card = |left_px: f32, top_px: f32, w_px: f32| {
+                div()
+                    .id("snip-popover")
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .w(px(w_px))
+                    .p_1p5()
+                    .rounded(px(8.))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            };
+
+            let vp_w = f32::from(vp.width).max(720.0);
+            match pop {
+                Popover::Mode => card(134.0, 82.0, 180.0)
+                    .child(
+                        menu_row("pm-region", L::Square, t!("Bölge"), self.capture_mode == CaptureMode::Region)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.capture_mode = CaptureMode::Region;
+                                this.capture_record = false;
+                                this.popover = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        menu_row("pm-window", L::AppWindow, t!("Pencere"), self.capture_mode == CaptureMode::Window)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.capture_mode = CaptureMode::Window;
+                                this.capture_record = false;
+                                this.popover = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        menu_row("pm-screen", L::Monitor, t!("Tam ekran"), self.capture_mode == CaptureMode::Screen)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.capture_mode = CaptureMode::Screen;
+                                this.capture_record = false;
+                                this.popover = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        menu_row("pm-free", L::PenTool, t!("Serbest biçim"), self.capture_mode == CaptureMode::Freeform)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.capture_mode = CaptureMode::Freeform;
+                                this.capture_record = false;
+                                this.popover = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+
+                Popover::Delay => card(182.0, 82.0, 172.0)
+                    .child(
+                        menu_row("pd-0", L::Timer, t!("Gecikme yok"), self.capture_delay == 0).on_click(cx.listener(|this, _, _, cx| {
+                            this.capture_delay = 0;
+                            this.popover = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        menu_row("pd-3", L::Timer, t!("3 saniye gecikme"), self.capture_delay == 3).on_click(cx.listener(|this, _, _, cx| {
+                            this.capture_delay = 3;
+                            this.popover = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        menu_row("pd-5", L::Timer, t!("5 saniye gecikme"), self.capture_delay == 5).on_click(cx.listener(|this, _, _, cx| {
+                            this.capture_delay = 5;
+                            this.popover = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        menu_row("pd-10", L::Timer, t!("10 saniye gecikme"), self.capture_delay == 10).on_click(cx.listener(|this, _, _, cx| {
+                            this.capture_delay = 10;
+                            this.popover = None;
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+
+                Popover::Shapes => card((vp_w * 0.5 - 150.0).max(160.0), 82.0, 170.0)
+                    .child(
+                        menu_row("ps-arrow", L::ArrowUpRight, t!("Ok"), self.tool == Tool::Arrow)
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Arrow, cx))),
+                    )
+                    .child(
+                        menu_row("ps-line", L::Minus, t!("Çizgi"), self.tool == Tool::Line)
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Line, cx))),
+                    )
+                    .child(
+                        menu_row("ps-rect", L::Square, t!("Dikdörtgen"), self.tool == Tool::Rect)
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Rect, cx))),
+                    )
+                    .child(
+                        menu_row("ps-ellipse", L::Disc3, t!("Daire"), self.tool == Tool::Ellipse)
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Ellipse, cx))),
+                    )
+                    .into_any_element(),
+
+                Popover::Privacy => card((vp_w * 0.5 - 80.0).max(200.0), 82.0, 180.0)
+                    .child(
+                        menu_row("pp-blur", L::EyeOff, t!("Bulanıklaştır"), self.tool == Tool::Blur)
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Blur, cx))),
+                    )
+                    .child(
+                        menu_row("pp-redact", L::ShieldAlert, t!("Karart"), self.tool == Tool::Redact)
+                            .on_click(cx.listener(|this, _, _, cx| this.select_tool(Tool::Redact, cx))),
+                    )
+                    .into_any_element(),
+
+                Popover::Style => card((vp_w * 0.5 - 40.0).max(220.0), 82.0, 232.0)
+                    .p_2p5()
+                    .gap_2()
+                    .child(div().text_xs().text_color(theme.text_secondary).child(t!("Renk ve kalınlık")))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(PALETTE.into_iter().enumerate().map(|(i, c)| {
+                                let active = self.color == c;
+                                div()
+                                    .id(("pop-col", i))
+                                    .size(px(22.))
+                                    .rounded_full()
+                                    .bg(rgba_to_hsla(c))
+                                    .border_2()
+                                    .border_color(if active { accent } else { border })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.color = c;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(div().h(px(1.)).bg(divider))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .justify_between()
+                            .children([(2.0f32, "XS"), (3.5, "S"), (5.0, "M"), (8.0, "L"), (12.0, "XL")].into_iter().enumerate().map(|(i, (sw, lbl))| {
+                                let active = (self.stroke_w - sw).abs() < 0.7;
+                                div()
+                                    .id(("pop-sw", i))
+                                    .flex_1()
+                                    .h(px(26.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .when(active, |d| d.bg(with_alpha(accent, 0.28)).border_color(accent).font_weight(FontWeight::SEMIBOLD))
+                                    .when(!active, |d| d.border_color(border).hover(|s| s.bg(hover_bg)))
+                                    .child(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stroke_w = sw;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .into_any_element(),
+
+                Popover::QuickRedact => card((vp_w * 0.5 + 30.0).min(vp_w - 220.0), 120.0, 206.0)
+                    .child(
+                        menu_row("qr-emails", L::AtSign, t!("E-posta adresleri"), self.redact_emails).on_click(cx.listener(|this, _, _, cx| {
+                            this.redact_emails = !this.redact_emails;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        menu_row("qr-phones", L::Hash, t!("Telefon numaraları"), self.redact_phones).on_click(cx.listener(|this, _, _, cx| {
+                            this.redact_phones = !this.redact_phones;
+                            cx.notify();
+                        })),
+                    )
+                    .child(div().h(px(1.)).my_0p5().bg(divider))
+                    .child(
+                        menu_row("qr-run", L::ShieldAlert, t!("Hızlı karart"), false)
+                            .on_click(cx.listener(|this, _, _, cx| this.quick_redact_ocr(cx))),
+                    )
+                    .into_any_element(),
+
+                Popover::More => card((vp_w - 216.0).max(16.0), 82.0, 204.0)
+                    .child(
+                        menu_row("pmore-default", L::ExternalLink, t!("Varsayılan uygulamada aç"), false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_in_external(false, cx))),
+                    )
+                    .child(
+                        menu_row("pmore-paint", L::Paintbrush, t!("Paint'te düzenle"), false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_in_external(true, cx))),
+                    )
+                    .child(
+                        menu_row("pmore-pin", L::Pin, t!("Sabitle"), false)
+                            .on_click(cx.listener(|this, _, _, cx| this.pin_on_screen(cx))),
+                    )
+                    .child(div().h(px(1.)).my_0p5().bg(divider))
+                    .child(
+                        menu_row("pmore-save", L::Save, t!("Kaydet"), false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.popover = None;
+                                this.save_to_disk(cx);
+                            })),
+                    )
+                    .into_any_element(),
+            }
+        });
+
+        div()
             .id("snip-editor-root")
+            .relative()
             .font_family(super::ui_font(cx))
             .size_full()
-            .rounded(px(14.))
-            .bg(fill)
-            .border_1()
-            .border_color(border)
+            .bg(bg)
             .text_color(theme.text)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                // Handle inline text entry keyboard input first
                 if let Some((_, _, ref mut buf)) = this.text_entry {
                     match ev.keystroke.key.as_str() {
                         "enter" => {
@@ -669,10 +2313,43 @@ impl Render for SnipEditorView {
                 }
                 let ctrl = ev.keystroke.modifiers.control;
                 match ev.keystroke.key.as_str() {
-                    "escape" => cx.defer(close),
-                    "enter" if this.inline_mode => this.copy_image(true, cx),
-                    "c" if ctrl => this.copy_image(this.inline_mode, cx),
+                    "space" => {
+                        this.space_down = true;
+                        cx.notify();
+                    }
+                    "escape" => {
+                        if this.popover.is_some() || this.ocr_ctx_menu.is_some() {
+                            this.popover = None;
+                            this.ocr_ctx_menu = None;
+                            cx.notify();
+                        } else if this.ocr_sel.is_some() {
+                            this.ocr_sel = None;
+                            cx.notify();
+                        } else if this.pending_crop.is_some() {
+                            this.pending_crop = None;
+                            cx.notify();
+                        } else {
+                            cx.defer(close);
+                        }
+                    }
+                    "a" if ctrl && this.ocr_open => {
+                        if let Some(ref ocr) = this.ocr_text {
+                            this.ocr_sel = ocr.bounds();
+                            cx.notify();
+                        }
+                    }
+                    "c" if ctrl => {
+                        if this.ocr_open {
+                            if !this.copy_selected_ocr(cx) {
+                                this.copy_all_ocr(cx);
+                            }
+                        } else {
+                            this.copy_image(this.inline_mode, cx);
+                        }
+                    }
+                    "enter" if this.inline_mode && !this.ocr_open => this.copy_image(true, cx),
                     "s" if ctrl => this.save_to_disk(cx),
+                    "n" if ctrl => this.start_new_capture(cx),
                     "z" if ctrl => {
                         if this.doc.undo() {
                             this.rebuild_preview(cx);
@@ -683,534 +2360,57 @@ impl Render for SnipEditorView {
                             this.rebuild_preview(cx);
                         }
                     }
+                    "=" | "+" if ctrl => this.zoom_step(1.18, cx),
+                    "-" if ctrl => this.zoom_step(1.0 / 1.18, cx),
+                    "0" if ctrl => this.zoom_to_fit(cx),
                     _ => {}
                 }
             }))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2();
-
-        // Row 1: Header (App title + New Snip + OCR + Pin + Copy + Save + Close)
-        root = root.child(
-            h_flex()
-                .h(px(34.))
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .h_full()
-                        .gap_2()
-                        .items_center()
-                        .window_control_area(WindowControlArea::Drag)
-                        .child(Icon::new(L::Scissors).size(px(15.)).text_color(theme.accent))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(t!("Ekran Alıntısı Aracı")))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .child(format!("{} × {}", self.rendered.width, self.rendered.height)),
-                        )
-                        .when_some(self.status_msg.clone(), |d, msg| {
-                            d.child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(6.))
-                                    .bg(with_alpha(theme.accent, 0.22))
-                                    .text_xs()
-                                    .text_color(theme.text)
-                                    .child(msg),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .id("snip-ed-new")
-                                .h(px(28.))
-                                .px_2p5()
-                                .rounded(px(7.))
-                                .bg(wash)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(theme.accent))
-                                .child(Icon::new(L::Plus).size(px(13.)))
-                                .child(t!("Yeni"))
-                                .on_click(|_, _, cx| {
-                                    cx.defer(|cx| {
-                                        close(cx);
-                                        super::start_own_public(cx);
-                                    });
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("snip-ed-ocr")
-                                .h(px(28.))
-                                .px_2p5()
-                                .rounded(px(7.))
-                                .border_1()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .when(self.ocr_open, |d| d.bg(with_alpha(theme.accent, 0.26)).border_color(theme.accent))
-                                .when(!self.ocr_open, |d| d.bg(wash).border_color(border).hover(|s| s.border_color(theme.accent)))
-                                .child(Icon::new(L::FileText).size(px(13.)))
-                                .child(t!("Metin işlemleri (OCR)"))
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_ocr(cx))),
-                        )
-                        .child(
-                            div()
-                                .id("snip-ed-pin")
-                                .h(px(28.))
-                                .px_2p5()
-                                .rounded(px(7.))
-                                .bg(wash)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(theme.accent))
-                                .child(Icon::new(L::Pin).size(px(13.)))
-                                .child(t!("Sabitle"))
-                                .on_click(cx.listener(|this, _, _, cx| this.pin_on_screen(cx))),
-                        )
-                        .child(
-                            div()
-                                .id("snip-ed-copy")
-                                .h(px(28.))
-                                .px_2p5()
-                                .rounded(px(7.))
-                                .bg(with_alpha(theme.accent, 0.24))
-                                .border_1()
-                                .border_color(theme.accent)
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(with_alpha(theme.accent, 0.36)))
-                                .child(Icon::new(L::Copy).size(px(13.)))
-                                .child(t!("Kopyala"))
-                                .on_click(cx.listener(|this, _, _, cx| this.copy_image(this.inline_mode, cx))),
-                        )
-                        .child(
-                            div()
-                                .id("snip-ed-save")
-                                .h(px(28.))
-                                .px_2p5()
-                                .rounded(px(7.))
-                                .bg(wash)
-                                .border_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(theme.accent))
-                                .child(Icon::new(L::Save).size(px(13.)))
-                                .child(t!("Kaydet"))
-                                .on_click(cx.listener(|this, _, _, cx| this.save_to_disk(cx))),
-                        )
-                        .child(
-                            div()
-                                .id("snip-ed-close")
-                                .size(px(28.))
-                                .rounded(px(7.))
-                                .bg(wash)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(with_alpha(rgb(0xEF4444).into(), 0.25)))
-                                .child(Icon::new(L::X).size(px(13.)))
-                                .on_click(|_, _, cx| cx.defer(close)),
-                        ),
-                ),
-        );
-
-        // Row 2: Annotation Tools + Color Palette + Stroke Width + Undo/Redo
-        root = root.child(
-            h_flex()
-                .h(px(36.))
-                .px_2()
-                .rounded(px(9.))
-                .bg(wash)
-                .border_1()
-                .border_color(border)
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .children(tools.into_iter().enumerate().map(|(i, (tl, ic, lbl))| {
-                            let active = self.tool == tl;
-                            div()
-                                .id(("snip-tool", i))
-                                .size(px(28.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .tooltip(move |_, cx| rf_ui::tooltip::label(lbl, cx))
-                                .when(active, |d| d.bg(with_alpha(theme.accent, 0.30)).border_color(theme.accent))
-                                .when(!active, |d| d.border_color(transparent_black()).hover(|s| s.bg(wash)))
-                                .child(Icon::new(ic).size(px(14.)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.commit_text_entry(cx);
-                                    this.tool = tl;
-                                    if tl != Tool::Eyedropper {
-                                        this.eyedrop = None;
-                                    }
-                                    cx.notify();
-                                }))
-                        })),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        // Color swatches
-                        .children(PALETTE.into_iter().enumerate().map(|(i, c)| {
-                            let active = self.color == c;
-                            div()
-                                .id(("snip-col", i))
-                                .size(px(18.))
-                                .rounded_full()
-                                .bg(rgba_to_hsla(c))
-                                .border_2()
-                                .border_color(if active { theme.accent } else { border })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.color = c;
-                                    cx.notify();
-                                }))
-                        }))
-                        .child(div().w(px(1.)).h(px(18.)).mx_1().bg(border))
-                        // Stroke sizes S / M / L
-                        .children([(2.5f32, "S"), (4.5, "M"), (8.0, "L")].into_iter().enumerate().map(|(i, (sw, lbl))| {
-                            let active = (self.stroke_w - sw).abs() < 0.8;
-                            div()
-                                .id(("snip-sw", i))
-                                .w(px(22.))
-                                .h(px(22.))
-                                .rounded(px(5.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .cursor_pointer()
-                                .when(active, |d| d.bg(with_alpha(theme.accent, 0.30)).font_weight(FontWeight::BOLD))
-                                .when(!active, |d| d.text_color(theme.text_secondary).hover(|s| s.bg(wash)))
-                                .child(lbl)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.stroke_w = sw;
-                                    cx.notify();
-                                }))
-                        }))
-                        .child(div().w(px(1.)).h(px(18.)).mx_1().bg(border))
-                        // Undo / Redo
-                        .child(
-                            div()
-                                .id("snip-ed-undo")
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .opacity(if self.doc.can_undo() { 1.0 } else { 0.4 })
-                                .hover(|s| s.bg(wash))
-                                .child(Icon::new(L::Undo2).size(px(14.)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.doc.undo() {
-                                        this.rebuild_preview(cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("snip-ed-redo")
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .opacity(if self.doc.can_redo() { 1.0 } else { 0.4 })
-                                .hover(|s| s.bg(wash))
-                                .child(Icon::new(L::Redo2).size(px(14.)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.doc.redo() {
-                                        this.rebuild_preview(cx);
-                                    }
-                                })),
-                        ),
-                ),
-        );
-
-        // Contextual bar: OCR Actions / Inline Text Entry / Pending Crop Confirm
-        if self.ocr_open {
-            root = root.child(
-                h_flex()
-                    .h(px(32.))
-                    .px_2p5()
-                    .rounded(px(8.))
-                    .bg(with_alpha(theme.accent, 0.12))
-                    .border_1()
-                    .border_color(with_alpha(theme.accent, 0.45))
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div().text_xs().text_color(theme.text).child(if self.ocr_loading {
-                            t!("Metin okunuyor…").to_string()
-                        } else if let Some(ref e) = self.ocr_err {
-                            e.clone()
-                        } else {
-                            t!("Bir sözcüğe tıklayarak karartabilir ya da tüm metni kopyalayabilirsiniz.").to_string()
-                        }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .when(self.ocr_text.is_some(), |d| {
-                                d.child(
-                                    div()
-                                        .id("snip-ocr-copy-all")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(6.))
-                                        .bg(with_alpha(theme.accent, 0.25))
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .child(t!("Tüm metni kopyala"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(ref txt) = this.ocr_text {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(txt.all()));
-                                                this.flash_status(t!("Metin panoya kopyalandı"), cx);
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("snip-ocr-redact")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(6.))
-                                        .bg(wash)
-                                        .border_1()
-                                        .border_color(border)
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .child(t!("Hızlı karart (E-posta / Telefon)"))
-                                        .on_click(cx.listener(|this, _, _, cx| this.quick_redact_ocr(cx))),
-                                )
-                            }),
-                    ),
-            );
-        } else if let Some((_, _, ref txt)) = self.text_entry {
-            let shown = if txt.is_empty() { t!("Yazın ve Enter'a basın…").to_string() } else { format!("{txt}|") };
-            root = root.child(
-                h_flex()
-                    .h(px(32.))
-                    .px_2p5()
-                    .rounded(px(8.))
-                    .bg(with_alpha(theme.accent, 0.14))
-                    .border_1()
-                    .border_color(theme.accent)
-                    .justify_between()
-                    .items_center()
-                    .child(div().text_xs().child(shown))
-                    .child(
-                        div()
-                            .id("snip-text-ok")
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(6.))
-                            .bg(with_alpha(theme.accent, 0.30))
-                            .text_xs()
-                            .cursor_pointer()
-                            .child(t!("Ekle"))
-                            .on_click(cx.listener(|this, _, _, cx| this.commit_text_entry(cx))),
-                    ),
-            );
-        } else if self.pending_crop.is_some() {
-            root = root.child(
-                h_flex()
-                    .h(px(32.))
-                    .px_2p5()
-                    .rounded(px(8.))
-                    .bg(with_alpha(theme.accent, 0.14))
-                    .border_1()
-                    .border_color(theme.accent)
-                    .justify_between()
-                    .items_center()
-                    .child(div().text_xs().child(t!("Seçili alanı kırpmak için onaylayın")))
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .id("snip-crop-apply")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(6.))
-                                    .bg(with_alpha(theme.accent, 0.32))
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .child(t!("Kırpmayı uygula"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.apply_pending_crop(cx))),
-                            )
-                            .child(
-                                div()
-                                    .id("snip-crop-cancel")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(6.))
-                                    .bg(wash)
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .child(t!("İptal"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pending_crop = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
-        }
-
-        // Row 3: Interactive Screenshot Canvas
-        let bounds_probe = self.canvas_bounds.clone();
-        let mut canvas = div()
-            .id("snip-editor-canvas")
-            .relative()
-            .flex_1()
-            .w_full()
-            .rounded(px(10.))
-            .bg(if self.dark { with_alpha(gpui::black(), 0.35) } else { with_alpha(gpui::black(), 0.08) })
-            .border_1()
-            .border_color(border)
-            .overflow_hidden()
-            .cursor_crosshair()
-            .child(canvas(move |b, _, _| bounds_probe.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
-            .when_some(self.preview_img.clone(), |d, image| {
-                d.child(
-                    img(image)
-                        .absolute()
-                        .left(px(ox))
-                        .top(px(oy))
-                        .w(px(disp_w))
-                        .h(px(disp_h))
-                        .object_fit(ObjectFit::Fill),
-                )
-            })
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                let dy = match ev.delta {
-                    ScrollDelta::Lines(p) => p.y,
-                    ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
-                };
-                if dy.abs() > 0.01 {
-                    let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
-                    this.zoom = (this.zoom * factor).clamp(0.25, 3.0);
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
+                if ev.keystroke.key == "space" {
+                    this.space_down = false;
                     cx.notify();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| this.on_canvas_down(ev.position, cx)),
-            )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_canvas_move(ev.position, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)));
+            .flex()
+            .flex_col()
+            .child(title_bar)
+            .child(command_bar)
+            .when_some(sub_bar, |d, bar| d.child(bar))
+            .child(canvas_el)
+            .child(bottom_bar)
+            .when_some(popover_el, |d, pop| d.child(pop))
+    }
+}
 
-        // OCR interactive word boxes
-        if self.ocr_open {
-            if let Some(ref ocr) = self.ocr_text {
-                for (_, w) in ocr.words() {
-                    let bx = ox + (w.x / iw) * disp_w;
-                    let by = oy + (w.y / ih) * disp_h;
-                    let bw = ((w.w / iw) * disp_w).max(6.0);
-                    let bh = ((w.h / ih) * disp_h).max(6.0);
-                    canvas = canvas.child(
-                        div()
-                            .absolute()
-                            .left(px(bx))
-                            .top(px(by))
-                            .w(px(bw))
-                            .h(px(bh))
-                            .rounded(px(3.))
-                            .bg(with_alpha(theme.accent, 0.22))
-                            .border_1()
-                            .border_color(with_alpha(theme.accent, 0.72)),
-                    );
-                }
-            }
-        }
+#[cfg(test)]
+mod tests {
+    // Explicit imports: `use super::*` brings in `gpui::test` which shadows `#[test]`.
+    use super::{OcrText, ocr_line_rects, ocr_selection_line_rects};
+    use rf_win::ocr::Word;
 
-        // Pending / active crop outline
-        if let Some((cx0, cy0, cw, ch)) = live_crop_box {
-            canvas = canvas.child(
-                div()
-                    .absolute()
-                    .left(px(ox + (cx0 / iw) * disp_w))
-                    .top(px(oy + (cy0 / ih) * disp_h))
-                    .w(px((cw / iw) * disp_w))
-                    .h(px((ch / ih) * disp_h))
-                    .border_2()
-                    .border_color(theme.accent)
-                    .bg(with_alpha(theme.accent, 0.12)),
-            );
-        }
+    fn w(text: &str, x: f32, y: f32, width: f32, h: f32) -> Word {
+        Word { text: text.into(), x, y, w: width, h }
+    }
 
-        // Eyedropper live HUD badge
-        if let Some((c_rgb, ex, ey)) = self.eyedrop {
-            let hex = rgb_to_hex(c_rgb);
-            canvas = canvas.child(
-                h_flex()
-                    .absolute()
-                    .left(px(12.))
-                    .bottom(px(12.))
-                    .px_2p5()
-                    .py_1()
-                    .gap_2()
-                    .rounded(px(8.))
-                    .bg(with_alpha(gpui::black(), 0.80))
-                    .border_1()
-                    .border_color(border)
-                    .items_center()
-                    .child(div().size(px(16.)).rounded(px(4.)).bg(rgba_to_hsla([c_rgb[0], c_rgb[1], c_rgb[2], 255])))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(gpui::white())
-                            .child(format!("{hex}  ·  rgb({}, {}, {})  ·  ({ex}, {ey})", c_rgb[0], c_rgb[1], c_rgb[2])),
-                    ),
-            );
-        }
-
-        root.child(canvas)
+    #[test]
+    fn ocr_line_and_selection_rects_merge_contiguous_words_cleanly() {
+        let ocr = OcrText {
+            lines: vec![
+                vec![w("Hello", 10.0, 20.0, 40.0, 14.0), w("world", 56.0, 20.0, 44.0, 14.0)],
+                vec![w("Second", 10.0, 44.0, 50.0, 14.0), w("line", 66.0, 44.0, 30.0, 14.0)],
+            ],
+            spaced: true,
+        };
+        let lines = ocr_line_rects(&ocr);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], (10.0, 20.0, 90.0, 14.0));
+        // Selection spanning from "world" (0,1) to "Second" (1,0) yields 2 merged line rects
+        let sel = ocr_selection_line_rects(&ocr, (0, 1), (1, 0));
+        assert_eq!(sel.len(), 2);
+        assert!(sel[0].0 < 56.0 && sel[0].2 > 44.0);
+        assert!(sel[1].0 < 10.0 && sel[1].2 > 50.0);
+        // Reversed drag direction gives identical merged rects
+        assert_eq!(sel, ocr_selection_line_rects(&ocr, (1, 0), (0, 1)));
     }
 }

@@ -77,8 +77,32 @@ static CAPTURING: AtomicBool = AtomicBool::new(false);
 static WORKING: AtomicUsize = AtomicUsize::new(0);
 /// A delayed capture countdown (3s / 5s / 10s) is in flight.
 static DELAYING: AtomicBool = AtomicBool::new(false);
+/// Optional pre-selected capture mode for the next session (0 = default Region, 1 = Freeform, 2 = Window, 3 = Screen, 4 = Record).
+static NEXT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// This process is `--snip`: it ends when the snip is over.
 static STANDALONE: AtomicBool = AtomicBool::new(false);
+
+fn mode_to_u8(m: rf_win::snip::model::Mode) -> u8 {
+    use rf_win::snip::model::Mode;
+    match m {
+        Mode::Region => 0,
+        Mode::Freeform => 1,
+        Mode::Window => 2,
+        Mode::Screen => 3,
+        Mode::Record => 4,
+    }
+}
+
+fn u8_to_mode(v: u8) -> rf_win::snip::model::Mode {
+    use rf_win::snip::model::Mode;
+    match v {
+        1 => Mode::Freeform,
+        2 => Mode::Window,
+        3 => Mode::Screen,
+        4 => Mode::Record,
+        _ => Mode::Region,
+    }
+}
 
 /// What the overlay's windows share: the model (the mode, the drag, the highlight) and the pictures.
 pub struct State {
@@ -342,9 +366,17 @@ fn full_virtual_rect(monitors: &[Monitor]) -> Option<Rect> {
     Some(Rect::new(left, top, right, bottom))
 }
 
-/// Starts RustyFiles' built-in Snipping Tool directly (bypassing external HyperSnip).
-pub fn start_own_public(cx: &mut App) {
+/// Starts RustyFiles' built-in Snipping Tool directly with an initial capture mode (e.g. from Editor's Mode selector).
+pub fn start_own_with_mode(mode: rf_win::snip::model::Mode, cx: &mut App) {
+    NEXT_MODE.store(mode_to_u8(mode), Ordering::Relaxed);
     start_own(cx);
+}
+
+/// Closes the current capture overlay and starts a fresh capture after `secs` seconds (3s / 5s / 10s timer)
+/// optionally pre-selecting `mode`.
+pub fn start_delayed_with_mode(secs: u64, mode: rf_win::snip::model::Mode, cx: &mut App) {
+    NEXT_MODE.store(mode_to_u8(mode), Ordering::Relaxed);
+    start_delayed(secs, cx);
 }
 
 /// Closes the current capture overlay and starts a fresh capture after `secs` seconds (3s / 5s / 10s timer).
@@ -481,7 +513,12 @@ fn begin(captured: Captured, cx: &mut App) {
     let infos = rf_win::desktop::monitors::list();
     let pointer = rf_win::snip::place::cursor();
     let on = plan::toolbar_monitor(pointer, &monitors);
-    let state = cx.new(|_| State { model: Model::new(monitors.clone(), windows), sources: sources.clone() });
+    let initial_mode = u8_to_mode(NEXT_MODE.swap(0, Ordering::Relaxed));
+    let mut model = Model::new(monitors.clone(), windows);
+    if initial_mode != rf_win::snip::model::Mode::Region {
+        model.set_mode(initial_mode);
+    }
+    let state = cx.new(|_| State { model, sources: sources.clone() });
 
     let mut overlays = Vec::new();
     let mut placed: Vec<(isize, Rect)> = Vec::new();
