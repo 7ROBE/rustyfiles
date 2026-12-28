@@ -353,6 +353,9 @@ impl DesktopView {
     }
 
     pub(super) fn open_settings_page(&mut self, uri: &'static str) {
+        if crate::sys_settings_hub::try_handle_uri(uri) {
+            return;
+        }
         rf_win::sta::run(move |_| {
             if let Err(e) = rf_win::shell::open(Path::new(uri)) {
                 log::warn!("desktop: {uri}: {e:#}");

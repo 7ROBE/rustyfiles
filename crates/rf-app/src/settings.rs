@@ -2170,6 +2170,7 @@ mod hidden_recent_tests {
         assert!(d.shell_own_open_with);
         assert!(d.shell_own_winver);
         assert!(d.shell_own_drive_dialogs);
+        assert!(d.shell_own_sys_settings);
         let mut s = d;
         s.shell_own_power_dialog = false;
         s.power_dialog_last_action = 2;
@@ -2179,6 +2180,7 @@ mod hidden_recent_tests {
         s.shell_own_open_with = false;
         s.shell_own_winver = false;
         s.shell_own_drive_dialogs = false;
+        s.shell_own_sys_settings = false;
         let parsed = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert!(!parsed.shell_own_power_dialog);
         assert_eq!(parsed.power_dialog_last_action, 2);
@@ -2188,6 +2190,7 @@ mod hidden_recent_tests {
         assert!(!parsed.shell_own_open_with);
         assert!(!parsed.shell_own_winver);
         assert!(!parsed.shell_own_drive_dialogs);
+        assert!(!parsed.shell_own_sys_settings);
         // Legacy alias compatibility ("bottom_pill" / "top_pill" -> HyperIsland)
         let legacy = Settings::parse_lenient("shell_hw_osd_mode = \"bottom_pill\"\n").unwrap();
         assert_eq!(legacy.shell_hw_osd_mode, HwOsdMode::HyperIsland);

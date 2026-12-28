@@ -2990,11 +2990,10 @@ fn wants_sign_in(cx: &App) -> bool {
     sysstate::network(cx).is_some_and(|n| matches!(n.link, Link::WiFi { .. }) && n.reach == network::Reach::SignIn)
 }
 
-/// Opens a Windows page (`ms-settings:...`) through the shell, on the one shell thread and from a thread that may wait for it.
+/// Opens a Windows page (`ms-settings:...`) — routing supported pages to RustyFiles' HyperGlass
+/// Settings Hub when `shell_own_sys_settings` is enabled.
 fn open_uri(uri: &'static str) {
-    std::thread::spawn(move || {
-        super::panel_parts::open_now(&format!("control centre: cannot open {uri}"), move || rf_win::shell::open(Path::new(uri)));
-    });
+    super::panel_parts::open_uri(uri);
 }
 
 impl Render for CcView {

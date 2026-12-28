@@ -48,6 +48,8 @@ pub mod drive_dialogs;
 #[cfg(windows)]
 pub mod sys_dialogs;
 #[cfg(windows)]
+pub mod sys_settings_hub;
+#[cfg(windows)]
 pub mod tiling;
 mod convert_documents;
 mod aliases;
@@ -1827,7 +1829,8 @@ pub fn main() {
     let map_drive_arg = std::env::args().nth(1).as_deref() == Some(drive_dialogs::MAP_DRIVE_ARG);
     let winver_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::WINVER_ARG);
     let env_vars_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::ENV_VARS_ARG);
-    let m8_standalone = power_dialog_arg || open_with_arg.is_some() || format_drive_arg.is_some() || map_drive_arg || winver_arg || env_vars_arg;
+    let sys_settings_arg = sys_settings_hub::parse_launch_arg(std::env::args().nth(1).as_deref());
+    let m8_standalone = power_dialog_arg || open_with_arg.is_some() || format_drive_arg.is_some() || map_drive_arg || winver_arg || env_vars_arg || sys_settings_arg.is_some();
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
     let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
@@ -2120,6 +2123,13 @@ pub fn main() {
         _ if display_flyout => display_flyout::LAUNCH_ARG.to_string(),
         _ if cast_flyout => cast_flyout::LAUNCH_ARG.to_string(),
         _ if toast_preview => toast_banners::LAUNCH_ARG.to_string(),
+        _ if power_dialog_arg => power_dialog::LAUNCH_ARG.to_string(),
+        _ if open_with_arg.is_some() => format!("{} {}", open_with_dialog::LAUNCH_ARG, open_with_arg.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default()),
+        _ if format_drive_arg.is_some() => format!("{}{}", drive_dialogs::FORMAT_ARG_PREFIX, format_drive_arg.unwrap_or('C')),
+        _ if map_drive_arg => drive_dialogs::MAP_DRIVE_ARG.to_string(),
+        _ if winver_arg => sys_dialogs::WINVER_ARG.to_string(),
+        _ if env_vars_arg => sys_dialogs::ENV_VARS_ARG.to_string(),
+        _ if sys_settings_arg.is_some() => format!("{}{}", sys_settings_hub::PAGE_ARG_PREFIX, sys_settings_arg.unwrap_or(sys_settings_hub::SettingsPage::Display).slug()),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
         _ if no_window || background_start => search_pipe::START_MSG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
@@ -2418,6 +2428,11 @@ pub fn main() {
             None if map_drive_arg => drive_dialogs::open_map_drive(cx),
             None if winver_arg => sys_dialogs::open_about(cx),
             None if env_vars_arg => sys_dialogs::open_env_vars(cx),
+            None if sys_settings_arg.is_some() => {
+                if let Some(page) = sys_settings_arg {
+                    sys_settings_hub::open_page(page, cx);
+                }
+            }
             // started by the dock for its file search: no window, no tray icon; it ends by itself when nobody searches for a while
             None if no_window => search_pipe::watch_idle(cx),
             // the start at sign-in: everything but the window
@@ -2470,7 +2485,7 @@ pub fn main() {
         }
         background::allow_main_services_promotion(promotable_primary);
         // Leave picker startup alone until a main window opens or the last picker closes (#1955).
-        if background::should_activate_main_services_at_start(pick.is_some(), quick_search || run_dialog || display_flyout || cast_flyout || toast_preview) {
+        if background::should_activate_main_services_at_start(pick.is_some(), quick_search || run_dialog || display_flyout || cast_flyout || toast_preview || m8_standalone) {
             activate_main_services(cx);
         }
         // Test copies (`multi == true`) explicitly asking for the state pipe still get it when not a picker / quick search.

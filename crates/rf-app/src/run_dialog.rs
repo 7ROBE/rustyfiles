@@ -576,6 +576,18 @@ mod win {
                 });
                 return;
             }
+            let own_sys_settings = cx.try_global::<Settings>().map_or(true, |s| s.shell_own_sys_settings);
+            if own_sys_settings {
+                if let Some(page) = crate::sys_settings_hub::SettingsPage::from_ms_settings_uri(&lower_cmd) {
+                    let rec = raw.clone();
+                    cx.background_executor().spawn(async move { let _ = record_mru(&rec); }).detach();
+                    cx.defer(move |cx| {
+                        close(false, cx);
+                        crate::sys_settings_hub::open_page(page, cx);
+                    });
+                    return;
+                }
+            }
 
             let shell_mode = crate::shell::live::current() == Some(ShellMode::Shell);
             let cmd_for_run = raw.clone();

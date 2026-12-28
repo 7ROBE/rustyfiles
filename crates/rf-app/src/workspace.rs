@@ -2838,6 +2838,34 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         crate::toast_banners::open_preview(cx);
         return RouteStep::Done(true);
     }
+    if msg.trim() == crate::power_dialog::LAUNCH_ARG {
+        crate::power_dialog::open(cx);
+        return RouteStep::Done(true);
+    }
+    if let Some(path) = msg.trim().strip_prefix(crate::open_with_dialog::LAUNCH_ARG).map(str::trim).filter(|s| !s.is_empty()) {
+        crate::open_with_dialog::open(PathBuf::from(path), cx);
+        return RouteStep::Done(true);
+    }
+    if let Some(letter) = msg.trim().strip_prefix(crate::drive_dialogs::FORMAT_ARG_PREFIX).and_then(|s| s.chars().next()) {
+        crate::drive_dialogs::open_format(letter, cx);
+        return RouteStep::Done(true);
+    }
+    if msg.trim() == crate::drive_dialogs::MAP_DRIVE_ARG {
+        crate::drive_dialogs::open_map_drive(cx);
+        return RouteStep::Done(true);
+    }
+    if msg.trim() == crate::sys_dialogs::WINVER_ARG {
+        crate::sys_dialogs::open_about(cx);
+        return RouteStep::Done(true);
+    }
+    if msg.trim() == crate::sys_dialogs::ENV_VARS_ARG {
+        crate::sys_dialogs::open_env_vars(cx);
+        return RouteStep::Done(true);
+    }
+    if let Some(page) = crate::sys_settings_hub::parse_launch_arg(Some(msg.trim())) {
+        crate::sys_settings_hub::open_page(page, cx);
+        return RouteStep::Done(true);
+    }
     // a download the browser handed to HyperDownload: a card of the Status Center
     if let Some(gid) = msg.trim().strip_prefix(crate::hyperdownload::FOLLOW_PREFIX) {
         crate::hyperdownload::follow(gid.to_string(), cx);

@@ -543,6 +543,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_own_open_with", Some(DockTray), Top),
     p("shell_own_drive_dialogs", Some(DockTray), Top),
     p("shell_own_winver", Some(DockTray), Top),
+    p("shell_own_sys_settings", Some(DockTray), Top),
     // 1.3 dock/alttab
     p("shell_own_switcher", Some(DockAltTab), Hero),
     p("dock_switcher_hover_selects", Some(DockAltTab), Top),

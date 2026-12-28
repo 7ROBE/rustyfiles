@@ -63,11 +63,19 @@ pub fn round_button(id: impl Into<ElementId>, icon: L, size: f32, look: &Look, f
         .child(Icon::new(icon).size(px(size * 0.5)).text_color(glyph))
 }
 
-/// Opens a Windows page (`ms-settings:...`) through the shell, on the one shell thread and from a thread that may wait for it.
-/// Called on the user's click in a panel or on an island: the window that opens (Windows' Settings, Windows Security: programs this
-/// process does not start itself) is given the right to take the foreground, or it would open behind a maximised window that is in
-/// front again the moment the panel is gone (`StartView::let_it_come_forward` has the whole reason).
+/// Opens a Windows page (`ms-settings:...`) — routing supported pages to our native HyperGlass
+/// Windows Settings Hub (`--sys-settings`) when `Settings::shell_own_sys_settings` is enabled,
+/// and falling through to Windows' shell for anything else.
 pub fn open_uri(uri: &'static str) {
+    if crate::sys_settings_hub::try_handle_uri(uri) {
+        return;
+    }
+    open_windows_uri(uri);
+}
+
+/// Explicitly opens a `ms-settings:` or shell URI in Windows itself, bypassing RustyFiles' native
+/// Settings Hub (used by the hub's "Open in Windows Settings" escape hatch and opt-out path).
+pub fn open_windows_uri(uri: &'static str) {
     rf_win::look::win::allow_any_foreground();
     std::thread::spawn(move || {
         open_now(&format!("dock panel: cannot open {uri}"), move || rf_win::shell::open(Path::new(uri)));
