@@ -23,22 +23,25 @@ use rf_core::tiling::{
     default_custom_zones, find_neighbor, hit_zone, parse_zones, snap_assist_remaining_rect,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
-    EndDeferWindowPos, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW,
+    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTMAXBUTTON, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW,
-    SMTO_ABORTIFHUNG, SPI_GETWINARRANGING, SPI_SETWINARRANGING, SPIF_SENDCHANGE,
-    SPIF_UPDATEINIFILE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageTimeoutW, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCHITTEST, WM_QUIT,
-    WM_TIMER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SMTO_ABORTIFHUNG,
+    SPI_GETDOCKMOVING, SPI_GETDRAGFROMMAXIMIZE, SPI_GETWINARRANGING, SPI_SETDOCKMOVING,
+    SPI_SETDRAGFROMMAXIMIZE, SPI_SETWINARRANGING, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
+    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCHITTEST, WM_QUIT, WM_TIMER, WS_CAPTION,
+    WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
     WindowFromPoint,
 };
 
@@ -48,6 +51,16 @@ use crate::switcher::{ComRoute, Options, is_shell_window};
 
 /// Default excluded `.exe` names that should never be force-tiled.
 pub const DEFAULT_EXCLUDED: &[&str] = &["Taskmgr.exe", "SnippingTool.exe"];
+
+/// Built-in Windows shell host executables that should never enter auto-tiling layouts.
+const SYSTEM_SHELL_HOSTS: &[&str] = &[
+    "ShellAppRuntime.exe",
+    "TextInputHost.exe",
+    "SearchHost.exe",
+    "StartMenuExperienceHost.exe",
+    "LockApp.exe",
+    "ShellExperienceHost.exe",
+];
 
 const VK_SHIFT_I32: i32 = 0x10;
 const DRAG_POLL_MS: u32 = 25;
@@ -133,7 +146,10 @@ struct SavedWindowsSnapReg {
     saved: bool,
     flyout: Option<u32>,
     bar: Option<u32>,
+    snap_assist: Option<u32>,
     win_arranging: Option<bool>,
+    drag_from_max: Option<bool>,
+    dock_moving: Option<bool>,
 }
 
 struct HoverTrack {
@@ -164,6 +180,7 @@ static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static REV: AtomicU64 = AtomicU64::new(1);
 static RETILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static DRAG_HWND: AtomicIsize = AtomicIsize::new(0);
+static DRAG_START_MON: AtomicIsize = AtomicIsize::new(0);
 static DRAG_TIMER_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HOVER_TIMER_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -245,9 +262,35 @@ pub fn drag_overlay_state() -> Option<DragOverlayState> {
     engine().lock().drag_overlay.clone()
 }
 
+fn get_spi_bool(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<bool> {
+    let mut val: i32 = 0;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            action,
+            0,
+            Some(&mut val as *mut i32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok().then_some(val != 0)
+}
+
+/// Sets a boolean window-arrangement SPI parameter (`SPI_SETWINARRANGING`, `SPI_SETDRAGFROMMAXIMIZE`,
+/// `SPI_SETDOCKMOVING` all read their boolean from `uiParam`, not `pvParam`).
+fn set_spi_bool(action: SYSTEM_PARAMETERS_INFO_ACTION, on: bool) {
+    unsafe {
+        let _ = SystemParametersInfoW(
+            action,
+            u32::from(on),
+            None,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        );
+    }
+}
+
 /// Suppresses or restores Windows 11's built-in grey Maximize-hover Snap Layouts flyout & top
-/// Snap Bar LIVE with zero Explorer/ShellAppRuntime restart via `SPI_SETWINARRANGING`, alongside
-/// the `EnableSnapAssistFlyout` / `EnableSnapBar` registry keys.
+/// Snap Bar while keeping `SPI_SETWINARRANGING = 1` and `SPI_SETDRAGFROMMAXIMIZE = 1` so users
+/// can always drag maximized windows down from their title bar smoothly.
 fn sync_windows_snap_registry(replace: bool) {
     let mut e = engine().lock();
     if replace {
@@ -255,32 +298,24 @@ fn sync_windows_snap_registry(replace: bool) {
             if let Ok(key) = windows_registry::CURRENT_USER.open(EXPLORER_ADV_KEY) {
                 e.saved_reg.flyout = key.get_u32("EnableSnapAssistFlyout").ok();
                 e.saved_reg.bar = key.get_u32("EnableSnapBar").ok();
+                e.saved_reg.snap_assist = key.get_u32("SnapAssist").ok();
             }
-            let mut cur_arr: i32 = 1;
-            let got = unsafe {
-                SystemParametersInfoW(
-                    SPI_GETWINARRANGING,
-                    0,
-                    Some(&mut cur_arr as *mut i32 as *mut _),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-            };
-            e.saved_reg.win_arranging = Some(got.is_err() || cur_arr != 0);
+            e.saved_reg.win_arranging = get_spi_bool(SPI_GETWINARRANGING);
+            e.saved_reg.drag_from_max = get_spi_bool(SPI_GETDRAGFROMMAXIMIZE);
+            e.saved_reg.dock_moving = get_spi_bool(SPI_GETDOCKMOVING);
             e.saved_reg.saved = true;
         }
         if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
             let _ = key.set_u32("EnableSnapAssistFlyout", 0);
             let _ = key.set_u32("EnableSnapBar", 0);
+            let _ = key.set_u32("SnapAssist", 0);
         }
-        // Takes effect in 0 ms across Win32k + ShellAppRuntime without restarting any process.
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_SETWINARRANGING,
-                0,
-                None,
-                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-            );
-        }
+        // Keep master window arrangement + drag-from-maximize ON so dragging maximized windows by
+        // their title bar always works; disable only Windows' own edge/top docking (`DOCKMOVING=0`)
+        // so Windows' grey Snap Bar / Aero edge ghost never overlaps RustyFiles' HyperGlass snap UI.
+        set_spi_bool(SPI_SETWINARRANGING, true);
+        set_spi_bool(SPI_SETDRAGFROMMAXIMIZE, true);
+        set_spi_bool(SPI_SETDOCKMOVING, false);
     } else if e.saved_reg.saved {
         if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
             match e.saved_reg.flyout {
@@ -291,16 +326,14 @@ fn sync_windows_snap_registry(replace: bool) {
                 Some(v) => { let _ = key.set_u32("EnableSnapBar", v); }
                 None => { let _ = key.remove_value("EnableSnapBar"); }
             }
+            match e.saved_reg.snap_assist {
+                Some(v) => { let _ = key.set_u32("SnapAssist", v); }
+                None => { let _ = key.remove_value("SnapAssist"); }
+            }
         }
-        let restore_arr = e.saved_reg.win_arranging.unwrap_or(true);
-        unsafe {
-            let _ = SystemParametersInfoW(
-                SPI_SETWINARRANGING,
-                u32::from(restore_arr),
-                None,
-                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-            );
-        }
+        set_spi_bool(SPI_SETWINARRANGING, e.saved_reg.win_arranging.unwrap_or(true));
+        set_spi_bool(SPI_SETDRAGFROMMAXIMIZE, e.saved_reg.drag_from_max.unwrap_or(true));
+        set_spi_bool(SPI_SETDOCKMOVING, e.saved_reg.dock_moving.unwrap_or(true));
         e.saved_reg = SavedWindowsSnapReg::default();
     }
 }
@@ -333,13 +366,16 @@ pub fn is_tileable_style(style: u32, ex_style: u32, is_shell: bool, exe: Option<
     if is_shell {
         return false;
     }
-    if style & WS_CHILD.0 != 0 || ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+    if style & WS_CHILD.0 != 0 || ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
         return false;
     }
     if style & WS_THICKFRAME.0 == 0 || (style & (WS_CAPTION.0 | WS_MAXIMIZEBOX.0) == 0) {
         return false;
     }
     if let Some(name) = exe {
+        if SYSTEM_SHELL_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+            return false;
+        }
         let lower = name.to_ascii_lowercase();
         if exclusions.iter().any(|ex| ex.eq_ignore_ascii_case(&lower)) {
             return false;
@@ -348,16 +384,35 @@ pub fn is_tileable_style(style: u32, ex_style: u32, is_shell: bool, exe: Option<
     true
 }
 
+fn is_cloaked_hwnd(h: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            h,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+    };
+    ok && cloaked != 0
+}
+
 fn is_tileable_hwnd(raw: isize, exclusions: &[String]) -> bool {
     if raw == 0 || !is_alive(raw) {
         return false;
     }
     let h = hwnd_of(raw);
-    if !unsafe { IsWindowVisible(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
+    if !unsafe { IsWindowVisible(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() || is_cloaked_hwnd(h) {
         return false;
     }
     let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
     let ex_style = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+    // Skip owned transient dialogs / popups (Save As, Open, sub-modals) unless marked WS_EX_APPWINDOW.
+    let has_owner = unsafe { GetWindow(h, GW_OWNER) }.is_ok_and(|o| !o.0.is_null());
+    if has_owner && ex_style & WS_EX_APPWINDOW.0 == 0 {
+        return false;
+    }
     let is_shell = is_shell_window(raw);
     let exe = exe_name_of_hwnd(h);
     is_tileable_style(style, ex_style, is_shell, exe.as_deref(), exclusions)
@@ -419,6 +474,50 @@ fn dwm_frame_margins(h: HWND) -> (i32, i32, i32, i32) {
     (ml, mt, mr, mb)
 }
 
+/// Places a single already-unmaximized window cleanly onto `target`, discarding stale copied
+/// surface bits (`SWP_NOCOPYBITS`) and forcing non-client frame recalculation (`SWP_FRAMECHANGED`)
+/// so Chromium/Electron/GPUI apps repaint their entire client area with zero blank left gutter.
+fn place_window_exact(raw: isize, target: TileRect, force_frame: bool) -> bool {
+    if raw == 0 || !is_alive(raw) || is_shell_window(raw) {
+        return false;
+    }
+    let h = hwnd_of(raw);
+    let (ml, mt, mr, mb) = dwm_frame_margins(h);
+    let x = target.left - ml;
+    let y = target.top - mt;
+    let w = (target.width() + ml + mr).max(120);
+    let h_px = (target.height() + mt + mb).max(80);
+    let mut cur_r = RECT::default();
+    if !force_frame
+        && unsafe { GetWindowRect(h, &mut cur_r) }.is_ok()
+        && (cur_r.left - x).abs() <= 1
+        && (cur_r.top - y).abs() <= 1
+        && ((cur_r.right - cur_r.left) - w).abs() <= 1
+        && ((cur_r.bottom - cur_r.top) - h_px).abs() <= 1
+    {
+        return true;
+    }
+    let ok = unsafe {
+        SetWindowPos(
+            h,
+            None,
+            x,
+            y,
+            w,
+            h_px,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOCOPYBITS,
+        )
+        .is_ok()
+    };
+    if ok {
+        // Non-blocking invalidate (no RDW_UPDATENOW so a slow third-party app never stalls tiling).
+        unsafe {
+            let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+    }
+    ok
+}
+
 /// Moves and resizes `raw` to exact visual rectangle `target`, compensating for Windows 11's
 /// invisible DWM shadow margins so adjacent tiled windows have crisp, exact pixel gaps.
 pub fn snap_window_to_rect(raw: isize, target: TileRect) -> bool {
@@ -426,77 +525,46 @@ pub fn snap_window_to_rect(raw: isize, target: TileRect) -> bool {
         return false;
     }
     let h = hwnd_of(raw);
-    if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
+    let was_zoomed = unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool();
+    if was_zoomed {
         unsafe {
             let _ = ShowWindow(h, SW_RESTORE);
         }
+        // Let Chromium/Electron/GPUI finish restoring normal frame margins before reading DWM bounds.
+        std::thread::sleep(Duration::from_millis(25));
     }
-    let (ml, mt, mr, mb) = dwm_frame_margins(h);
-    let x = target.left - ml;
-    let y = target.top - mt;
-    let w = (target.width() + ml + mr).max(120);
-    let h_px = (target.height() + mt + mb).max(80);
-    unsafe { SetWindowPos(h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() }
+    place_window_exact(raw, target, was_zoomed)
 }
 
-/// Applies a whole monitor's tiling layout atomically via `BeginDeferWindowPos` / `EndDeferWindowPos`
-/// so all tiled windows snap cleanly in a single DWM frame with zero staggered flicker.
+/// Applies a whole monitor's tiling layout cleanly per window with `SWP_NOCOPYBITS | SWP_FRAMECHANGED`
+/// (avoiding cross-process `DeferWindowPos` which can drop `WM_NCCALCSIZE` and leave Chromium windows
+/// half-painted with a `#202020` gutter on the left).
 fn apply_placements_atomic(placements: &[(isize, TileRect)]) {
     if placements.is_empty() {
         return;
     }
-    // First restore any maximized/minimized windows so `dwm_frame_margins` reads true normal borders.
+    // Restore any maximized/minimized windows first, then wait once so DWM normal margins settle.
+    let mut restored_any = false;
+    let mut restored_flags = Vec::with_capacity(placements.len());
     for &(raw, _) in placements {
+        let mut was = false;
         if raw != 0 && is_alive(raw) {
             let h = hwnd_of(raw);
             if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
                 unsafe {
                     let _ = ShowWindow(h, SW_RESTORE);
                 }
+                was = true;
+                restored_any = true;
             }
         }
+        restored_flags.push(was);
     }
-    let mut hdwp = unsafe { BeginDeferWindowPos(placements.len() as i32) }.ok();
-    for &(raw, target) in placements {
-        if raw == 0 || !is_alive(raw) || is_shell_window(raw) {
-            continue;
-        }
-        let h = hwnd_of(raw);
-        let (ml, mt, mr, mb) = dwm_frame_margins(h);
-        let x = target.left - ml;
-        let y = target.top - mt;
-        let w = (target.width() + ml + mr).max(120);
-        let h_px = (target.height() + mt + mb).max(80);
-        // Skip windows already settled within ±1px so coalesced follow-up passes cause zero flicker.
-        let mut cur_r = RECT::default();
-        if unsafe { GetWindowRect(h, &mut cur_r) }.is_ok()
-            && (cur_r.left - x).abs() <= 1
-            && (cur_r.top - y).abs() <= 1
-            && ((cur_r.right - cur_r.left) - w).abs() <= 1
-            && ((cur_r.bottom - cur_r.top) - h_px).abs() <= 1
-        {
-            continue;
-        }
-        if let Some(cur) = hdwp {
-            match unsafe { DeferWindowPos(cur, h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE) } {
-                Ok(next) => hdwp = Some(next),
-                Err(_) => {
-                    hdwp = None;
-                    unsafe {
-                        let _ = SetWindowPos(h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
-                }
-            }
-        } else {
-            unsafe {
-                let _ = SetWindowPos(h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
+    if restored_any {
+        std::thread::sleep(Duration::from_millis(25));
     }
-    if let Some(cur) = hdwp {
-        unsafe {
-            let _ = EndDeferWindowPos(cur);
-        }
+    for (&(raw, target), &was) in placements.iter().zip(restored_flags.iter()) {
+        place_window_exact(raw, target, was);
     }
 }
 
@@ -1086,6 +1154,7 @@ unsafe extern "system" fn winevent_proc(
             };
             if enabled && (shift_drag || replace_snap) && is_tileable_hwnd(raw, &exclusions) {
                 DRAG_HWND.store(raw, Ordering::SeqCst);
+                DRAG_START_MON.store(monitor_of(raw).map_or(0, |s| s.handle), Ordering::SeqCst);
                 if DRAG_TIMER_ID.load(Ordering::SeqCst) == 0 {
                     let tid = unsafe { SetTimer(None, 0, DRAG_POLL_MS, None) };
                     DRAG_TIMER_ID.store(tid, Ordering::SeqCst);
@@ -1094,6 +1163,7 @@ unsafe extern "system" fn winevent_proc(
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             let drag_h = DRAG_HWND.swap(0, Ordering::SeqCst);
+            let start_mon = DRAG_START_MON.swap(0, Ordering::SeqCst);
             let dt = DRAG_TIMER_ID.swap(0, Ordering::SeqCst);
             if dt != 0 {
                 unsafe {
@@ -1108,12 +1178,15 @@ unsafe extern "system" fn winevent_proc(
             if drop_target.is_some() {
                 notify_drag_listener();
             }
+            let target = if drag_h != 0 { drag_h } else { raw };
             if let Some(ov) = drop_target {
                 if let Some(idx) = ov.hovered {
                     if let Some(zone) = ov.zones.get(idx).copied() {
                         let rect = zone.to_pixel_rect(ov.work, ov.gap, ov.gap);
-                        let target = if drag_h != 0 { drag_h } else { raw };
                         snap_window_to_rect(target, rect);
+                        if start_mon != 0 && start_mon != ov.monitor && mode_for_monitor(start_mon).is_auto() {
+                            schedule_retile(start_mon);
+                        }
                         if let Some(rem) = snap_assist_remaining_rect(rect, ov.work) {
                             let cb = {
                                 let mut e = engine().lock();
@@ -1131,25 +1204,66 @@ unsafe extern "system" fn winevent_proc(
                         return;
                     }
                 }
+                // Flicking a window to the very top edge and releasing outside Top Snap Bar tiles
+                // maximizes it cleanly (replacing Windows' own top-edge maximize disabled by DOCKMOVING=0).
+                if ov.top_bar.is_some() {
+                    if let Some((_, _, cy)) = screen_at_cursor() {
+                        if cy <= ov.work.top + 8 && target != 0 && is_alive(target) && !is_shell_window(target) {
+                            unsafe {
+                                let _ = ShowWindow(hwnd_of(target), SW_MAXIMIZE);
+                            }
+                            if start_mon != 0 && start_mon != ov.monitor && mode_for_monitor(start_mon).is_auto() {
+                                schedule_retile(start_mon);
+                            }
+                            return;
+                        }
+                    }
+                }
             }
             if let Some(s) = monitor_of(raw) {
                 let key = WorkspaceKey { monitor: s.handle, desktop: crate::vdesktop::active_index() };
+                if start_mon != 0 && start_mon != s.handle && mode_for_monitor(start_mon).is_auto() {
+                    schedule_retile(start_mon);
+                }
                 if engine().lock().mgr.mode(key).is_auto() {
+                    // Drag-to-swap: if dropped over another tiled window's cell on the same monitor,
+                    // swap them cleanly instead of bouncing back to the original slot.
+                    if let Some((_, cx, cy)) = screen_at_cursor() {
+                        let placements = engine().lock().mgr.compute_layout(key, to_tile_rect(s.work));
+                        if let Some((other, _)) = placements.iter().copied().find(|&(h, r)| h != target && r.contains(cx, cy)) {
+                            engine().lock().mgr.swap_windows(key, target, other);
+                        }
+                    }
                     schedule_retile(s.handle);
                 }
             }
         }
-        EVENT_OBJECT_SHOW
-        | EVENT_OBJECT_UNCLOAKED
-        | EVENT_OBJECT_DESTROY
-        | EVENT_SYSTEM_MINIMIZESTART
-        | EVENT_SYSTEM_MINIMIZEEND => {
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZEEND => {
             if is_shell_window(raw) {
                 return;
             }
             if let Some(s) = monitor_of(raw) {
                 let key = WorkspaceKey { monitor: s.handle, desktop: crate::vdesktop::active_index() };
-                if engine().lock().mgr.mode(key).is_auto() {
+                let (auto, excl) = {
+                    let e = engine().lock();
+                    (e.cfg.enabled && e.mgr.mode(key).is_auto(), e.cfg.exclusions.clone())
+                };
+                if auto && is_tileable_hwnd(raw, &excl) {
+                    schedule_retile(s.handle);
+                }
+            }
+        }
+        EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART => {
+            if is_shell_window(raw) {
+                return;
+            }
+            if let Some(s) = monitor_of(raw) {
+                let key = WorkspaceKey { monitor: s.handle, desktop: crate::vdesktop::active_index() };
+                let should = {
+                    let e = engine().lock();
+                    e.cfg.enabled && e.mgr.mode(key).is_auto() && e.mgr.has_window(key, raw)
+                };
+                if should {
                     schedule_retile(s.handle);
                 }
             }
@@ -1168,9 +1282,8 @@ fn start_hook_thread() {
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let hooks = [
-            unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(winevent_proc), 0, 0, flags) },
-            unsafe { SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, None, Some(winevent_proc), 0, 0, flags) },
-            unsafe { SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(winevent_proc), 0, 0, flags) },
+            unsafe { SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, None, Some(winevent_proc), 0, 0, flags) },
+            unsafe { SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, None, Some(winevent_proc), 0, 0, flags) },
@@ -1319,6 +1432,8 @@ mod tests {
         assert!(is_tileable_style(app_style, 0, false, Some("notepad.exe"), &excl));
         assert!(!is_tileable_style(app_style, 0, true, Some("notepad.exe"), &excl));
         assert!(!is_tileable_style(app_style, WS_EX_TOOLWINDOW.0, false, Some("notepad.exe"), &excl));
+        assert!(!is_tileable_style(app_style, WS_EX_NOACTIVATE.0, false, Some("notepad.exe"), &excl));
+        assert!(!is_tileable_style(app_style, 0, false, Some("ShellAppRuntime.exe"), &excl));
         assert!(!is_tileable_style(WS_CAPTION.0, 0, false, Some("dialog.exe"), &excl), "fixed-size dialogs must float");
         assert!(!is_tileable_style(app_style, 0, false, Some("Taskmgr.exe"), &excl));
     }
