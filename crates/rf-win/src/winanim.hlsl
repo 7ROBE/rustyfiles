@@ -53,7 +53,8 @@ float4 PSQuad(QuadVSOut i) : SV_TARGET
 }
 
 // -----------------------------------------------------------------------------
-// 2. macOS Genie Funnel Mesh (dense 2-vertex strip, real inverse-mapped texture)
+// 2. Authentic Two-Stage macOS Genie Funnel Mesh (dense 2-vertex strip,
+//    real inverse-mapped texture warping into/out of the exact Dock icon)
 // -----------------------------------------------------------------------------
 cbuffer GenieConstants : register(b0)
 {
@@ -62,7 +63,7 @@ cbuffer GenieConstants : register(b0)
     float2 gSourceOrigin;
     float2 gDockPos;
     float gNeckWidth;
-    float gMorphTime;
+    float gMorphTime; // 0 = full untouched window, 1 = fully inside Dock icon
     float gOpacity;
     float gSpread;
     uint gEdge; // 0 = bottom, 1 = top, 2 = left, 3 = right
@@ -70,10 +71,49 @@ cbuffer GenieConstants : register(b0)
     float2 gPad;
 };
 
-float GenieMorph(float edgeCoord)
+float SmoothStep01(float e0, float e1, float x)
 {
-    float m = saturate(gMorphTime * (1.0f + gSpread) - (1.0f - edgeCoord) * gSpread);
-    return m * m * (3.0f - 2.0f * m);
+    float t = saturate((x - e0) / max(e1 - e0, 0.0001f));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// Computes the horizontal [left, right] (for bottom/top Dock) or vertical [top, bottom] (for
+// left/right Dock) funnel bounds at position `pos` along the travel axis.
+float2 GenieFunnelBounds(float pos)
+{
+    bool vertical = gEdge >= 2u;
+    bool toHigh = (gEdge == 0u || gEdge == 3u); // bottom or right
+    float p = saturate(gMorphTime);
+    float funnelAmt = SmoothStep01(0.0f, 0.46f, p);
+
+    if (vertical)
+    {
+        float farEdge = toHigh ? gSourceOrigin.x : (gSourceOrigin.x + gSourceSize.x);
+        float span = toHigh ? max(gDockPos.x - farEdge, 40.0f) : max(farEdge - gDockPos.x, 40.0f);
+        float s = toHigh ? saturate((pos - farEdge) / span) : saturate((farEdge - pos) / span);
+        float curve = s * s * (3.0f - 2.0f * s);
+        float w = curve * funnelAmt;
+
+        float srcMin = gSourceOrigin.y;
+        float srcMax = gSourceOrigin.y + gSourceSize.y;
+        float dstMin = gDockPos.y - gNeckWidth * 0.5f;
+        float dstMax = gDockPos.y + gNeckWidth * 0.5f;
+        return float2(lerp(srcMin, dstMin, w), lerp(srcMax, dstMax, w));
+    }
+    else
+    {
+        float farEdge = toHigh ? gSourceOrigin.y : (gSourceOrigin.y + gSourceSize.y);
+        float span = toHigh ? max(gDockPos.y - farEdge, 40.0f) : max(farEdge - gDockPos.y, 40.0f);
+        float s = toHigh ? saturate((pos - farEdge) / span) : saturate((farEdge - pos) / span);
+        float curve = s * s * (3.0f - 2.0f * s);
+        float w = curve * funnelAmt;
+
+        float srcMin = gSourceOrigin.x;
+        float srcMax = gSourceOrigin.x + gSourceSize.x;
+        float dstMin = gDockPos.x - gNeckWidth * 0.5f;
+        float dstMax = gDockPos.x + gNeckWidth * 0.5f;
+        return float2(lerp(srcMin, dstMin, w), lerp(srcMax, dstMax, w));
+    }
 }
 
 struct GenieVSOut
@@ -86,29 +126,39 @@ GenieVSOut VSGenie(uint vid : SV_VertexID)
 {
     GenieVSOut o;
     bool vertical = gEdge >= 2u;
+    bool toHigh = (gEdge == 0u || gEdge == 3u);
     uint step = vid >> 1u;
     float side = float(vid & 1u);
     float axis = min(float(step) / max(float(gSteps), 1.0f), 1.0f);
-    bool leading = (gEdge == 1u || gEdge == 2u);
-    float edgeCoord = leading ? (1.0f - axis) : axis;
-    float morph = GenieMorph(edgeCoord);
+
+    float p = saturate(gMorphTime);
+    // Leading edge (closest to Dock) pulls into the Dock icon during the first 44%,
+    // trailing edge starts gently at 14% and glides down through the curved funnel to 100%.
+    float leadT = SmoothStep01(0.0f, 0.44f, p);
+    float trailT = SmoothStep01(0.14f, 1.0f, p);
 
     float2 outPx;
-    if (vertical) {
-        float srcX = gSourceOrigin.x + gSourceSize.x * axis;
-        outPx.x = lerp(srcX, gDockPos.x, morph);
-        float h = max(2.0f, lerp(gSourceSize.y, gNeckWidth, morph));
-        float srcCy = gSourceOrigin.y + gSourceSize.y * 0.5f;
-        float cy = lerp(srcCy, gDockPos.y, morph);
-        outPx.y = cy + (side - 0.5f) * h;
-    } else {
-        float srcY = gSourceOrigin.y + gSourceSize.y * axis;
-        outPx.y = lerp(srcY, gDockPos.y, morph);
-        float w = max(2.0f, lerp(gSourceSize.x, gNeckWidth, morph));
-        float srcCx = gSourceOrigin.x + gSourceSize.x * 0.5f;
-        float cx = lerp(srcCx, gDockPos.x, morph);
-        outPx.x = cx + (side - 0.5f) * w;
+    if (vertical)
+    {
+        float leftX = gSourceOrigin.x;
+        float rightX = gSourceOrigin.x + gSourceSize.x;
+        float curLeft = toHigh ? lerp(leftX, gDockPos.x, trailT) : lerp(leftX, gDockPos.x, leadT);
+        float curRight = toHigh ? lerp(rightX, gDockPos.x, leadT) : lerp(rightX, gDockPos.x, trailT);
+        float x = lerp(curLeft, curRight, axis);
+        float2 yBounds = GenieFunnelBounds(x);
+        outPx = float2(x, lerp(yBounds.x, yBounds.y, side));
     }
+    else
+    {
+        float topY = gSourceOrigin.y;
+        float botY = gSourceOrigin.y + gSourceSize.y;
+        float curTop = toHigh ? lerp(topY, gDockPos.y, trailT) : lerp(topY, gDockPos.y, leadT);
+        float curBot = toHigh ? lerp(botY, gDockPos.y, leadT) : lerp(botY, gDockPos.y, trailT);
+        float y = lerp(curTop, curBot, axis);
+        float2 xBounds = GenieFunnelBounds(y);
+        outPx = float2(lerp(xBounds.x, xBounds.y, side), y);
+    }
+
     o.position = float4(
         outPx.x * (2.0f / gOutputSize.x) - 1.0f,
         1.0f - outPx.y * (2.0f / gOutputSize.y),
@@ -121,23 +171,21 @@ float4 PSGenie(GenieVSOut i) : SV_TARGET
 {
     bool vertical = gEdge >= 2u;
     float axis = saturate(i.sourceAxis);
-    bool leading = (gEdge == 1u || gEdge == 2u);
-    float edgeCoord = leading ? (1.0f - axis) : axis;
-    float morph = GenieMorph(edgeCoord);
 
     float2 uv;
-    if (vertical) {
-        float h = max(2.0f, lerp(gSourceSize.y, gNeckWidth, morph));
-        float srcCy = gSourceOrigin.y + gSourceSize.y * 0.5f;
-        float cy = lerp(srcCy, gDockPos.y, morph);
-        float v = (i.position.y - (cy - h * 0.5f)) / h;
+    if (vertical)
+    {
+        float2 yBounds = GenieFunnelBounds(i.position.x);
+        float span = max(yBounds.y - yBounds.x, 1.0f);
+        float v = (i.position.y - yBounds.x) / span;
         if (v < 0.0f || v > 1.0f) discard;
         uv = float2(axis, v);
-    } else {
-        float w = max(2.0f, lerp(gSourceSize.x, gNeckWidth, morph));
-        float srcCx = gSourceOrigin.x + gSourceSize.x * 0.5f;
-        float cx = lerp(srcCx, gDockPos.x, morph);
-        float u = (i.position.x - (cx - w * 0.5f)) / w;
+    }
+    else
+    {
+        float2 xBounds = GenieFunnelBounds(i.position.y);
+        float span = max(xBounds.y - xBounds.x, 1.0f);
+        float u = (i.position.x - xBounds.x) / span;
         if (u < 0.0f || u > 1.0f) discard;
         uv = float2(u, axis);
     }

@@ -132,7 +132,13 @@ impl ActivateOps for Win32Ops {
     }
 
     fn restore(&mut self, hwnd: isize) -> bool {
-        crate::dock::launch::restore_target_async(h(hwnd)).2
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acc_cb = accepted.clone();
+        crate::winanim::animate_restore_blocking(hwnd, move || {
+            let ok = crate::dock::launch::restore_target_async(h(hwnd)).2;
+            acc_cb.store(ok, std::sync::atomic::Ordering::Release);
+        });
+        accepted.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn switch_to(&mut self, hwnd: isize) {

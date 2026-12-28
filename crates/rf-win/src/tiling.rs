@@ -33,10 +33,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
     EndDeferWindowPos, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTMAXBUTTON, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SMTO_ABORTIFHUNG,
-    SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCHITTEST,
-    WM_QUIT, WM_TIMER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW,
+    SMTO_ABORTIFHUNG, SPI_GETWINARRANGING, SPI_SETWINARRANGING, SPIF_SENDCHANGE,
+    SPIF_UPDATEINIFILE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageTimeoutW, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCHITTEST, WM_QUIT,
+    WM_TIMER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
     WindowFromPoint,
 };
 
@@ -108,6 +110,7 @@ struct SavedWindowsSnapReg {
     saved: bool,
     flyout: Option<u32>,
     bar: Option<u32>,
+    win_arranging: Option<bool>,
 }
 
 struct HoverTrack {
@@ -121,6 +124,7 @@ struct Engine {
     mgr: TilingManager,
     drag_overlay: Option<DragOverlayState>,
     drag_listener: Option<Arc<dyn Fn() + Send + Sync>>,
+    top_edge_latched: bool,
     flyout_request: Option<SnapFlyoutRequest>,
     flyout_listener: Option<Arc<dyn Fn() + Send + Sync>>,
     hover: Option<HoverTrack>,
@@ -147,6 +151,7 @@ fn engine() -> &'static Mutex<Engine> {
             mgr,
             drag_overlay: None,
             drag_listener: None,
+            top_edge_latched: false,
             flyout_request: None,
             flyout_listener: None,
             hover: None,
@@ -204,7 +209,9 @@ pub fn drag_overlay_state() -> Option<DragOverlayState> {
     engine().lock().drag_overlay.clone()
 }
 
-/// Suppresses or restores Windows 11's built-in grey Maximize-hover Snap Layouts flyout & top Snap Bar.
+/// Suppresses or restores Windows 11's built-in grey Maximize-hover Snap Layouts flyout & top
+/// Snap Bar LIVE with zero Explorer/ShellAppRuntime restart via `SPI_SETWINARRANGING`, alongside
+/// the `EnableSnapAssistFlyout` / `EnableSnapBar` registry keys.
 fn sync_windows_snap_registry(replace: bool) {
     let mut e = engine().lock();
     if replace {
@@ -213,11 +220,30 @@ fn sync_windows_snap_registry(replace: bool) {
                 e.saved_reg.flyout = key.get_u32("EnableSnapAssistFlyout").ok();
                 e.saved_reg.bar = key.get_u32("EnableSnapBar").ok();
             }
+            let mut cur_arr: i32 = 1;
+            let got = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETWINARRANGING,
+                    0,
+                    Some(&mut cur_arr as *mut i32 as *mut _),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            };
+            e.saved_reg.win_arranging = Some(got.is_err() || cur_arr != 0);
             e.saved_reg.saved = true;
         }
         if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
             let _ = key.set_u32("EnableSnapAssistFlyout", 0);
             let _ = key.set_u32("EnableSnapBar", 0);
+        }
+        // Takes effect in 0 ms across Win32k + ShellAppRuntime without restarting any process.
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETWINARRANGING,
+                0,
+                None,
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            );
         }
     } else if e.saved_reg.saved {
         if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
@@ -229,6 +255,15 @@ fn sync_windows_snap_registry(replace: bool) {
                 Some(v) => { let _ = key.set_u32("EnableSnapBar", v); }
                 None => { let _ = key.remove_value("EnableSnapBar"); }
             }
+        }
+        let restore_arr = e.saved_reg.win_arranging.unwrap_or(true);
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_SETWINARRANGING,
+                u32::from(restore_arr),
+                None,
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            );
         }
         e.saved_reg = SavedWindowsSnapReg::default();
     }
@@ -737,18 +772,54 @@ fn poll_shift_drag() {
         return;
     };
     let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT_I32) } < 0;
-    let at_top_edge = cy <= screen.work.top + 10;
-    let (enabled, shift_drag, replace_snap, zones, gap) = {
-        let e = engine().lock();
-        (e.cfg.enabled, e.cfg.shift_drag, e.cfg.replace_windows_snap_layouts, e.cfg.custom_zones.clone(), e.cfg.gap)
+    let work = to_tile_rect(screen.work);
+    let at_top_edge = cy <= work.top + 12;
+    let at_left_edge = cx <= work.left + 8;
+    let at_right_edge = cx >= work.right - 8;
+
+    let (enabled, shift_drag, replace_snap, custom_zones, gap, top_latched) = {
+        let mut e = engine().lock();
+        if at_top_edge && e.cfg.replace_windows_snap_layouts {
+            e.top_edge_latched = true;
+        } else if cy > work.top + 180 {
+            e.top_edge_latched = false;
+        }
+        (
+            e.cfg.enabled,
+            e.cfg.shift_drag,
+            e.cfg.replace_windows_snap_layouts,
+            e.cfg.custom_zones.clone(),
+            e.cfg.gap,
+            e.top_edge_latched,
+        )
     };
-    let show_zones = enabled && ((shift_drag && shift_down) || (replace_snap && at_top_edge));
-    if !show_zones {
+    if !enabled {
         clear_drag_overlay();
         return;
     }
-    let work = to_tile_rect(screen.work);
-    let hovered = hit_zone(&zones, work, gap, gap, cx, cy);
+
+    // Priority:
+    // 1. Shift-drag OR latched top-edge drag -> full HyperGlass Custom Zones (replaces Win11 Snap Bar).
+    // 2. Left/right screen edge drag (when replacing Windows snap) -> native HyperGlass half/quarter snap!
+    let (zones, hovered) = if (shift_drag && shift_down) || (replace_snap && top_latched) {
+        let h = hit_zone(&custom_zones, work, gap, gap, cx, cy);
+        (custom_zones, h)
+    } else if replace_snap && (at_left_edge || at_right_edge) {
+        let corner_h = (work.height() / 5).max(80);
+        let z = match (at_left_edge, cy <= work.top + corner_h, cy >= work.bottom - corner_h) {
+            (true, true, _) => ZoneRect::new(0.0, 0.0, 0.5, 0.5),
+            (true, _, true) => ZoneRect::new(0.0, 0.5, 0.5, 0.5),
+            (true, _, _) => ZoneRect::new(0.0, 0.0, 0.5, 1.0),
+            (false, true, _) => ZoneRect::new(0.5, 0.0, 0.5, 0.5),
+            (false, _, true) => ZoneRect::new(0.5, 0.5, 0.5, 0.5),
+            (false, _, _) => ZoneRect::new(0.5, 0.0, 0.5, 1.0),
+        };
+        (vec![z], Some(0))
+    } else {
+        clear_drag_overlay();
+        return;
+    };
+
     let scale = crate::dock::monitors::displays()
         .into_iter()
         .find(|d| d.info.handle == screen.handle)
@@ -854,7 +925,11 @@ fn poll_maximize_hover() {
 }
 
 fn clear_drag_overlay() {
-    let had = engine().lock().drag_overlay.take().is_some();
+    let had = {
+        let mut e = engine().lock();
+        e.top_edge_latched = false;
+        e.drag_overlay.take().is_some()
+    };
     if had {
         notify_drag_listener();
     }
@@ -927,7 +1002,11 @@ unsafe extern "system" fn winevent_proc(
                     let _ = KillTimer(None, dt);
                 }
             }
-            let drop_target = { engine().lock().drag_overlay.take() };
+            let drop_target = {
+                let mut e = engine().lock();
+                e.top_edge_latched = false;
+                e.drag_overlay.take()
+            };
             if drop_target.is_some() {
                 notify_drag_listener();
             }

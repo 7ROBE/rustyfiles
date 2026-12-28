@@ -64,6 +64,8 @@ pub struct AnimJob {
     pub monitor_rect: TileRect,
     pub window_rect: TileRect,
     pub dock_target: (i32, i32),
+    /// Pixel width of the Dock icon neck for Genie funneling (defaults around 34–48px).
+    pub neck_width: f32,
     /// 0 = bottom, 1 = top, 2 = left, 3 = right
     pub dock_edge: u32,
     pub duration_ms: u32,
@@ -71,22 +73,35 @@ pub struct AnimJob {
     pub open_close_style: OpenCloseStyle,
     pub workspace_style: WorkspaceStyle,
     pub surface: BgraSurface,
+    /// Optional callback invoked once when progress reaches ~90% (used by Restore to reveal the
+    /// real window cleanly beneath our final topmost frame before the overlay hides).
+    pub on_almost_done: Option<Box<dyn FnOnce() + Send>>,
 }
 
 enum Cmd {
+    WarmUp,
     Play(AnimJob),
     Shutdown,
 }
 
 static TX: OnceLock<Sender<Cmd>> = OnceLock::new();
 
-pub fn submit(job: AnimJob) {
-    let tx = TX.get_or_init(|| {
+fn worker_tx() -> &'static Sender<Cmd> {
+    TX.get_or_init(|| {
         let (tx, rx) = unbounded::<Cmd>();
         let _ = std::thread::Builder::new().name("rf-winanim-gpu".into()).spawn(move || run_worker(rx));
         tx
-    });
-    let _ = tx.send(Cmd::Play(job));
+    })
+}
+
+/// Pre-warms D3D11 + DirectComposition + HLSL shaders on the worker thread at shell startup so
+/// the very first window animation has zero compile stutter (0% idle GPU afterwards).
+pub fn warm_up() {
+    let _ = worker_tx().send(Cmd::WarmUp);
+}
+
+pub fn submit(job: AnimJob) {
+    let _ = worker_tx().send(Cmd::Play(job));
 }
 
 pub fn shutdown_worker() {
@@ -432,12 +447,17 @@ impl Presenter {
         unsafe {
             visual.SetContent(&swapchain)?;
             target.SetRoot(&visual)?;
-            gpu.dcomp.Commit()?;
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // Stay hidden until Frame 0 is rendered & committed so there is zero blank flash.
         }
 
         Ok(Self { hwnd, swapchain, rtv, _target: target, _visual: visual, width: w, height: h })
+    }
+
+    fn show_topmost(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -465,14 +485,19 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - i * i * i
 }
 
-fn ease_in_out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
-}
-
-fn play_job(gpu: &GpuPipelines, job: AnimJob, rx: &Receiver<Cmd>) -> Option<Cmd> {
-    let Ok(srv) = gpu.upload_surface(&job.surface) else { return None };
-    let Ok(presenter) = Presenter::create(gpu, job.monitor_rect) else { return None };
+fn play_job(gpu: &GpuPipelines, mut job: AnimJob, rx: &Receiver<Cmd>) -> Option<Cmd> {
+    let Ok(srv) = gpu.upload_surface(&job.surface) else {
+        if let Some(cb) = job.on_almost_done.take() {
+            cb();
+        }
+        return None;
+    };
+    let Ok(presenter) = Presenter::create(gpu, job.monitor_rect) else {
+        if let Some(cb) = job.on_almost_done.take() {
+            cb();
+        }
+        return None;
+    };
 
     let out_w = presenter.width as f32;
     let out_h = presenter.height as f32;
@@ -482,20 +507,33 @@ fn play_job(gpu: &GpuPipelines, job: AnimJob, rx: &Receiver<Cmd>) -> Option<Cmd>
     let wh = (job.window_rect.height().max(32)) as f32;
     let dx = (job.dock_target.0 - job.monitor_rect.left) as f32;
     let dy = (job.dock_target.1 - job.monitor_rect.top) as f32;
+    let neck_w = job.neck_width.clamp(22.0, 64.0);
 
     let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: out_w, Height: out_h, MinDepth: 0.0, MaxDepth: 1.0 };
     let dur = Duration::from_millis(job.duration_ms.clamp(90, 900) as u64);
     let started = Instant::now();
     let clear = [0.0f32, 0.0, 0.0, 0.0];
+    let mut shown = false;
+    let mut revealed_early = false;
 
     loop {
         pump_messages();
         // Preempt cleanly if a newer animation or shutdown arrives.
         if let Ok(next_cmd) = rx.try_recv() {
+            if let Some(cb) = job.on_almost_done.take() {
+                cb();
+            }
             return Some(next_cmd);
         }
-        let elapsed = started.elapsed();
+        let elapsed = if shown { started.elapsed() } else { Duration::ZERO };
         let t = (elapsed.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
+
+        if t >= 0.88 {
+            if let Some(cb) = job.on_almost_done.take() {
+                cb();
+                revealed_early = true;
+            }
+        }
 
         unsafe {
             gpu.ctx.OMSetRenderTargets(Some(&[Some(presenter.rtv.clone())]), None);
@@ -519,10 +557,10 @@ fn play_job(gpu: &GpuPipelines, job: AnimJob, rx: &Receiver<Cmd>) -> Option<Cmd>
                                 source_size: [ww, wh],
                                 source_origin: [wx, wy],
                                 dock_pos: [dx, dy],
-                                neck_width: 34.0,
-                                morph_time: ease_in_out_cubic(p),
-                                opacity: (1.0 - p * 0.25).clamp(0.0, 1.0),
-                                spread: 0.42,
+                                neck_width: neck_w,
+                                morph_time: p,
+                                opacity: if rev { (0.35 + t * 1.4).clamp(0.0, 1.0) } else { (1.0 - p * p * 0.25).clamp(0.0, 1.0) },
+                                spread: 0.44,
                                 edge: job.dock_edge,
                                 steps,
                                 pad: [0.0; 2],
@@ -695,10 +733,25 @@ fn play_job(gpu: &GpuPipelines, job: AnimJob, rx: &Receiver<Cmd>) -> Option<Cmd>
 
             let _ = presenter.swapchain.Present(0, DXGI_PRESENT(0));
             let _ = gpu.dcomp.Commit();
+            if !shown {
+                presenter.show_topmost();
+                shown = true;
+            }
             let _ = DwmFlush();
         }
 
         if t >= 1.0 {
+            if let Some(cb) = job.on_almost_done.take() {
+                cb();
+                revealed_early = true;
+            }
+            if revealed_early {
+                // Hold the settled 100% frame for one extra VSync so the restored real window
+                // finishes painting underneath with zero gap or flicker before the overlay drops.
+                unsafe {
+                    let _ = DwmFlush();
+                }
+            }
             break;
         }
     }
@@ -722,6 +775,14 @@ fn run_worker(rx: Receiver<Cmd>) {
         };
         match cmd {
             Cmd::Shutdown => break,
+            Cmd::WarmUp => {
+                if gpu.is_none() {
+                    match GpuPipelines::create() {
+                        Ok(p) => gpu = Some(p),
+                        Err(e) => log::warn!("winanim_gpu: D3D11 warm-up failed: {e:?}"),
+                    }
+                }
+            }
             Cmd::Play(job) => {
                 if gpu.is_none() {
                     match GpuPipelines::create() {

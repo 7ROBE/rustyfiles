@@ -398,18 +398,30 @@ pub fn activate(hwnd: isize) {
         }
         let (plan, minimized) = inspect_restore(h);
         let restore_h = HWND(plan.target() as *mut _);
-        // Issue 2086: no animation for the restore where it never gets on the screen (`restore_without_animation`)
+        // Issue 2086: no animation for the restore where it never gets on the screen (`restore_without_animation`),
+        // and when RustyFiles' GPU Window Animations engine owns transitions we keep DWM transitions disabled.
         let shell = crate::shellhost::mode::detect() == crate::shellhost::ShellMode::Shell;
-        let disabled = minimized && restore_without_animation(shell, crate::osver::is_win11()) && disable_transitions(restore_h, true);
+        let winanim_owns = crate::winanim::is_managing_transitions();
+        let disabled = minimized
+            && (winanim_owns || restore_without_animation(shell, crate::osver::is_win11()))
+            && disable_transitions(restore_h, true);
         let taken = if !minimized {
             false
         } else {
-            match plan {
-                RestorePlan::ShowWindow(_) => ShowWindowAsync(restore_h, SW_RESTORE).as_bool(),
-                RestorePlan::SysCommand(_) => PostMessageW(Some(restore_h), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)).is_ok(),
-            }
+            let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let acc_cb = accepted.clone();
+            let raw_target = restore_h.0 as isize;
+            crate::winanim::animate_restore_blocking(raw_target, move || {
+                let rh = HWND(raw_target as *mut _);
+                let ok = match plan {
+                    RestorePlan::ShowWindow(_) => ShowWindowAsync(rh, SW_RESTORE).as_bool(),
+                    RestorePlan::SysCommand(_) => PostMessageW(Some(rh), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)).is_ok(),
+                };
+                acc_cb.store(ok, std::sync::atomic::Ordering::Release);
+            });
+            accepted.load(std::sync::atomic::Ordering::Acquire)
         };
-        (restore_h, minimized, taken, disabled)
+        (restore_h, minimized, taken, disabled && !winanim_owns)
     };
     if taken {
         // Issue 2086: the restore is carried out by the window's own thread, later. Asked for the foreground while it is still
@@ -455,6 +467,9 @@ pub fn minimize(hwnd: isize) {
     if !unsafe { IsWindow(Some(h)).as_bool() } {
         return;
     }
+    // Capture the live window rect & pixels right before minimizing so Genie plays with zero lag
+    // for both maximized and unmaximized windows directly into this window's Dock icon.
+    crate::winanim::on_before_minimize(hwnd);
     if let Some(app) = delphi_app_window(h) {
         let app_id = app.0 as isize;
         unsafe {

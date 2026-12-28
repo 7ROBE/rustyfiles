@@ -236,6 +236,16 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     }
     let flight = MIN_FLIGHT.load(Ordering::Relaxed);
+    if wp.0 == HSHELL_GETMINRECT && crate::winanim::is_handling_minimize() && shell_now() == Shell::Explorer {
+        let raw = unsafe { crate::shellhost::shellhook::min_rect_hwnd(lp.0) };
+        if raw != 0 && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(windows::Win32::Foundation::HWND(raw as *mut _)) }.as_bool() {
+            crate::winanim::on_before_minimize(raw);
+        }
+        unsafe {
+            crate::shellhost::shellhook::write_min_rect(lp.0, [0; 4]);
+        }
+        return LRESULT(1);
+    }
     if wp.0 == HSHELL_GETMINRECT && flight == MinFlight::ToIcon as u8 && shell_now() == Shell::Explorer {
         // SAFETY: Windows passes the buffer this message is defined with.
         return LRESULT(isize::from(unsafe { crate::shellhost::shellhook::answer_min_rect(lp.0) }));

@@ -142,16 +142,56 @@ pub fn min_target(all: &[(u32, Vec<(isize, [i32; 4])>)], hwnd: isize, on_windows
     here.or_else(|| found.iter().find(away)).or_else(|| found.first()).copied()
 }
 
+/// Returns the live screen-space Dock icon rectangle `[left, top, right, bottom]` for `hwnd`,
+/// preferring the Dock on `preferred_mon` (or `hwnd`'s current monitor if not minimized). Returns
+/// `None` if no Dock currently shows a non-empty icon for `hwnd`.
+pub fn icon_rect_for(hwnd: isize, preferred_mon: Option<isize>) -> Option<[i32; 4]> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow};
+    if hwnd == 0 {
+        return None;
+    }
+    let want_mon = preferred_mon
+        .filter(|&m| m != 0)
+        .map(|m| HMONITOR(m as *mut _))
+        .unwrap_or_else(|| unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST) });
+    let same = |r: &[i32; 4]| {
+        unsafe { MonitorFromPoint(POINT { x: (r[0] + r[2]) / 2, y: (r[1] + r[3]) / 2 }, MONITOR_DEFAULTTONEAREST) == want_mon }
+    };
+    let all = MIN_TARGETS.lock().unwrap_or_else(|p| p.into_inner());
+    let rect = min_target(&all, hwnd, &same)?;
+    (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
+}
+
+/// Reads the target window handle from a `HSHELL_GETMINRECT` `lParam` buffer.
+pub(crate) unsafe fn min_rect_hwnd(lp: isize) -> isize {
+    if lp == 0 {
+        return 0;
+    }
+    unsafe { (*(lp as *const ShellHookMinRect)).hwnd.0 as isize }
+}
+
 /// Answers `HSHELL_GETMINRECT`: fills the 16-bit rectangle in and says so. `false`: not a window of ours to place (Windows does
 /// as it would alone).
 pub(crate) unsafe fn answer_min_rect(lp: isize) -> bool {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
     if lp == 0 {
         return false;
     }
     unsafe {
         let info = &mut *(lp as *mut ShellHookMinRect);
+        if crate::winanim::is_handling_minimize() {
+            // When RustyFiles' GPU Window Animations engine owns minimize/restore (e.g. Genie),
+            // capture the still-visible window right BEFORE Windows minimizes it and return an
+            // empty rect `[0; 4]` so Windows drops its own competing DWM minimize flight cleanly.
+            if !IsIconic(info.hwnd).as_bool() {
+                crate::winanim::on_before_minimize(info.hwnd.0 as isize);
+            }
+            info.rc = [0; 4];
+            return true;
+        }
         let mon = MonitorFromWindow(info.hwnd, MONITOR_DEFAULTTONEAREST);
         let same = |r: &[i32; 4]| MonitorFromPoint(POINT { x: (r[0] + r[2]) / 2, y: (r[1] + r[3]) / 2 }, MONITOR_DEFAULTTONEAREST) == mon;
         let all = MIN_TARGETS.lock().unwrap_or_else(|p| p.into_inner());

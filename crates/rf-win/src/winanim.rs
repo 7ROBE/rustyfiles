@@ -35,11 +35,11 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows,
-    GWL_EXSTYLE, GWL_STYLE, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
-    IsWindowVisible, MSG, OBJID_WINDOW, PostThreadMessageW, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_CAPTION, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, IsIconic, IsWindow, IsWindowVisible, MSG, OBJID_WINDOW, PostThreadMessageW,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_CAPTION,
+    WS_CHILD, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
@@ -47,11 +47,12 @@ use crate::dock::winmove::{self, Screen};
 use crate::switcher::is_shell_window;
 use crate::winanim_gpu::{self, AnimJob, BgraSurface};
 
-const MAX_CACHED_WINDOWS: usize = 4;
+const MAX_CACHED_WINDOWS: usize = 12;
+const MAX_MINIMIZED_WINDOWS: usize = 16;
 const MAX_CAPTURE_DIM: i32 = 1920;
 const MIN_ANIM_WIN_W: i32 = 160;
 const MIN_ANIM_WIN_H: i32 = 110;
-const COOLDOWN_MS: u64 = 200;
+const COOLDOWN_MS: u64 = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnimKind {
@@ -136,6 +137,10 @@ struct State {
     cfg: AnimConfig,
     cache: HashMap<isize, CachedWindow>,
     cache_order: VecDeque<isize>,
+    /// Dedicated snapshot store for currently minimized windows so Genie Restore ALWAYS has the
+    /// exact pre-minimize pixels and rect without being evicted by the active-window LRU cache.
+    minimized: HashMap<isize, CachedWindow>,
+    minimized_order: VecDeque<isize>,
     suppressed: HashSet<isize>,
     recent_emit: HashMap<(isize, u8), Instant>,
     thread: Option<JoinHandle<()>>,
@@ -151,11 +156,26 @@ fn state() -> &'static Mutex<State> {
             cfg: AnimConfig::default(),
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
+            minimized: HashMap::new(),
+            minimized_order: VecDeque::new(),
             suppressed: HashSet::new(),
             recent_emit: HashMap::new(),
             thread: None,
         })
     })
+}
+
+/// True while RustyFiles' GPU Window Animations engine owns DWM transitions (so `dock::launch`
+/// must not turn native Windows DWM transitions back on after a restore).
+pub fn is_managing_transitions() -> bool {
+    let s = state().lock();
+    s.cfg.enabled && (s.cfg.minimize != MinimizeStyle::Off || s.cfg.open_close != OpenCloseStyle::Off)
+}
+
+/// True while RustyFiles' GPU Window Animations engine handles Minimize/Restore animations.
+pub fn is_handling_minimize() -> bool {
+    let s = state().lock();
+    s.cfg.enabled && s.cfg.minimize != MinimizeStyle::Off
 }
 
 /// Computes effective duration in milliseconds for `kind`, style, and user `speed_pct`. Pure.
@@ -394,7 +414,9 @@ pub fn capture_window_bgra(raw: isize) -> Option<BgraSurface> {
         let _ = DeleteDC(src_dc);
         let _ = DeleteDC(dst_dc);
         let _ = ReleaseDC(None, screen_dc);
-        out
+        // Fallback: if PrintWindow returns blank on a hardware-protected/DXGI window, grab the
+        // visible screen rect directly so unmaximized or GPU windows never silently skip animation.
+        out.or_else(|| capture_screen_rect_bgra(ext))
     }
 }
 
@@ -511,14 +533,43 @@ fn dock_anchor_for(screen: Screen, edge: u32) -> (i32, i32) {
     }
 }
 
-fn dispatch_job(raw: isize, kind: AnimKind, screen: Screen, win_rect: TileRect, surface: BgraSurface) {
+fn dock_target_and_neck(raw: isize, screen: Screen, edge: u32) -> ((i32, i32), f32) {
+    // Prefer the window's actual live icon rectangle on the Dock (reported by `dock/middle.rs`
+    // into `shellhook::MIN_TARGETS`) so Genie minimizes directly into and restores directly out
+    // of THAT specific app's icon!
+    if raw != 0 {
+        if let Some([l, t, r, b]) = crate::shellhost::shellhook::icon_rect_for(raw, Some(screen.handle)) {
+            let cx = (l + r) / 2;
+            let cy = (t + b) / 2;
+            let icon_span = if edge >= 2 { (b - t) as f32 } else { (r - l) as f32 };
+            let neck = (icon_span * 0.72).clamp(24.0, 56.0);
+            return ((cx, cy), neck);
+        }
+    }
+    (dock_anchor_for(screen, edge), 36.0)
+}
+
+fn dispatch_job(
+    raw: isize,
+    kind: AnimKind,
+    screen: Screen,
+    win_rect: TileRect,
+    surface: BgraSurface,
+    on_almost_done: Option<Box<dyn FnOnce() + Send>>,
+) -> bool {
     let job = {
         let mut s = state().lock();
         if !s.cfg.enabled {
-            return;
+            if let Some(cb) = on_almost_done {
+                cb();
+            }
+            return false;
         }
         if s.cfg.pause_fullscreen && crate::dock::fullscreen::on_monitor(screen.rect) {
-            return;
+            if let Some(cb) = on_almost_done {
+                cb();
+            }
+            return false;
         }
         let style_on = match kind {
             AnimKind::Minimize | AnimKind::Restore => s.cfg.minimize != MinimizeStyle::Off,
@@ -526,12 +577,18 @@ fn dispatch_job(raw: isize, kind: AnimKind, screen: Screen, win_rect: TileRect, 
             AnimKind::WorkspaceLeft | AnimKind::WorkspaceRight => s.cfg.workspace != WorkspaceStyle::Off,
         };
         if !style_on {
-            return;
+            if let Some(cb) = on_almost_done {
+                cb();
+            }
+            return false;
         }
         let now = Instant::now();
         let dedup_key = (raw, kind_tag(kind));
         if raw != 0 && s.recent_emit.get(&dedup_key).is_some_and(|t| now.duration_since(*t) < Duration::from_millis(COOLDOWN_MS)) {
-            return;
+            if let Some(cb) = on_almost_done {
+                cb();
+            }
+            return false;
         }
         if raw != 0 {
             s.recent_emit.insert(dedup_key, now);
@@ -541,21 +598,135 @@ fn dispatch_job(raw: isize, kind: AnimKind, screen: Screen, win_rect: TileRect, 
         }
         let dur = duration_ms_for(kind, s.cfg.open_close, s.cfg.speed_pct);
         let mon_rect = TileRect::new(screen.rect.left, screen.rect.top, screen.rect.right, screen.rect.bottom);
-        let dock_target = dock_anchor_for(screen, s.cfg.dock_edge);
+        let (dock_target, neck_width) = dock_target_and_neck(raw, screen, s.cfg.dock_edge);
         AnimJob {
             kind,
             monitor_rect: mon_rect,
             window_rect: win_rect,
             dock_target,
+            neck_width,
             dock_edge: s.cfg.dock_edge,
             duration_ms: dur,
             minimize_style: s.cfg.minimize,
             open_close_style: s.cfg.open_close,
             workspace_style: s.cfg.workspace,
             surface,
+            on_almost_done,
         }
     };
     winanim_gpu::submit(job);
+    true
+}
+
+fn store_minimized_snapshot(raw: isize, entry: CachedWindow) {
+    let mut s = state().lock();
+    s.minimized.insert(raw, entry);
+    s.minimized_order.retain(|&id| id != raw);
+    s.minimized_order.push_back(raw);
+    while s.minimized_order.len() > MAX_MINIMIZED_WINDOWS {
+        if let Some(old) = s.minimized_order.pop_front() {
+            s.minimized.remove(&old);
+        }
+    }
+}
+
+/// Called synchronously right BEFORE a window minimizes (from `HSHELL_GETMINRECT` and
+/// `dock::launch::minimize`) while the window is still visible on screen (`!IsIconic`).
+/// Captures the exact live rect & pixels for both maximized and unmaximized windows, ensures
+/// Windows' own DWM transition is suppressed, saves the snapshot for Genie Restore, and starts
+/// our GPU minimize shader immediately with zero flicker or overlap.
+pub fn on_before_minimize(raw: isize) {
+    if raw == 0 || is_shell_window(raw) || !is_handling_minimize() {
+        return;
+    }
+    let h = hwnd_of(raw);
+    if !unsafe { IsWindow(Some(h)) }.as_bool()
+        || !unsafe { IsWindowVisible(h) }.as_bool()
+        || unsafe { IsIconic(h) }.as_bool()
+    {
+        return;
+    }
+    let Some(rect) = visual_rect(h) else { return };
+    let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+    if !is_animatable_style(style, ex_style, false, rect) {
+        return;
+    }
+    let Some(screen) = screen_of_rect(rect) else { return };
+
+    // Ensure Windows' built-in DWM minimize animation stays disabled right before minimize runs.
+    if set_dwm_transition_disabled(raw, true) {
+        state().lock().suppressed.insert(raw);
+    }
+
+    let surface = capture_window_bgra(raw).or_else(|| state().lock().cache.get(&raw).map(|c| c.surface.clone()));
+    let Some(surface) = surface else { return };
+
+    let snap = CachedWindow {
+        rect,
+        monitor_handle: screen.handle,
+        surface: surface.clone(),
+        captured_at: Instant::now(),
+    };
+    store_minimized_snapshot(raw, snap.clone());
+    {
+        let mut s = state().lock();
+        s.cache.insert(raw, snap);
+        s.cache_order.retain(|&id| id != raw);
+        s.cache_order.push_back(raw);
+    }
+    dispatch_job(raw, AnimKind::Minimize, screen, rect, surface, None);
+}
+
+/// Plays a smooth Reverse Genie (or configured restore effect) rising out of `raw`'s exact Dock
+/// icon up to its pre-minimize rect, invoking `on_reveal` once the shader reaches ~88% so the
+/// real window appears seamlessly underneath our final frame with zero overlap or blank flash.
+/// Must be called from a background thread (never the UI thread).
+pub fn animate_restore_blocking(raw: isize, on_reveal: impl FnOnce() + Send + 'static) {
+    if raw == 0 || is_shell_window(raw) || !is_handling_minimize() {
+        on_reveal();
+        return;
+    }
+    // Keep DWM transition suppressed so Windows never plays a competing fade/zoom on reveal.
+    if set_dwm_transition_disabled(raw, true) {
+        state().lock().suppressed.insert(raw);
+    }
+    let snap = {
+        let mut s = state().lock();
+        s.minimized.remove(&raw).or_else(|| s.cache.get(&raw).cloned())
+    };
+    let Some(snap) = snap else {
+        on_reveal();
+        return;
+    };
+    let Some(screen) = winmove::screens()
+        .into_iter()
+        .find(|s| s.handle == snap.monitor_handle)
+        .or_else(|| screen_of_rect(snap.rect))
+    else {
+        on_reveal();
+        return;
+    };
+
+    let dur_ms = {
+        let s = state().lock();
+        duration_ms_for(AnimKind::Restore, s.cfg.open_close, s.cfg.speed_pct)
+    };
+    let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+    let dispatched = dispatch_job(
+        raw,
+        AnimKind::Restore,
+        screen,
+        snap.rect,
+        snap.surface,
+        Some(Box::new(move || {
+            on_reveal();
+            let _ = tx.send(());
+        })),
+    );
+    if dispatched {
+        let _ = rx.recv_timeout(Duration::from_millis((dur_ms as u64) + 180));
+    }
 }
 
 /// Captures the real outgoing primary monitor screen right before a Virtual Desktop switch and
@@ -572,7 +743,7 @@ pub fn emit_workspace_switch(going_right: bool) {
     let mon_rect = TileRect::new(screen.rect.left, screen.rect.top, screen.rect.right, screen.rect.bottom);
     let Some(surface) = capture_screen_rect_bgra(mon_rect) else { return };
     let kind = if going_right { AnimKind::WorkspaceRight } else { AnimKind::WorkspaceLeft };
-    dispatch_job(0, kind, screen, mon_rect, surface);
+    dispatch_job(0, kind, screen, mon_rect, surface, None);
 }
 
 /// Plays a live GPU preview of `kind` using the current foreground window (or a styled card).
@@ -581,7 +752,7 @@ pub fn emit_preview(kind: AnimKind) {
     if fg != 0 && !is_shell_window(fg) {
         if let (Some(rect), Some(surface)) = (visual_rect(hwnd_of(fg)), capture_window_bgra(fg)) {
             if let Some(screen) = screen_of_rect(rect) {
-                dispatch_job(0, kind, screen, rect, surface);
+                dispatch_job(0, kind, screen, rect, surface, None);
                 return;
             }
         }
@@ -593,7 +764,7 @@ pub fn emit_preview(kind: AnimKind) {
     let t = screen.work.top + (screen.work.height() - h) / 2;
     let rect = TileRect::from_xywh(l, t, w, h);
     if let Some(surface) = capture_screen_rect_bgra(rect) {
-        dispatch_job(0, kind, screen, rect, surface);
+        dispatch_job(0, kind, screen, rect, surface, None);
     }
 }
 
@@ -606,13 +777,27 @@ fn handle_event_async(event: u32, raw: isize) {
             cache_window(raw);
         }
         EVENT_SYSTEM_MINIMIZESTART => {
+            // Fallback for windows whose minimize bypassed HSHELL_GETMINRECT (deduped via COOLDOWN_MS).
             let cached = state().lock().cache.get(&raw).cloned();
             let h = hwnd_of(raw);
             let rect = cached.as_ref().map(|c| c.rect).or_else(|| visual_rect(h));
             let Some(rect) = rect else { return };
             let Some(screen) = screen_of_rect(rect) else { return };
             let Some(surface) = cached.map(|c| c.surface).or_else(|| capture_window_bgra(raw)) else { return };
-            dispatch_job(raw, AnimKind::Minimize, screen, rect, surface);
+            store_minimized_snapshot(
+                raw,
+                CachedWindow { rect, monitor_handle: screen.handle, surface: surface.clone(), captured_at: Instant::now() },
+            );
+            dispatch_job(raw, AnimKind::Minimize, screen, rect, surface, None);
+        }
+        EVENT_SYSTEM_MINIMIZEEND => {
+            // Clean up saved minimized entry and ensure DWM transition stays suppressed.
+            {
+                let mut s = state().lock();
+                s.minimized.remove(&raw);
+                s.minimized_order.retain(|&id| id != raw);
+            }
+            cache_window(raw);
         }
         EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
             let hide_to_tray = state().lock().cfg.hide_to_tray;
@@ -624,7 +809,10 @@ fn handle_event_async(event: u32, raw: isize) {
                 return;
             }
             if event == EVENT_OBJECT_DESTROY {
-                state().lock().suppressed.remove(&raw);
+                let mut s = state().lock();
+                s.suppressed.remove(&raw);
+                s.minimized.remove(&raw);
+                s.minimized_order.retain(|&id| id != raw);
             }
             let cached = {
                 let mut s = state().lock();
@@ -636,7 +824,7 @@ fn handle_event_async(event: u32, raw: isize) {
             let Some(screen) = winmove::screens().into_iter().find(|s| s.handle == c.monitor_handle).or_else(|| screen_of_rect(c.rect)) else {
                 return;
             };
-            dispatch_job(raw, AnimKind::Close, screen, c.rect, c.surface);
+            dispatch_job(raw, AnimKind::Close, screen, c.rect, c.surface, None);
         }
         _ => {}
     }
@@ -671,13 +859,14 @@ fn start_hook_thread() {
 
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let hooks = [
-            unsafe { SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, None, Some(winevent_proc), 0, 0, flags) },
+            unsafe { SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, None, Some(winevent_proc), 0, 0, flags) },
         ];
 
+        winanim_gpu::warm_up();
         sweep_suppress_all();
         let fg = crate::dock::foreground_root();
         if fg != 0 && !is_shell_window(fg) {
@@ -734,6 +923,8 @@ pub fn sync(cfg: AnimConfig) {
         if !want_run {
             s.cache.clear();
             s.cache_order.clear();
+            s.minimized.clear();
+            s.minimized_order.clear();
         }
     }
     if !want_run {
@@ -751,6 +942,8 @@ pub fn shutdown() {
         s.cfg.enabled = false;
         s.cache.clear();
         s.cache_order.clear();
+        s.minimized.clear();
+        s.minimized_order.clear();
     }
     stop_hook_thread();
     restore_all_transitions();
