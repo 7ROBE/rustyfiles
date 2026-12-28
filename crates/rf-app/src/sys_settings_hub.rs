@@ -3463,6 +3463,22 @@ impl Render for SysSettingsHub {
                         .on_click(cx.listener(|_, _, _, cx| crate::sys_dialogs::open_env_vars(cx)))
                         .child(Icon::new(L::Terminal).size(px(13.)).text_color(p.text_secondary))
                         .child(div().text_xs().text_color(p.text_secondary).child(t!("Ortam Değişkenleri"))),
+                )
+                .child(
+                    h_flex()
+                        .id("hub-open-admin")
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme::RADIUS_SM)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            crate::sys_admin_suite::open_tab(crate::sys_admin_suite::AdminTab::Services, cx);
+                        }))
+                        .child(Icon::new(L::Server).size(px(13.)).text_color(p.text_secondary))
+                        .child(div().text_xs().text_color(p.text_secondary).child(t!("Sistem Yönetimi"))),
                 ),
         );
 

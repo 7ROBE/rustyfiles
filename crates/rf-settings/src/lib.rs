@@ -3032,6 +3032,8 @@ pub struct Settings {
     pub shell_own_drive_dialogs: bool,
     /// Native HyperGlass Windows Settings Hub replacing `ms-settings:` / `Win+I` / Start Settings gear (Milestone 9).
     pub shell_own_sys_settings: bool,
+    /// Native HyperGlass System Administration Suite replacing `services.msc`, `devmgmt.msc`, `diskmgmt.msc`, `eventvwr.msc`, and `taskschd.msc` (Milestone 10).
+    pub shell_own_sys_admin: bool,
     /// `desktop_live_wallpaper` was turned on by itself once, because Wallpaper Engine or Lively was seen running (`shell::cover`), or
     /// that was looked at and the user had it on already. Never again after that: turned off later, it is the user's choice.
     pub live_wallpaper_offered: bool,
@@ -3879,6 +3881,7 @@ impl Default for Settings {
             shell_own_winver: true,
             shell_own_drive_dialogs: true,
             shell_own_sys_settings: true,
+            shell_own_sys_admin: true,
             live_wallpaper_offered: false,
             live_wallpaper_notice_due: false,
             desktop_copy_windows: false,

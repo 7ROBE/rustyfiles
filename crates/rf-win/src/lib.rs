@@ -149,6 +149,7 @@ pub mod shell;
 pub mod shellfolder;
 pub mod disc_mount;
 pub mod drive_tools;
+pub mod sys_admin;
 pub mod sys_settings;
 pub mod sys_settings_b;
 pub mod sys_util;

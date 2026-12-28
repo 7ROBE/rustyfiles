@@ -641,6 +641,11 @@ impl MenuView {
                     self.finish_chosen(cx);
                     return;
                 }
+                // Milestone 10: route MMC admin snap-ins to our HyperGlass System Admin Suite when enabled.
+                if crate::sys_admin_suite::try_handle_mmc(file) {
+                    self.finish_chosen(cx);
+                    return;
+                }
                 // Bare `control.exe` invokes `::{26EE0668-...}` through Folder\shell\open, which
                 // bounces back to rustyfiles in Shell mode instead of opening Control Panel. Use
                 // Explorer's own `opennewwindow` verb directly for the explicit Control Panel row.

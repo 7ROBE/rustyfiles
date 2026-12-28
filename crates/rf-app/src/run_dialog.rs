@@ -588,6 +588,18 @@ mod win {
                     return;
                 }
             }
+            let own_sys_admin = cx.try_global::<Settings>().map_or(true, |s| s.shell_own_sys_admin);
+            if own_sys_admin {
+                if let Some(tab) = crate::sys_admin_suite::AdminTab::from_mmc_command(&lower_cmd) {
+                    let rec = raw.clone();
+                    cx.background_executor().spawn(async move { let _ = record_mru(&rec); }).detach();
+                    cx.defer(move |cx| {
+                        close(false, cx);
+                        crate::sys_admin_suite::open_tab(tab, cx);
+                    });
+                    return;
+                }
+            }
 
             let shell_mode = crate::shell::live::current() == Some(ShellMode::Shell);
             let cmd_for_run = raw.clone();

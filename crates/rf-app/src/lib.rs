@@ -50,6 +50,8 @@ pub mod sys_dialogs;
 #[cfg(windows)]
 pub mod sys_settings_hub;
 #[cfg(windows)]
+pub mod sys_admin_suite;
+#[cfg(windows)]
 pub mod tiling;
 mod convert_documents;
 mod aliases;
@@ -1830,7 +1832,8 @@ pub fn main() {
     let winver_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::WINVER_ARG);
     let env_vars_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::ENV_VARS_ARG);
     let sys_settings_arg = sys_settings_hub::parse_launch_arg(std::env::args().nth(1).as_deref());
-    let m8_standalone = power_dialog_arg || open_with_arg.is_some() || format_drive_arg.is_some() || map_drive_arg || winver_arg || env_vars_arg || sys_settings_arg.is_some();
+    let sys_admin_arg = sys_admin_suite::parse_launch_arg(std::env::args().nth(1).as_deref());
+    let m8_standalone = power_dialog_arg || open_with_arg.is_some() || format_drive_arg.is_some() || map_drive_arg || winver_arg || env_vars_arg || sys_settings_arg.is_some() || sys_admin_arg.is_some();
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
     let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
@@ -2130,6 +2133,7 @@ pub fn main() {
         _ if winver_arg => sys_dialogs::WINVER_ARG.to_string(),
         _ if env_vars_arg => sys_dialogs::ENV_VARS_ARG.to_string(),
         _ if sys_settings_arg.is_some() => format!("{}{}", sys_settings_hub::PAGE_ARG_PREFIX, sys_settings_arg.unwrap_or(sys_settings_hub::SettingsPage::Display).slug()),
+        _ if sys_admin_arg.is_some() => format!("{}{}", sys_admin_suite::PAGE_ARG_PREFIX, sys_admin_arg.unwrap_or(sys_admin_suite::AdminTab::Services).slug()),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
         _ if no_window || background_start => search_pipe::START_MSG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
@@ -2431,6 +2435,11 @@ pub fn main() {
             None if sys_settings_arg.is_some() => {
                 if let Some(page) = sys_settings_arg {
                     sys_settings_hub::open_page(page, cx);
+                }
+            }
+            None if sys_admin_arg.is_some() => {
+                if let Some(tab) = sys_admin_arg {
+                    sys_admin_suite::open_tab(tab, cx);
                 }
             }
             // started by the dock for its file search: no window, no tray icon; it ends by itself when nobody searches for a while
