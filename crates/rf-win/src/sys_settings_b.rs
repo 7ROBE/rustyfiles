@@ -844,16 +844,34 @@ pub fn read_network_snapshot() -> NetworkSnapshot {
     }
 }
 
+fn sanitize_cmd_token(s: &str) -> anyhow::Result<String> {
+    let cleaned = s.trim();
+    anyhow::ensure!(
+        !cleaned.is_empty()
+            && !cleaned.chars().any(|c| matches!(c, '"' | '&' | '|' | ';' | '<' | '>' | '^' | '%' | '`' | '\r' | '\n')),
+        "Unsafe characters in argument"
+    );
+    Ok(cleaned.to_string())
+}
+
+/// Validates a plain IPv4 address string (`a.b.c.d`) for safe `netsh` invocation. Pure.
+pub fn validate_ipv4_addr(s: &str) -> anyhow::Result<String> {
+    let ip: std::net::Ipv4Addr = s.trim().parse().context("Invalid IPv4 address")?;
+    Ok(ip.to_string())
+}
+
 /// Sets IPv4 DNS for an adapter to DHCP (`primary = None`) or static primary (+ optional secondary).
 /// Elevates via `runas` when current process lacks administrator privileges.
 pub fn set_adapter_dns(adapter_name: &str, primary: Option<&str>, secondary: Option<&str>) -> anyhow::Result<()> {
-    let safe_name = adapter_name.replace('"', "");
+    let safe_name = sanitize_cmd_token(adapter_name).context("Invalid adapter name")?;
     let script = match primary {
         None => format!("netsh interface ipv4 set dnsservers name=\"{safe_name}\" source=dhcp"),
         Some(p1) => {
-            let mut s = format!("netsh interface ipv4 set dnsservers name=\"{safe_name}\" static {p1} primary validate=no");
+            let ip1 = validate_ipv4_addr(p1).context("Invalid primary DNS IPv4")?;
+            let mut s = format!("netsh interface ipv4 set dnsservers name=\"{safe_name}\" static {ip1} primary validate=no");
             if let Some(p2) = secondary.filter(|x| !x.trim().is_empty()) {
-                s.push_str(&format!(" && netsh interface ipv4 add dnsservers name=\"{safe_name}\" {p2} index=2 validate=no"));
+                let ip2 = validate_ipv4_addr(p2).context("Invalid secondary DNS IPv4")?;
+                s.push_str(&format!(" && netsh interface ipv4 add dnsservers name=\"{safe_name}\" {ip2} index=2 validate=no"));
             }
             s
         }
@@ -1040,12 +1058,13 @@ fn resolve_current_default_app(ext: &str) -> String {
 
 /// Switches the Windows Time Zone via `tzutil.exe /s "<id>"` (elevates if needed).
 pub fn set_time_zone(tz_id: &str) -> anyhow::Result<()> {
-    let (ok, out) = run_hidden_output("tzutil.exe", &["/s", tz_id])?;
+    let safe_tz = sanitize_cmd_token(tz_id).context("Invalid time zone ID")?;
+    let (ok, out) = run_hidden_output("tzutil.exe", &["/s", &safe_tz])?;
     if ok {
         broadcast_setting_change("intl");
         return Ok(());
     }
-    let args = format!("/s \"{tz_id}\"");
+    let args = format!("/s \"{safe_tz}\"");
     let rc = unsafe {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -1126,6 +1145,16 @@ mod tests {
 
         let pbk = "[Work VPN]\nEncoding=1\n[Home WireGuard]\nType=2\n[work vpn]\n";
         assert_eq!(parse_rasphone_profiles(pbk), vec!["Work VPN", "Home WireGuard"]);
+    }
+
+    #[test]
+    fn sanitize_and_ipv4_validators_reject_command_injection() {
+        assert_eq!(validate_ipv4_addr("1.1.1.1").unwrap(), "1.1.1.1");
+        assert!(validate_ipv4_addr("1.1.1.1 & calc.exe").is_err());
+        assert!(validate_ipv4_addr("not-an-ip").is_err());
+        assert!(sanitize_cmd_token("Ethernet & whoami").is_err());
+        assert!(sanitize_cmd_token("Ethernet | echo").is_err());
+        assert_eq!(sanitize_cmd_token("Wi-Fi").unwrap(), "Wi-Fi");
     }
 
     #[test]

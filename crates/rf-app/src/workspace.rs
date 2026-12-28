@@ -2866,8 +2866,8 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         crate::sys_settings_hub::open_page(page, cx);
         return RouteStep::Done(true);
     }
-    if let Some(tab) = crate::sys_admin_suite::parse_launch_arg(Some(msg.trim())) {
-        crate::sys_admin_suite::open_tab(tab, cx);
+    if let Some((tab, prefer_devices)) = crate::sys_admin_suite::parse_launch_arg_target(Some(msg.trim())) {
+        crate::sys_admin_suite::open_tab_ex(tab, prefer_devices, cx);
         return RouteStep::Done(true);
     }
     // a download the browser handed to HyperDownload: a card of the Status Center

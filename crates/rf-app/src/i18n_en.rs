@@ -4979,7 +4979,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Bu bilgisayar'da sürücüleri gruplara ayır", "Group drives by type on This PC"),
     ("Bu bilgisayar'da sürücüleri liste olarak göster", "Show drives as a list on This PC"),
     ("HyperGlass Windows Ayarlar Merkezi (Win+I)", "HyperGlass Windows Settings Hub (Win+I)"),
-    ("Win+I, Başlat ayarlar düğmesi, Win+X ve Denetim Merkezi bağlantılarında Microsoft Ayarlar yerine yerel HyperGlass Windows Ayarlar Merkezi'ni açar.", "Opens the native HyperGlass Windows Settings Hub instead of Microsoft Settings for Win+I, Start Settings gear, Win+X, and Control Centre links."),
+    ("Win+I, Başlat düğmesi, Win+X ve Denetim Merkezi bağlantılarında Microsoft yerine yerel HyperGlass Windows Ayarlar Merkezi'ni açar.", "Opens the native HyperGlass Windows Settings Hub instead of Microsoft Settings for Win+I, Start Settings gear, Win+X, and Control Centre links."),
     ("Ağ ve İnternet", "Network & Internet"),
     ("Aktif monitörünüz aşağıda gösterilmektedir.", "Your active monitor is shown below."),
     ("Aktif ses cihazı bulunamadı.", "No active audio devices found."),
@@ -5182,6 +5182,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Yalnızca sorunlu / devre dışı", "Problems / disabled only"),
     ("Yürütülebilir yol", "Binary path"),
     ("Zamanlanmış Görevler", "Scheduled Tasks"),
+    ("Devam ettir", "Resume"),
 ];
 
 

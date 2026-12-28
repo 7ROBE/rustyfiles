@@ -1143,7 +1143,7 @@ impl SysSettingsHub {
 
     // ------------------------------------------------------------------ Page 1: Display
 
-    fn render_display_page(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_display_page(&self, viewport_w: Pixels, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut content = v_flex().gap_3();
 
         // 15-second Keep Changes / Revert safety banner
@@ -1185,8 +1185,8 @@ impl SysSettingsHub {
             );
         }
 
-        // Interactive Multi-Monitor Arrangement Canvas
-        let canvas_w = 640.0_f32;
+        // Interactive Multi-Monitor Arrangement Canvas (adapts dynamically to window width)
+        let canvas_w = (f32::from(viewport_w) - 250.0 - 76.0).clamp(440.0, 1200.0);
         let canvas_h = 190.0_f32;
         let rects: Vec<(usize, String, i32, i32, i32, i32, bool)> = self
             .displays
@@ -3484,8 +3484,9 @@ impl Render for SysSettingsHub {
 
         // Right page content
         let win_uri = self.page.windows_uri();
+        let vp_w = window.viewport_size().width;
         let page_body: AnyElement = match self.page {
-            SettingsPage::Display => self.render_display_page(&p, cx),
+            SettingsPage::Display => self.render_display_page(vp_w, &p, cx),
             SettingsPage::Sound => self.render_sound_page(&p, cx),
             SettingsPage::Power => self.render_power_page(&p, cx),
             SettingsPage::Personalization => self.render_personalization_page(&p, cx),

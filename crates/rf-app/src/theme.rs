@@ -286,8 +286,16 @@ impl Palette {
     }
 
     pub fn dialog_colored_button(&self, background: Hsla, pressed: bool) -> Hsla {
-        let tint = Hsla { h: 0., s: 0., l: if self.accent_text.l > 0.5 { 0. } else { 1. }, a: if pressed { 0.42 } else { 0.28 } };
         let base: Rgba = background.into();
+        let light_tint = self.accent_text.l <= 0.5;
+        // Scale blend alpha up when a very bright light-theme/grey accent (e.g. #D8D8D8) is
+        // already close to white, so hover/pressed states stay visibly distinct while still
+        // moving strictly away from `accent_text` (preserving or increasing text contrast).
+        let headroom = if light_tint { 1.0 - base.r.min(base.g).min(base.b) } else { base.r.max(base.g).max(base.b) };
+        let min_step = if pressed { 0.11 } else { 0.065 };
+        let base_alpha = if pressed { 0.42 } else { 0.28 };
+        let a = if headroom > 0.01 { (min_step / headroom).max(base_alpha).min(0.85) } else { base_alpha };
+        let tint = Hsla { h: 0., s: 0., l: if light_tint { 1. } else { 0. }, a };
         base.blend(tint.into()).into()
     }
 

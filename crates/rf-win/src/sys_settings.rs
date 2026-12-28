@@ -852,16 +852,13 @@ pub fn set_mixer_app_mute(device_id: &str, app_name: &str, muted: bool) {
             continue;
         }
         let Ok(c2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
-        let is_sys = unsafe { c2.IsSystemSoundsSession() }.is_ok();
+        let is_sys = unsafe { c2.IsSystemSoundsSession() } == windows::Win32::Foundation::S_OK;
         let pid = unsafe { c2.GetProcessId().unwrap_or(0) };
         let name = if is_sys {
             String::new()
         } else {
             let exe = crate::tasklist::process_exe_path(pid);
-            exe.as_deref()
-                .and_then(|p| p.file_stem())
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("PID {pid}"))
+            crate::appvolume::mixer_name(exe.as_deref(), pid)
         };
         if name.eq_ignore_ascii_case(app_name) {
             if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {

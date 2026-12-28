@@ -69,16 +69,29 @@ impl AdminTab {
     }
 
     /// Maps MMC snap-in names (`services.msc`, `devmgmt.msc`, `diskmgmt.msc`, `eventvwr.msc`,
-    /// `taskschd.msc`, `compmgmt.msc`) to their native HyperGlass Admin Suite tab.
-    pub fn from_mmc_command(cmd: &str) -> Option<Self> {
+    /// `taskschd.msc`, `compmgmt.msc`) to `(tab, initial_hardware_sub_is_devices)`.
+    pub fn from_mmc_command_target(cmd: &str) -> Option<(Self, bool)> {
         let lower = cmd.trim().to_ascii_lowercase();
         let clean = lower.strip_suffix(".msc").unwrap_or(&lower);
         match clean {
-            "services" | "compmgmt" => Some(Self::Services),
-            "taskschd" => Some(Self::StartupTasks),
-            "devmgmt" | "diskmgmt" => Some(Self::DisksDevices),
-            "eventvwr" => Some(Self::Events),
+            "services" | "compmgmt" => Some((Self::Services, false)),
+            "taskschd" => Some((Self::StartupTasks, false)),
+            "diskmgmt" => Some((Self::DisksDevices, false)),
+            "devmgmt" => Some((Self::DisksDevices, true)),
+            "eventvwr" => Some((Self::Events, false)),
             _ => None,
+        }
+    }
+
+    pub fn from_mmc_command(cmd: &str) -> Option<Self> {
+        Self::from_mmc_command_target(cmd).map(|(t, _)| t)
+    }
+
+    pub fn slug_for_mmc(cmd: &str) -> Option<&'static str> {
+        match Self::from_mmc_command_target(cmd)? {
+            (Self::DisksDevices, true) => Some("devices"),
+            (Self::DisksDevices, false) => Some("disks"),
+            (tab, _) => Some(tab.slug()),
         }
     }
 
@@ -119,27 +132,41 @@ impl AdminTab {
     }
 }
 
-/// Parses `--sys-admin` or `--sys-admin=<tab>` from argv[1].
-pub fn parse_launch_arg(arg: Option<&str>) -> Option<AdminTab> {
+/// Parses `--sys-admin` or `--sys-admin=<tab>` from argv[1], also preserving whether
+/// `devmgmt`/`devices` was explicitly requested over `diskmgmt`/`disks`.
+pub fn parse_launch_arg_target(arg: Option<&str>) -> Option<(AdminTab, bool)> {
     let a = arg?;
     if a == LAUNCH_ARG {
-        return Some(AdminTab::Services);
+        return Some((AdminTab::Services, false));
     }
-    a.strip_prefix(PAGE_ARG_PREFIX).map(AdminTab::from_slug)
+    let slug = a.strip_prefix(PAGE_ARG_PREFIX)?;
+    let lower = slug.trim().to_ascii_lowercase();
+    let prefer_devices = matches!(lower.as_str(), "devices" | "devmgmt");
+    Some((AdminTab::from_slug(&lower), prefer_devices))
+}
+
+/// Parses `--sys-admin` or `--sys-admin=<tab>` from argv[1].
+pub fn parse_launch_arg(arg: Option<&str>) -> Option<AdminTab> {
+    parse_launch_arg_target(arg).map(|(t, _)| t)
 }
 
 pub fn enabled_in_settings() -> bool {
     crate::settings::Settings::load_raw().shell_own_sys_admin
 }
 
-/// Spawns standalone `--sys-admin=<tab>` (or forwards via single-instance IPC).
-pub fn spawn_for_tab(tab: AdminTab) -> bool {
+/// Spawns standalone `--sys-admin=<slug>` (or forwards via single-instance IPC).
+pub fn spawn_for_slug(slug: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     rf_win::look::win::allow_any_foreground();
     std::process::Command::new(exe)
-        .arg(format!("{PAGE_ARG_PREFIX}{}", tab.slug()))
+        .arg(format!("{PAGE_ARG_PREFIX}{slug}"))
         .spawn()
         .is_ok()
+}
+
+/// Spawns standalone `--sys-admin=<tab>` (or forwards via single-instance IPC).
+pub fn spawn_for_tab(tab: AdminTab) -> bool {
+    spawn_for_slug(tab.slug())
 }
 
 /// Intercepts MMC snap-in launches (`services.msc`, `devmgmt.msc`, `diskmgmt.msc`, `eventvwr.msc`,
@@ -148,10 +175,10 @@ pub fn try_handle_mmc(cmd: &str) -> bool {
     if !enabled_in_settings() {
         return false;
     }
-    let Some(tab) = AdminTab::from_mmc_command(cmd) else {
+    let Some(slug) = AdminTab::slug_for_mmc(cmd) else {
         return false;
     };
-    spawn_for_tab(tab)
+    spawn_for_slug(slug)
 }
 
 // ============================================================================ Window lifecycle
@@ -169,6 +196,10 @@ pub fn close(cx: &mut App) {
 }
 
 pub fn open_tab(tab: AdminTab, cx: &mut App) {
+    open_tab_ex(tab, false, cx);
+}
+
+pub fn open_tab_ex(tab: AdminTab, prefer_devices: bool, cx: &mut App) {
     if let Some(active) = cx.try_global::<ActiveAdminSuite>() {
         let win = active.window;
         let view = active.view.clone();
@@ -179,7 +210,12 @@ pub fn open_tab(tab: AdminTab, cx: &mut App) {
                     rf_win::window::bring_to_front(hwnd);
                 }
                 window.activate_window();
-                view.update(cx, |v, cx| v.select_tab(tab, cx));
+                view.update(cx, |v, cx| {
+                    if tab == AdminTab::DisksDevices {
+                        v.hw_sub = if prefer_devices { HardwareSubTab::Devices } else { HardwareSubTab::Disks };
+                    }
+                    v.select_tab(tab, cx);
+                });
             })
             .is_ok();
         if navigated {
@@ -209,7 +245,7 @@ pub fn open_tab(tab: AdminTab, cx: &mut App) {
             crate::glass::keep_out_of_capture(hwnd);
             rf_win::window::bring_to_front(hwnd);
         }
-        let ent = cx.new(|cx| SysAdminSuite::new(tab, window, cx));
+        let ent = cx.new(|cx| SysAdminSuite::new(tab, prefer_devices, window, cx));
         view_handle = Some(ent.clone());
         ent
     }) {
@@ -287,7 +323,7 @@ struct SysAdminSuite {
 }
 
 impl SysAdminSuite {
-    fn new(tab: AdminTab, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(tab: AdminTab, prefer_devices: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Ara veya filtrele…")));
         let sub = cx.subscribe(&search_input, |this, state, ev: &InputEvent, cx| {
@@ -319,7 +355,7 @@ impl SysAdminSuite {
             startup_sub: StartupSubTab::StartupApps,
             hide_ms_tasks: true,
             hw: HardwareAndDisksSnapshot::default(),
-            hw_sub: HardwareSubTab::Disks,
+            hw_sub: if prefer_devices { HardwareSubTab::Devices } else { HardwareSubTab::Disks },
             only_problem_devices: false,
             event_channel: EventChannel::System,
             event_only_errors: false,
@@ -606,8 +642,12 @@ impl SysAdminSuite {
             let svc_start = svc.name.clone();
             let svc_stop = svc.name.clone();
             let svc_restart = svc.name.clone();
+            let svc_pause = svc.name.clone();
+            let svc_continue = svc.name.clone();
             let is_running = svc.state == ServiceState::Running;
             let is_stopped = svc.state == ServiceState::Stopped;
+            let is_paused = svc.state == ServiceState::Paused;
+            let can_pause = svc.can_pause;
 
             let mut card = v_flex()
                 .p_3()
@@ -666,8 +706,20 @@ impl SysAdminSuite {
                                             .on_click(cx.listener(move |this, _, _, cx| this.run_service_action(svc_start.clone(), ServiceAction::Start, cx))),
                                     )
                                 })
-                                .when(is_running, |r| {
+                                .when(is_paused, |r| {
                                     r.child(
+                                        self.pill_button(ElementId::Name(format!("svc-cnt-{i}").into()), t!("Devam ettir"), true, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| this.run_service_action(svc_continue.clone(), ServiceAction::Continue, cx))),
+                                    )
+                                })
+                                .when(is_running, |r| {
+                                    r.when(can_pause, |r2| {
+                                        r2.child(
+                                            self.pill_button(ElementId::Name(format!("svc-pau-{i}").into()), t!("Duraklat"), false, p)
+                                                .on_click(cx.listener(move |this, _, _, cx| this.run_service_action(svc_pause.clone(), ServiceAction::Pause, cx))),
+                                        )
+                                    })
+                                    .child(
                                         self.pill_button(ElementId::Name(format!("svc-rst-{i}").into()), t!("Yeniden başlat"), false, p)
                                             .on_click(cx.listener(move |this, _, _, cx| this.run_service_action(svc_restart.clone(), ServiceAction::Restart, cx))),
                                     )
@@ -1419,7 +1471,11 @@ impl Render for SysAdminSuite {
                 ),
         );
 
-        let mmc_cmd = self.tab.mmc_fallback();
+        let mmc_cmd = match self.tab {
+            AdminTab::DisksDevices if self.hw_sub == HardwareSubTab::Disks => "diskmgmt.msc",
+            AdminTab::DisksDevices => "devmgmt.msc",
+            other => other.mmc_fallback(),
+        };
         let body: AnyElement = match self.tab {
             AdminTab::Services => self.render_services_tab(&p, cx),
             AdminTab::StartupTasks => self.render_startup_tab(&p, cx),
@@ -1575,6 +1631,8 @@ mod tests {
         assert_eq!(AdminTab::from_mmc_command("taskschd.msc"), Some(AdminTab::StartupTasks));
         assert_eq!(AdminTab::from_mmc_command("devmgmt.msc"), Some(AdminTab::DisksDevices));
         assert_eq!(AdminTab::from_mmc_command("diskmgmt.msc"), Some(AdminTab::DisksDevices));
+        assert_eq!(AdminTab::from_mmc_command_target("devmgmt.msc"), Some((AdminTab::DisksDevices, true)));
+        assert_eq!(AdminTab::from_mmc_command_target("diskmgmt.msc"), Some((AdminTab::DisksDevices, false)));
         assert_eq!(AdminTab::from_mmc_command("eventvwr.msc"), Some(AdminTab::Events));
         assert_eq!(AdminTab::from_mmc_command("notepad.exe"), None);
     }

@@ -666,7 +666,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("short_shortcut_names", Some(FilesCopy), Top),
     p("fast_file_ops", Some(FilesCopy), Top),
     p("fileops_native_engine", Some(FilesCopy), Child),
-    p("fileops_elevate_reuse_session", Some(WindowsExplorer), Child),
+    p("fileops_elevate_reuse_session", Some(Permissions), Child),
     p("copy_disk_kinds", Some(FilesCopy), Child),
     p("wsl_drop_zone", Some(FilesCopy), Child),
     p("copy_verify", Some(FilesCopy), Child),

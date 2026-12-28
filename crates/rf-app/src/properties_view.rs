@@ -1554,10 +1554,16 @@ impl PropsView {
         .detach();
     }
 
-    /// Windows' "Open with" chooser for the type; the new default shows when it closes.
+    /// Windows' "Open with" chooser for the type; uses RustyFiles' HyperGlass Open With picker
+    /// when `Settings::shell_own_open_with` is enabled, or falls back to Windows' `OpenWith.exe`.
     #[cfg(not(target_os = "linux"))]
     fn change_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.single().map(Path::to_path_buf) else { return };
+        #[cfg(windows)]
+        if cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_own_open_with) {
+            crate::open_with_dialog::open(p, cx);
+            return;
+        }
         let owner = Self::hwnd(window);
         let (tx, rx) = futures::channel::oneshot::channel();
         rf_win::sta::run(move |_| {

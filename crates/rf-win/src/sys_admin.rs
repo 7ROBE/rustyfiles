@@ -64,6 +64,34 @@ fn run_hidden_output(program: &str, args: &[&str]) -> anyhow::Result<(bool, Stri
     Ok((out.status.success(), text))
 }
 
+fn resolve_indirect_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('@') {
+        return trimmed.to_string();
+    }
+    use windows::Win32::UI::Shell::SHLoadIndirectString;
+    let src = wide(trimmed);
+    let mut buf = [0u16; 512];
+    if unsafe { SHLoadIndirectString(PCWSTR(src.as_ptr()), &mut buf, None) }.is_ok() {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let resolved = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if !resolved.is_empty() {
+            return resolved;
+        }
+    }
+    String::new()
+}
+
+fn sanitize_cmd_token(s: &str) -> anyhow::Result<String> {
+    let cleaned = s.trim();
+    anyhow::ensure!(
+        !cleaned.is_empty()
+            && !cleaned.chars().any(|c| matches!(c, '"' | '&' | '|' | ';' | '<' | '>' | '^' | '%' | '`' | '\r' | '\n')),
+        "Unsafe characters in system command token"
+    );
+    Ok(cleaned.to_string())
+}
+
 fn run_elevated_cmd(cmd_line: &str) -> anyhow::Result<()> {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -210,8 +238,7 @@ fn read_service_registry_meta(name: &str) -> (ServiceStartType, String, String, 
     };
     let binary_path = k.get_string("ImagePath").unwrap_or_default().trim().to_string();
     let raw_desc = k.get_string("Description").unwrap_or_default();
-    // Skip indirect resource strings like `@%SystemRoot%\system32\...,-100`
-    let description = if raw_desc.starts_with('@') { String::new() } else { raw_desc.trim().to_string() };
+    let description = resolve_indirect_string(&raw_desc);
     let dependencies = k
         .get_multi_string("DependOnService")
         .unwrap_or_default()
@@ -308,7 +335,7 @@ pub fn list_services() -> Vec<ServiceEntry> {
 
 /// Runs Start / Stop / Restart / Pause / Continue on a Windows Service (auto-elevating via UAC if needed).
 pub fn control_service(name: &str, action: ServiceAction) -> anyhow::Result<()> {
-    let safe = name.replace('"', "");
+    let safe = sanitize_cmd_token(name).context("Invalid service name")?;
     let cmd = match action {
         ServiceAction::Start => format!("sc.exe start \"{safe}\""),
         ServiceAction::Stop => format!("sc.exe stop \"{safe}\""),
@@ -328,7 +355,7 @@ pub fn control_service(name: &str, action: ServiceAction) -> anyhow::Result<()> 
 
 /// Changes a Windows Service startup type (`Automatic` / `Delayed` / `Manual` / `Disabled`), elevating if needed.
 pub fn set_service_start_type(name: &str, start: ServiceStartType) -> anyhow::Result<()> {
-    let safe = name.replace('"', "");
+    let safe = sanitize_cmd_token(name).context("Invalid service name")?;
     let arg = start.sc_config_arg();
     let cmd = format!("sc.exe config \"{safe}\" start= {arg}");
     let (ok, out) = run_hidden_output("cmd.exe", &["/C", &cmd])?;
@@ -498,14 +525,14 @@ pub fn set_startup_item_enabled(item: &StartupItem, enabled: bool) -> anyhow::Re
         }
     }
     let hex: String = blob.iter().map(|b| format!("{b:02X}")).collect();
-    let safe_name = item.name.replace('"', "");
+    let safe_name = sanitize_cmd_token(&item.name).context("Invalid startup entry name")?;
     let cmd = format!(r#"reg.exe add "HKLM\{path}" /v "{safe_name}" /t REG_BINARY /d {hex} /f"#);
     run_elevated_cmd(&cmd)
 }
 
 /// Enables, disables, or runs a Windows Scheduled Task via `schtasks.exe` (auto-elevating if needed).
 pub fn control_scheduled_task(task_path: &str, mode: &str) -> anyhow::Result<()> {
-    let safe = task_path.replace('"', "");
+    let safe = sanitize_cmd_token(task_path).context("Invalid scheduled task path")?;
     let args: Vec<&str> = match mode {
         "run" => vec!["/Run", "/TN", &safe],
         "enable" => vec!["/Change", "/TN", &safe, "/ENABLE"],

@@ -590,12 +590,12 @@ mod win {
             }
             let own_sys_admin = cx.try_global::<Settings>().map_or(true, |s| s.shell_own_sys_admin);
             if own_sys_admin {
-                if let Some(tab) = crate::sys_admin_suite::AdminTab::from_mmc_command(&lower_cmd) {
+                if let Some((tab, prefer_devices)) = crate::sys_admin_suite::AdminTab::from_mmc_command_target(&lower_cmd) {
                     let rec = raw.clone();
                     cx.background_executor().spawn(async move { let _ = record_mru(&rec); }).detach();
                     cx.defer(move |cx| {
                         close(false, cx);
-                        crate::sys_admin_suite::open_tab(tab, cx);
+                        crate::sys_admin_suite::open_tab_ex(tab, prefer_devices, cx);
                     });
                     return;
                 }

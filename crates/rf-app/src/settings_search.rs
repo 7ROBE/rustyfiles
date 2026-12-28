@@ -592,7 +592,7 @@ const PHRASES: &[(&str, &[&str], &str)] = &[
     ("Windows başladığında rustyfiles'ı aç", &["stop opening", "opens when windows starts", "starts with windows"], "“Windows başladığında rustyfiles'ı aç” ayarını kapatın."),
     ("Hareketli duvar kâğıtlarıyla çalış (Wallpaper Engine, Lively)", &["wallpaper engine not working", "duplicate desktop icons", "black desktop"], ""),
     ("Windows tuşu rustyfiles Başlat'ını açsın", &["two start menus", "windows start menu opens"], ""),
-    ("Alt+Tab rustyfiles'ın pencere değiştiricisini açsın", &["disable alt tab", "alt tab small", "turn off rustyfiles alt tab"], "Kapalıyken Windows'un kendi Alt+Tab'ı gelir; Dock çalışmaya devam eder."),
+    ("Alt+Tab rustyfiles'ın pencere değiştiricisini açsın", &["disable alt tab", "alt tab small", "turn off rustyfiles alt tab", "alt tab"], "Kapalıyken Windows'un kendi Alt+Tab'ı gelir; Dock çalışmaya devam eder."),
     ("HyperIsland: ses, medya ve aygıtlar için açılan ada (deneysel)", &["media pop up", "volume pop up", "media popup"], ""),
     ("Tüm tepsi simgeleri adada (^ paneli olmadan)", &["tray icons hidden", "icons in ^", "not hidden in the ^"], ""),
     ("Güncelleme kanalı", &["stayed on the beta", "switching to stable"], "Kararlı'ya dönünce, bir sonraki kararlı sürüm çıkana kadar şimdiki kanalın güncellemeleri gelmeye devam eder."),

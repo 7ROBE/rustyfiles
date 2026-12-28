@@ -1771,7 +1771,7 @@ fn tray_rows() -> Vec<Entry> {
             dock,
             L::Settings,
             t!("HyperGlass Windows Ayarlar Merkezi (Win+I)"),
-            Some(t!("Win+I, Başlat ayarlar düğmesi, Win+X ve Denetim Merkezi bağlantılarında Microsoft Ayarlar yerine yerel HyperGlass Windows Ayarlar Merkezi'ni açar.")),
+            Some(t!("Win+I, Başlat düğmesi, Win+X ve Denetim Merkezi bağlantılarında Microsoft yerine yerel HyperGlass Windows Ayarlar Merkezi'ni açar.")),
             Control::Switch(|s| s.shell_own_sys_settings, |s, v| s.shell_own_sys_settings = v),
         ),
         e(

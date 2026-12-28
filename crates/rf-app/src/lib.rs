@@ -1832,7 +1832,7 @@ pub fn main() {
     let winver_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::WINVER_ARG);
     let env_vars_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::ENV_VARS_ARG);
     let sys_settings_arg = sys_settings_hub::parse_launch_arg(std::env::args().nth(1).as_deref());
-    let sys_admin_arg = sys_admin_suite::parse_launch_arg(std::env::args().nth(1).as_deref());
+    let sys_admin_arg = sys_admin_suite::parse_launch_arg_target(std::env::args().nth(1).as_deref());
     let m8_standalone = power_dialog_arg || open_with_arg.is_some() || format_drive_arg.is_some() || map_drive_arg || winver_arg || env_vars_arg || sys_settings_arg.is_some() || sys_admin_arg.is_some();
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
     let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
@@ -2133,7 +2133,11 @@ pub fn main() {
         _ if winver_arg => sys_dialogs::WINVER_ARG.to_string(),
         _ if env_vars_arg => sys_dialogs::ENV_VARS_ARG.to_string(),
         _ if sys_settings_arg.is_some() => format!("{}{}", sys_settings_hub::PAGE_ARG_PREFIX, sys_settings_arg.unwrap_or(sys_settings_hub::SettingsPage::Display).slug()),
-        _ if sys_admin_arg.is_some() => format!("{}{}", sys_admin_suite::PAGE_ARG_PREFIX, sys_admin_arg.unwrap_or(sys_admin_suite::AdminTab::Services).slug()),
+        _ if sys_admin_arg.is_some() => {
+            let (tab, prefer_devices) = sys_admin_arg.unwrap_or((sys_admin_suite::AdminTab::Services, false));
+            let slug = if tab == sys_admin_suite::AdminTab::DisksDevices && prefer_devices { "devices" } else { tab.slug() };
+            format!("{}{slug}", sys_admin_suite::PAGE_ARG_PREFIX)
+        }
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
         _ if no_window || background_start => search_pipe::START_MSG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
@@ -2438,8 +2442,8 @@ pub fn main() {
                 }
             }
             None if sys_admin_arg.is_some() => {
-                if let Some(tab) = sys_admin_arg {
-                    sys_admin_suite::open_tab(tab, cx);
+                if let Some((tab, prefer_devices)) = sys_admin_arg {
+                    sys_admin_suite::open_tab_ex(tab, prefer_devices, cx);
                 }
             }
             // started by the dock for its file search: no window, no tray icon; it ends by itself when nobody searches for a while
@@ -2498,7 +2502,7 @@ pub fn main() {
             activate_main_services(cx);
         }
         // Test copies (`multi == true`) explicitly asking for the state pipe still get it when not a picker / quick search.
-        if !promotable_primary && pick.is_none() && !quick_search && !run_dialog && !display_flyout && !cast_flyout && !toast_preview && std::env::var_os("RUSTYFILES_STATE_API").is_some() {
+        if !promotable_primary && pick.is_none() && !quick_search && !run_dialog && !display_flyout && !cast_flyout && !toast_preview && !m8_standalone && std::env::var_os("RUSTYFILES_STATE_API").is_some() {
             let on = cx.global::<settings::Settings>().state_api;
             state_api::apply(on, cx);
         }
@@ -2512,7 +2516,7 @@ pub fn main() {
         // The add-ons move out of rustyfiles' own folder, where an update ended them (see `addons::root`); HyperDownload's browser
         // registration then names its new place. Otherwise that registration is written again only when an older rustyfiles
         // wrote it without an extension id this one knows.
-        if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview {
+        if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview && !m8_standalone {
             let _ = std::thread::Builder::new().name("hd-host".into()).spawn(|| {
                 if addons::move_out_of_the_app_folder().iter().any(|id| id == hyperdownload::ID) {
                     hyperdownload::register_host();
@@ -2526,7 +2530,7 @@ pub fn main() {
             });
         }
         // DirectLook ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
-        if cx.global::<settings::Settings>().directlook_enabled && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview && !elevated_one_shot {
+        if cx.global::<settings::Settings>().directlook_enabled && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview && !elevated_one_shot && !m8_standalone {
             look::ipc::send(look::ipc::Msg::Wake, true);
         }
         // "Safely remove" / eject: let go of a drive when Windows asks (see rf_win::removal)
