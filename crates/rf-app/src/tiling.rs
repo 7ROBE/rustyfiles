@@ -130,8 +130,8 @@ fn open_snap_layouts_inner(
     let cur_mode = rf_win::tiling::mode_for_monitor(mon_handle);
     let snap_assist_on = cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.shell_snap_assist);
 
-    let panel_w: f32 = 540.0;
-    let panel_h: f32 = 340.0;
+    let panel_w: f32 = 564.0;
+    let panel_h: f32 = 344.0;
     let w_px = (panel_w * scale).round() as i32;
     let h_px = (panel_h * scale).round() as i32;
     let (left, top) = if let Some((ax, ay)) = anchor {

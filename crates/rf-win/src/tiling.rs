@@ -64,8 +64,9 @@ const SYSTEM_SHELL_HOSTS: &[&str] = &[
 
 const VK_SHIFT_I32: i32 = 0x10;
 const DRAG_POLL_MS: u32 = 25;
-const HOVER_POLL_MS: u32 = 160;
-const MAX_HOVER_DWELL_MS: u64 = 340;
+const HOVER_POLL_MS: u32 = 100;
+const MAX_HOVER_SUPPRESS_MS: u64 = 110;
+const MAX_HOVER_DWELL_MS: u64 = 320;
 const EXPLORER_ADV_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 
 /// Live configuration mirrored from Settings.
@@ -169,6 +170,10 @@ struct Engine {
     assist_request: Option<SnapAssistRequest>,
     assist_listener: Option<Arc<dyn Fn() + Send + Sync>>,
     hover: Option<HoverTrack>,
+    /// True only while dwelling specifically on `HTMAXBUTTON` so a pre-existing `ShellAppRuntime`
+    /// (started before `EnableSnapAssistFlyout=0`) cannot pop Windows' grey Snap Flyout over ours,
+    /// without ever interfering with dragging maximized windows from `HTCAPTION`.
+    hover_winarr_suppressed: bool,
     saved_reg: SavedWindowsSnapReg,
     thread: Option<JoinHandle<()>>,
     applying: bool,
@@ -199,6 +204,7 @@ fn engine() -> &'static Mutex<Engine> {
             assist_request: None,
             assist_listener: None,
             hover: None,
+            hover_winarr_suppressed: false,
             saved_reg: SavedWindowsSnapReg::default(),
             thread: None,
             applying: false,
@@ -285,6 +291,29 @@ fn set_spi_bool(action: SYSTEM_PARAMETERS_INFO_ACTION, on: bool) {
             None,
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
         );
+    }
+}
+
+/// Sets a boolean window-arrangement SPI parameter in memory only (no `SPIF_UPDATEINIFILE` disk
+/// write) for transient `HTMAXBUTTON` hover suppression.
+fn set_spi_bool_volatile(action: SYSTEM_PARAMETERS_INFO_ACTION, on: bool) {
+    unsafe {
+        let _ = SystemParametersInfoW(action, u32::from(on), None, SPIF_SENDCHANGE);
+    }
+}
+
+fn set_hover_winarr_suppressed(suppress: bool) {
+    let changed = {
+        let mut e = engine().lock();
+        if e.hover_winarr_suppressed == suppress {
+            false
+        } else {
+            e.hover_winarr_suppressed = suppress;
+            true
+        }
+    };
+    if changed {
+        set_spi_bool_volatile(SPI_SETWINARRANGING, !suppress);
     }
 }
 
@@ -1006,10 +1035,11 @@ fn poll_shift_drag() {
 }
 
 /// Lightweight Maximize-button hover detector replacing Windows 11's dark-grey Snap Layouts flyout.
-/// Returns immediately in <2 µs whenever the cursor is outside the foreground window's top-right titlebar strip.
+/// Returns immediately in <2 µs whenever the cursor is outside the target window's top-right titlebar strip.
 fn poll_maximize_hover() {
     if DRAG_HWND.load(Ordering::Relaxed) != 0 {
         engine().lock().hover = None;
+        set_hover_winarr_suppressed(false);
         return;
     }
     let (enabled, replace, exclusions) = {
@@ -1018,6 +1048,7 @@ fn poll_maximize_hover() {
     };
     if !enabled || !replace {
         engine().lock().hover = None;
+        set_hover_winarr_suppressed(false);
         return;
     }
     let mut pt = POINT::default();
@@ -1029,21 +1060,25 @@ fn poll_maximize_hover() {
     let raw_under = unsafe { WindowFromPoint(pt) };
     if raw_under.0.is_null() {
         engine().lock().hover = None;
+        set_hover_winarr_suppressed(false);
         return;
     }
     let root = unsafe { GetAncestor(raw_under, GA_ROOT) };
     let fg = if !root.0.is_null() { root.0 as isize } else { raw_under.0 as isize };
     if fg == 0 || is_shell_window(fg) || !is_tileable_hwnd(fg, &exclusions) {
         engine().lock().hover = None;
+        set_hover_winarr_suppressed(false);
         return;
     }
     let mut wr = RECT::default();
     if unsafe { GetWindowRect(hwnd_of(fg), &mut wr) }.is_err() {
+        set_hover_winarr_suppressed(false);
         return;
     }
     // Fast bounding reject: only query WM_NCHITTEST if cursor is inside the top-right 200×64 px titlebar zone.
     if pt.x < wr.right - 200 || pt.x > wr.right || pt.y < wr.top || pt.y > wr.top + 64 {
         engine().lock().hover = None;
+        set_hover_winarr_suppressed(false);
         return;
     }
     let mut hit: usize = 0;
@@ -1061,30 +1096,38 @@ fn poll_maximize_hover() {
     };
     if ok.0 == 0 || hit as u32 != HTMAXBUTTON {
         engine().lock().hover = None;
+        set_hover_winarr_suppressed(false);
         return;
     }
-    let listener = {
+    let (should_suppress, listener) = {
         let mut e = engine().lock();
         let now = Instant::now();
         let tr = e.hover.get_or_insert(HoverTrack { hwnd: fg, since: now, fired: false });
         if tr.hwnd != fg {
             *tr = HoverTrack { hwnd: fg, since: now, fired: false };
-            return;
+            (false, None)
+        } else {
+            let elapsed = now.duration_since(tr.since);
+            let sup = elapsed >= Duration::from_millis(MAX_HOVER_SUPPRESS_MS);
+            if tr.fired || elapsed < Duration::from_millis(MAX_HOVER_DWELL_MS) {
+                (sup, None)
+            } else {
+                tr.fired = true;
+                let mon = crate::switcher::monitor_handle_of_window(fg);
+                e.flyout_request = Some(SnapFlyoutRequest {
+                    target_hwnd: fg,
+                    anchor_x: pt.x,
+                    anchor_y: wr.top + 42,
+                    monitor: mon,
+                    from_hover: true,
+                });
+                (true, e.flyout_listener.clone())
+            }
         }
-        if tr.fired || now.duration_since(tr.since) < Duration::from_millis(MAX_HOVER_DWELL_MS) {
-            return;
-        }
-        tr.fired = true;
-        let mon = crate::switcher::monitor_handle_of_window(fg);
-        e.flyout_request = Some(SnapFlyoutRequest {
-            target_hwnd: fg,
-            anchor_x: pt.x,
-            anchor_y: wr.top + 42,
-            monitor: mon,
-            from_hover: true,
-        });
-        e.flyout_listener.clone()
     };
+    if should_suppress {
+        set_hover_winarr_suppressed(true);
+    }
     if let Some(cb) = listener {
         cb();
     }
@@ -1148,6 +1191,7 @@ unsafe extern "system" fn winevent_proc(
             }
         }
         EVENT_SYSTEM_MOVESIZESTART => {
+            set_hover_winarr_suppressed(false);
             let (enabled, shift_drag, replace_snap, exclusions) = {
                 let e = engine().lock();
                 (e.cfg.enabled, e.cfg.shift_drag, e.cfg.replace_windows_snap_layouts, e.cfg.exclusions.clone())
@@ -1415,6 +1459,7 @@ pub fn sync(
 
 /// Clean shutdown called on shell host exit or panic. Restores Windows' snap flyout registry keys cleanly.
 pub fn shutdown() {
+    set_hover_winarr_suppressed(false);
     clear_drag_overlay();
     stop_hook_thread();
     sync_windows_snap_registry(false);
