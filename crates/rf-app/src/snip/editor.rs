@@ -139,6 +139,7 @@ pub fn open(frame: Frame, region: Rect, inline_mode: bool, autosave: bool, cx: &
         window.set_window_title(t!("Ekran Alıntısı Aracı"));
         let hwnd = crate::look::window::hwnd_of(window);
         rf_win::window::set_dark_mode(hwnd, dark);
+        crate::glass::keep_out_of_capture(hwnd);
         cx.new(|cx| SnipEditorView::new(frame, dark, inline_mode, autosave, window, cx))
     }) else {
         return;
@@ -146,6 +147,7 @@ pub fn open(frame: Frame, region: Rect, inline_mode: bool, autosave: bool, cx: &
     cx.set_global(ActiveEditor { handle });
     let _ = handle.update(cx, |v, window, cx| {
         window.activate_window();
+        v.glass.notify_shown();
         window.focus(&v.focus, cx);
         cx.notify();
     });
@@ -250,8 +252,8 @@ pub struct SnipEditorView {
     stroke_w: f32,
     drag: Option<DragAction>,
     pending_crop: Option<CropBox>,
-    /// Active inline text entry position `(img_x, img_y)` and current text buffer.
-    text_entry: Option<(f32, f32, String)>,
+    /// Active inline text entry position `(img_x, img_y)`, current text buffer, and undo/redo history for text typing.
+    text_entry: Option<TextEntryState>,
     /// Eyedropper live hovered pixel RGB & coordinate.
     eyedrop: Option<([u8; 3], u32, u32)>,
     /// Capture settings for "+ New" button right inside the Snipping Tool window.
@@ -280,15 +282,99 @@ pub struct SnipEditorView {
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Last computed canvas display geometry `(origin_x, origin_y, disp_w, disp_h)` in canvas-box coords.
     canvas_fit: (f32, f32, f32, f32),
-    /// Zoom factor (1.0 = fit-to-canvas; `zoom_fit` tracks fit mode vs explicit zoom).
+    /// Zoom factor (`zoom_fit` tracks fit mode vs explicit zoom; `pan` is offset from centered fit).
     zoom: f32,
     zoom_fit: bool,
     pan: (f32, f32),
     space_down: bool,
     dark: bool,
     inline_mode: bool,
+    /// Live HyperGlass window backdrop (turns window see-through as soon as DComp glass renders).
+    glass: crate::glass_watch::WindowGlass,
     focus: FocusHandle,
     _status_task: Option<Task<()>>,
+}
+
+struct TextEntryState {
+    x: f32,
+    y: f32,
+    buf: String,
+    all_selected: bool,
+    undo: Vec<String>,
+    redo: Vec<String>,
+}
+
+impl TextEntryState {
+    fn new(x: f32, y: f32) -> Self {
+        Self { x, y, buf: String::new(), all_selected: false, undo: Vec::new(), redo: Vec::new() }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo.last().map(String::as_str) != Some(self.buf.as_str()) {
+            self.undo.push(self.buf.clone());
+            if self.undo.len() > 64 {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.push_undo();
+        if self.all_selected {
+            self.buf.clear();
+            self.all_selected = false;
+        }
+        self.buf.push_str(s);
+    }
+
+    fn backspace(&mut self, whole_word: bool) {
+        if self.buf.is_empty() {
+            return;
+        }
+        self.push_undo();
+        if self.all_selected {
+            self.buf.clear();
+            self.all_selected = false;
+            return;
+        }
+        if whole_word {
+            // Trim trailing spaces, then trim the last word
+            while self.buf.chars().last().is_some_and(char::is_whitespace) {
+                self.buf.pop();
+            }
+            while self.buf.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                self.buf.pop();
+            }
+        } else {
+            self.buf.pop();
+        }
+    }
+
+    fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(self.buf.clone());
+            self.buf = prev;
+            self.all_selected = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(self.buf.clone());
+            self.buf = next;
+            self.all_selected = false;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl SnipEditorView {
@@ -336,6 +422,7 @@ impl SnipEditorView {
             space_down: false,
             dark,
             inline_mode,
+            glass: Default::default(),
             focus: cx.focus_handle(),
             _status_task: None,
         };
@@ -684,12 +771,12 @@ impl SnipEditorView {
     }
 
     fn commit_text_entry(&mut self, cx: &mut Context<Self>) {
-        if let Some((x, y, txt)) = self.text_entry.take() {
-            if !txt.trim().is_empty() {
+        if let Some(entry) = self.text_entry.take() {
+            if !entry.buf.trim().is_empty() {
                 self.doc.push(Annotation::Text {
-                    x,
-                    y,
-                    text: txt,
+                    x: entry.x,
+                    y: entry.y,
+                    text: entry.buf,
                     color: self.color,
                     size: (18.0 + self.stroke_w * 2.0).clamp(18.0, 44.0),
                 });
@@ -737,18 +824,93 @@ impl SnipEditorView {
         (f32::from(win_pos.x) - f32::from(cb.origin.x), f32::from(win_pos.y) - f32::from(cb.origin.y))
     }
 
-    fn set_zoom_explicit(&mut self, next_scale: f32, cx: &mut Context<Self>) {
-        self.zoom_fit = false;
-        self.zoom = next_scale.clamp(0.25, 4.0);
-        if self.zoom <= 1.0 {
-            self.pan = (0.0, 0.0);
+    fn canvas_dims(&self) -> (f32, f32) {
+        let cb = self.canvas_bounds.get();
+        let cw = f32::from(cb.size.width).max(200.0);
+        let ch = f32::from(cb.size.height).max(160.0);
+        (cw, ch)
+    }
+
+    fn fit_scale_for(&self, canvas_w: f32, canvas_h: f32) -> f32 {
+        let pad = 20.0f32;
+        let iw = self.rendered.width.max(1) as f32;
+        let ih = self.rendered.height.max(1) as f32;
+        ((canvas_w - pad * 2.0).max(40.0) / iw)
+            .min((canvas_h - pad * 2.0).max(40.0) / ih)
+            .min(1.0)
+    }
+
+    fn effective_scale(&self) -> f32 {
+        let (cw, ch) = self.canvas_dims();
+        let fit = self.fit_scale_for(cw, ch);
+        if self.zoom_fit { fit } else { self.zoom }
+    }
+
+    fn clamp_pan(&mut self, scale: f32) {
+        let (cw, ch) = self.canvas_dims();
+        let dw = self.rendered.width.max(1) as f32 * scale;
+        let dh = self.rendered.height.max(1) as f32 * scale;
+        let max_px = ((dw - cw) * 0.5 + 48.0).max(0.0);
+        let max_py = ((dh - ch) * 0.5 + 48.0).max(0.0);
+        self.pan.0 = if dw <= cw { 0.0 } else { self.pan.0.clamp(-max_px, max_px) };
+        self.pan.1 = if dh <= ch { 0.0 } else { self.pan.1.clamp(-max_py, max_py) };
+    }
+
+    fn set_zoom_explicit(&mut self, next_scale: f32, anchor_local: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let (cw, ch) = self.canvas_dims();
+        let fit = self.fit_scale_for(cw, ch);
+        let old = if self.zoom_fit { fit } else { self.zoom };
+        let min_z = 0.15f32.min(fit);
+        let new = next_scale.clamp(min_z, 6.0);
+        if (new - old).abs() < 1e-4 {
+            return;
         }
+        if let Some((lx, ly)) = anchor_local {
+            // Keep the exact image pixel under `(lx, ly)` stationary across the zoom step
+            let (ox, oy, _, _) = self.canvas_fit;
+            let k = new / old.max(1e-4);
+            let new_ox = lx - (lx - ox) * k;
+            let new_oy = ly - (ly - oy) * k;
+            let new_dw = self.rendered.width.max(1) as f32 * new;
+            let new_dh = self.rendered.height.max(1) as f32 * new;
+            self.pan = (new_ox - (cw - new_dw) * 0.5, new_oy - (ch - new_dh) * 0.5);
+        }
+        self.zoom_fit = false;
+        self.zoom = new;
+        self.clamp_pan(new);
         cx.notify();
     }
 
-    fn zoom_step(&mut self, factor: f32, cx: &mut Context<Self>) {
+    fn zoom_step(&mut self, factor: f32, anchor_local: Option<(f32, f32)>, cx: &mut Context<Self>) {
         let cur = self.effective_scale();
-        self.set_zoom_explicit(cur * factor, cx);
+        self.set_zoom_explicit(cur * factor, anchor_local, cx);
+    }
+
+    fn zoom_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        // Use Windows' configured wheel lines per notch (typically 3; handles trackpad pixels too)
+        let notches = match ev.delta {
+            ScrollDelta::Lines(p) => {
+                let v = if p.y.abs() >= p.x.abs() { p.y } else { p.x };
+                rf_win::appvolume::notches_of_lines(v, rf_win::appvolume::wheel_lines())
+            }
+            ScrollDelta::Pixels(p) => {
+                let v = if f32::from(p.y).abs() >= f32::from(p.x).abs() { f32::from(p.y) } else { f32::from(p.x) };
+                v / 100.0
+            }
+        };
+        if notches.abs() < 1e-4 {
+            return;
+        }
+        let (cw, ch) = self.canvas_dims();
+        let fit = self.fit_scale_for(cw, ch);
+        let old = if self.zoom_fit { fit } else { self.zoom };
+        let next = crate::look::viewers::zoom::step(old, fit, notches);
+        let anchor = self.canvas_local(ev.position);
+        if (next - fit).abs() < 1e-5 {
+            self.zoom_to_fit(cx);
+        } else {
+            self.set_zoom_explicit(next, Some(anchor), cx);
+        }
     }
 
     fn zoom_to_fit(&mut self, cx: &mut Context<Self>) {
@@ -756,16 +918,6 @@ impl SnipEditorView {
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
         cx.notify();
-    }
-
-    fn effective_scale(&self) -> f32 {
-        let cb = self.canvas_bounds.get();
-        let cw = f32::from(cb.size.width).max(200.0) - 32.0;
-        let ch = f32::from(cb.size.height).max(160.0) - 32.0;
-        let iw = self.rendered.width.max(1) as f32;
-        let ih = self.rendered.height.max(1) as f32;
-        let fit = (cw / iw).min(ch / ih).min(1.0);
-        if self.zoom_fit { fit } else { self.zoom }
     }
 
     fn on_canvas_down(&mut self, pos: Point<Pixels>, button: MouseButton, click_count: usize, cx: &mut Context<Self>) {
@@ -846,7 +998,7 @@ impl SnipEditorView {
             }
             Tool::Text => {
                 self.commit_text_entry(cx);
-                self.text_entry = Some((ix, iy, String::new()));
+                self.text_entry = Some(TextEntryState::new(ix, iy));
                 cx.notify();
             }
             Tool::Eraser => {
@@ -877,6 +1029,8 @@ impl SnipEditorView {
                 start_pan.0 + (f32::from(pos.x) - start_win.0),
                 start_pan.1 + (f32::from(pos.y) - start_win.1),
             );
+            let sc = self.effective_scale();
+            self.clamp_pan(sc);
             cx.notify();
             return;
         }
@@ -991,15 +1145,43 @@ fn capture_mode_icon(m: CaptureMode) -> L {
 
 impl Render for SnipEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        let bg: Hsla = if self.dark { rgb(0x202020).into() } else { rgb(0xF3F3F3).into() };
-        let bar_bg: Hsla = if self.dark { rgb(0x2B2B2B).into() } else { rgb(0xFBFBFB).into() };
-        let canvas_bg: Hsla = if self.dark { rgb(0x191919).into() } else { rgb(0xE8E8E8).into() };
-        let card_bg: Hsla = if self.dark { rgb(0x2E2E2E).into() } else { rgb(0xFFFFFF).into() };
-        let border = if self.dark { with_alpha(gpui::white(), 0.09) } else { with_alpha(gpui::black(), 0.10) };
-        let hover_bg = if self.dark { with_alpha(gpui::white(), 0.07) } else { with_alpha(gpui::black(), 0.06) };
-        let active_bg = if self.dark { with_alpha(gpui::white(), 0.12) } else { with_alpha(gpui::black(), 0.10) };
-        let divider = if self.dark { with_alpha(gpui::white(), 0.10) } else { with_alpha(gpui::black(), 0.10) };
+        let material = crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop);
+        let theme = ThemePalette::for_window(window).on_material(material, window);
+        let want_glass = cfg!(windows) && crate::settings::glass_available() && !crate::theme::black_popups();
+        self.glass.sync(want_glass, theme.dark, material, window, cx, |v: &mut SnipEditorView| &mut v.glass);
+        self.dark = theme.dark;
+
+        let glass_on = theme.liquid;
+        let bg: Hsla = if glass_on {
+            if self.dark { with_alpha(rgb(0x141418).into(), 0.24) } else { with_alpha(rgb(0xF6F7FA).into(), 0.34) }
+        } else if theme.window_bg.a >= 1.0 {
+            theme.window_bg.blend(theme.content_bg)
+        } else {
+            theme.content_bg
+        };
+        let bar_bg: Hsla = if glass_on {
+            if self.dark { with_alpha(rgb(0x1A1A20).into(), 0.36) } else { with_alpha(rgb(0xFFFFFF).into(), 0.44) }
+        } else if self.dark {
+            with_alpha(rgb(0x2B2B2B).into(), 0.78)
+        } else {
+            with_alpha(rgb(0xFBFBFB).into(), 0.84)
+        };
+        let canvas_bg: Hsla = if glass_on {
+            if self.dark { with_alpha(gpui::black(), 0.22) } else { with_alpha(gpui::black(), 0.08) }
+        } else if self.dark {
+            with_alpha(rgb(0x161618).into(), 0.72)
+        } else {
+            with_alpha(rgb(0xE8E8EC).into(), 0.72)
+        };
+        let card_bg: Hsla = if glass_on {
+            if self.dark { with_alpha(rgb(0x1E1F24).into(), 0.86) } else { with_alpha(rgb(0xFFFFFF).into(), 0.90) }
+        } else {
+            theme.card_bg
+        };
+        let border = if self.dark { with_alpha(gpui::white(), 0.13) } else { with_alpha(gpui::black(), 0.12) };
+        let hover_bg = if self.dark { with_alpha(gpui::white(), 0.09) } else { with_alpha(gpui::black(), 0.07) };
+        let active_bg = if self.dark { with_alpha(gpui::white(), 0.16) } else { with_alpha(gpui::black(), 0.12) };
+        let divider = if self.dark { with_alpha(gpui::white(), 0.12) } else { with_alpha(gpui::black(), 0.11) };
         let accent = theme.accent;
 
         // Compute display geometry of screenshot inside the canvas
@@ -1015,12 +1197,9 @@ impl Render for SnipEditorView {
         } else {
             (f32::from(vp.height) - 120.0).max(200.0)
         };
-        let pad = 20.0f32;
         let iw = self.rendered.width.max(1) as f32;
         let ih = self.rendered.height.max(1) as f32;
-        let fit_scale = ((canvas_w - pad * 2.0).max(40.0) / iw)
-            .min((canvas_h - pad * 2.0).max(40.0) / ih)
-            .min(1.0);
+        let fit_scale = self.fit_scale_for(canvas_w, canvas_h);
         let disp_scale = if self.zoom_fit { fit_scale } else { self.zoom };
         let disp_w = iw * disp_scale;
         let disp_h = ih * disp_scale;
@@ -1570,8 +1749,12 @@ impl Render for SnipEditorView {
                     })
                     .into_any_element(),
             )
-        } else if let Some((_, _, ref txt)) = self.text_entry {
-            let shown = if txt.is_empty() { t!("Yazın ve Enter'a basın…").to_string() } else { format!("{txt}|") };
+        } else if let Some(ref entry) = self.text_entry {
+            let shown = if entry.buf.is_empty() {
+                t!("Yazın ve Enter'a basın…").to_string()
+            } else {
+                format!("{}|", entry.buf)
+            };
             Some(
                 h_flex()
                     .h(px(38.))
@@ -1587,7 +1770,14 @@ impl Render for SnipEditorView {
                             .gap_2()
                             .items_center()
                             .child(Icon::new(L::Type).size(px(14.)).text_color(accent))
-                            .child(div().text_xs().child(shown)),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .px_1()
+                                    .rounded(px(3.))
+                                    .when(entry.all_selected && !entry.buf.is_empty(), |d| d.bg(with_alpha(accent, 0.35)))
+                                    .child(shown),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -1680,6 +1870,7 @@ impl Render for SnipEditorView {
         };
 
         let bounds_probe = self.canvas_bounds.clone();
+        let wheel_view = cx.entity().downgrade();
         let canvas_cursor = if matches!(self.drag, Some(DragAction::Pan { .. })) || self.space_down {
             CursorStyle::ClosedHand
         } else if self.ocr_open {
@@ -1702,7 +1893,40 @@ impl Render for SnipEditorView {
             .bg(canvas_bg)
             .overflow_hidden()
             .cursor(canvas_cursor)
-            .child(canvas(move |b, _, _| bounds_probe.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        bounds_probe.set(b);
+                        b
+                    },
+                    move |bounds, _, window, _| {
+                        let view = wheel_view.clone();
+                        // Register capture-phase wheel listener directly on the window so scrolling
+                        // anywhere over the canvas (even over child img/highlights) zooms reliably!
+                        window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture || !bounds.contains(&ev.position) {
+                                return;
+                            }
+                            let handled = view
+                                .update(cx, |this, cx| {
+                                    if this.popover.is_some() || this.ocr_ctx_menu.is_some() {
+                                        return false;
+                                    }
+                                    this.zoom_wheel(ev, cx);
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if handled {
+                                cx.stop_propagation();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .when_some(displayed_image, |d, image| {
                 d.child(
                     img(image)
@@ -1714,27 +1938,26 @@ impl Render for SnipEditorView {
                         .object_fit(ObjectFit::Fill),
                 )
             })
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                let dy = match ev.delta {
-                    ScrollDelta::Lines(p) => p.y,
-                    ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
-                };
-                if dy.abs() > 0.01 {
-                    let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
-                    this.zoom_step(factor, cx);
-                }
-            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| this.on_canvas_down(ev.position, MouseButton::Left, ev.click_count, cx)),
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.on_canvas_down(ev.position, MouseButton::Left, ev.click_count, cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| this.on_canvas_down(ev.position, MouseButton::Right, ev.click_count, cx)),
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.on_canvas_down(ev.position, MouseButton::Right, ev.click_count, cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| this.on_canvas_down(ev.position, MouseButton::Middle, ev.click_count, cx)),
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.on_canvas_down(ev.position, MouseButton::Middle, ev.click_count, cx);
+                }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_canvas_move(ev.position, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.on_canvas_up(cx)))
@@ -1757,10 +1980,10 @@ impl Render for SnipEditorView {
         }
 
         // Inline live text-placement caret indicator on the image
-        if let Some((tx, ty, ref txt)) = self.text_entry {
-            let lx = ox + (tx / iw) * disp_w;
-            let ly = oy + (ty / ih) * disp_h;
-            let preview_txt = if txt.is_empty() { "|".to_string() } else { format!("{txt}|") };
+        if let Some(ref entry) = self.text_entry {
+            let lx = ox + (entry.x / iw) * disp_w;
+            let ly = oy + (entry.y / ih) * disp_h;
+            let preview_txt = if entry.buf.is_empty() { "|".to_string() } else { format!("{}|", entry.buf) };
             canvas_el = canvas_el.child(
                 div()
                     .absolute()
@@ -1769,7 +1992,11 @@ impl Render for SnipEditorView {
                     .px_1p5()
                     .py_0p5()
                     .rounded(px(4.))
-                    .bg(with_alpha(gpui::black(), 0.55))
+                    .bg(if entry.all_selected && !entry.buf.is_empty() {
+                        with_alpha(accent, 0.42)
+                    } else {
+                        with_alpha(gpui::black(), 0.55)
+                    })
                     .border_1()
                     .border_color(accent)
                     .text_color(rgba_to_hsla(self.color))
@@ -1978,7 +2205,7 @@ impl Render for SnipEditorView {
                             .tooltip(|_, cx| rf_ui::tooltip::label(t!("Uzaklaştır"), cx))
                             .hover(|s| s.bg(hover_bg))
                             .child(Icon::new(L::ZoomOut).size(px(13.)))
-                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.0 / 1.18, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.0 / 1.18, None, cx))),
                     )
                     .child(
                         div()
@@ -1992,7 +2219,7 @@ impl Render for SnipEditorView {
                             .cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
                             .child(format!("{zoom_pct}%"))
-                            .on_click(cx.listener(|this, _, _, cx| this.set_zoom_explicit(1.0, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.set_zoom_explicit(1.0, None, cx))),
                     )
                     .child(
                         div()
@@ -2006,7 +2233,7 @@ impl Render for SnipEditorView {
                             .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yakınlaştır"), cx))
                             .hover(|s| s.bg(hover_bg))
                             .child(Icon::new(L::ZoomIn).size(px(13.)))
-                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.18, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.18, None, cx))),
                     )
                     .child(
                         div()
@@ -2277,33 +2504,117 @@ impl Render for SnipEditorView {
             .bg(bg)
             .text_color(theme.text)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if let Some((_, _, ref mut buf)) = this.text_entry {
-                    match ev.keystroke.key.as_str() {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let ctrl = ev.keystroke.modifiers.control;
+                let shift = ev.keystroke.modifiers.shift;
+                let alt = ev.keystroke.modifiers.alt;
+                let key = ev.keystroke.key.as_str();
+
+                if let Some(ref mut entry) = this.text_entry {
+                    match key {
                         "enter" => {
                             this.commit_text_entry(cx);
+                            cx.stop_propagation();
                             return;
                         }
                         "escape" => {
                             this.text_entry = None;
                             cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "z" if ctrl && shift => {
+                            if entry.redo() {
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "z" if ctrl => {
+                            if entry.undo() {
+                                cx.notify();
+                            } else {
+                                // Empty/initial text box: cancel it and undo the previous annotation
+                                this.text_entry = None;
+                                if this.doc.undo() {
+                                    this.rebuild_preview(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "y" if ctrl => {
+                            if entry.redo() {
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "a" if ctrl => {
+                            if !entry.buf.is_empty() {
+                                entry.all_selected = true;
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "c" if ctrl => {
+                            if !entry.buf.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(entry.buf.clone()));
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "x" if ctrl => {
+                            if !entry.buf.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(entry.buf.clone()));
+                                entry.push_undo();
+                                entry.buf.clear();
+                                entry.all_selected = false;
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "v" if ctrl => {
+                            if let Some(pasted) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                                let clean = pasted.replace(['\r', '\n'], " ");
+                                entry.insert_str(&clean);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
                             return;
                         }
                         "backspace" => {
-                            buf.pop();
+                            entry.backspace(ctrl);
                             cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "delete" => {
+                            if entry.all_selected && !entry.buf.is_empty() {
+                                entry.push_undo();
+                                entry.buf.clear();
+                                entry.all_selected = false;
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
                             return;
                         }
                         "space" => {
-                            buf.push(' ');
+                            entry.insert_str(" ");
                             cx.notify();
+                            cx.stop_propagation();
                             return;
                         }
                         _ => {
-                            if let Some(ref ch) = ev.keystroke.key_char {
-                                if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt {
-                                    buf.push_str(ch);
+                            if !ctrl && !alt {
+                                if let Some(ref ch) = ev.keystroke.key_char {
+                                    entry.insert_str(ch);
                                     cx.notify();
+                                    cx.stop_propagation();
                                     return;
                                 }
                             }
@@ -2311,8 +2622,8 @@ impl Render for SnipEditorView {
                     }
                     return;
                 }
-                let ctrl = ev.keystroke.modifiers.control;
-                match ev.keystroke.key.as_str() {
+
+                match key {
                     "space" => {
                         this.space_down = true;
                         cx.notify();
@@ -2350,6 +2661,11 @@ impl Render for SnipEditorView {
                     "enter" if this.inline_mode && !this.ocr_open => this.copy_image(true, cx),
                     "s" if ctrl => this.save_to_disk(cx),
                     "n" if ctrl => this.start_new_capture(cx),
+                    "z" if ctrl && shift => {
+                        if this.doc.redo() {
+                            this.rebuild_preview(cx);
+                        }
+                    }
                     "z" if ctrl => {
                         if this.doc.undo() {
                             this.rebuild_preview(cx);
@@ -2360,8 +2676,8 @@ impl Render for SnipEditorView {
                             this.rebuild_preview(cx);
                         }
                     }
-                    "=" | "+" if ctrl => this.zoom_step(1.18, cx),
-                    "-" if ctrl => this.zoom_step(1.0 / 1.18, cx),
+                    "=" | "+" if ctrl => this.zoom_step(1.18, None, cx),
+                    "-" if ctrl => this.zoom_step(1.0 / 1.18, None, cx),
                     "0" if ctrl => this.zoom_to_fit(cx),
                     _ => {}
                 }
@@ -2386,7 +2702,7 @@ impl Render for SnipEditorView {
 #[cfg(test)]
 mod tests {
     // Explicit imports: `use super::*` brings in `gpui::test` which shadows `#[test]`.
-    use super::{OcrText, ocr_line_rects, ocr_selection_line_rects};
+    use super::{OcrText, TextEntryState, ocr_line_rects, ocr_selection_line_rects};
     use rf_win::ocr::Word;
 
     fn w(text: &str, x: f32, y: f32, width: f32, h: f32) -> Word {
@@ -2412,5 +2728,27 @@ mod tests {
         assert!(sel[1].0 < 10.0 && sel[1].2 > 50.0);
         // Reversed drag direction gives identical merged rects
         assert_eq!(sel, ocr_selection_line_rects(&ocr, (1, 0), (0, 1)));
+    }
+
+    #[test]
+    fn text_entry_supports_undo_redo_ctrl_backspace_and_select_all() {
+        let mut t = TextEntryState::new(10.0, 20.0);
+        t.insert_str("Hello ");
+        t.insert_str("world");
+        assert_eq!(t.buf, "Hello world");
+        // Ctrl+Backspace deletes whole word "world"
+        t.backspace(true);
+        assert_eq!(t.buf, "Hello ");
+        // Ctrl+Z restores "Hello world"
+        assert!(t.undo());
+        assert_eq!(t.buf, "Hello world");
+        // Ctrl+Y reapplies word deletion
+        assert!(t.redo());
+        assert_eq!(t.buf, "Hello ");
+        // Ctrl+A + typing replaces all
+        t.all_selected = true;
+        t.insert_str("Replaced");
+        assert_eq!(t.buf, "Replaced");
+        assert!(!t.all_selected);
     }
 }
