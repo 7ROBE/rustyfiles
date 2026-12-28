@@ -15,7 +15,7 @@ use rf_core::tiling::{
 };
 use rf_ui::{FluentBuilder as _, Icon, IconName as L};
 use rf_win::dock::panel as geo;
-use rf_win::tiling::DragOverlayState;
+use rf_win::tiling::{DragOverlayState, SnapFlyoutRequest};
 
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -96,6 +96,27 @@ pub fn toggle_snap_layouts(cx: &mut App) {
         0
     };
     let Some((mon_handle, work, scale)) = active_monitor_for(target_hwnd) else { return };
+    open_snap_layouts_inner(target_hwnd, mon_handle, work, scale, None, false, cx);
+}
+
+/// Opens the HyperGlass Snap Layouts flyout anchored beneath a hovered Maximize button (`HTMAXBUTTON`).
+pub fn open_snap_layouts_at(req: SnapFlyoutRequest, cx: &mut App) {
+    if is_snap_layouts_open(cx) {
+        return;
+    }
+    let Some((mon_handle, work, scale)) = active_monitor_for(req.target_hwnd) else { return };
+    open_snap_layouts_inner(req.target_hwnd, mon_handle, work, scale, Some((req.anchor_x, req.anchor_y)), req.from_hover, cx);
+}
+
+fn open_snap_layouts_inner(
+    target_hwnd: isize,
+    mon_handle: isize,
+    work: TileRect,
+    scale: f32,
+    anchor: Option<(i32, i32)>,
+    from_hover: bool,
+    cx: &mut App,
+) {
     let dark = rf_win::accent::system_is_dark();
     let custom = rf_win::tiling::custom_zones();
     let cur_mode = rf_win::tiling::mode_for_monitor(mon_handle);
@@ -105,8 +126,13 @@ pub fn toggle_snap_layouts(cx: &mut App) {
     let panel_h: f32 = 340.0;
     let w_px = (panel_w * scale).round() as i32;
     let h_px = (panel_h * scale).round() as i32;
-    let left = work.left + (work.width() - w_px) / 2;
-    let top = work.top + (work.height() - h_px) / 3;
+    let (left, top) = if let Some((ax, ay)) = anchor {
+        let l = (ax - w_px + (44.0 * scale).round() as i32).clamp(work.left + 8, (work.right - w_px - 8).max(work.left + 8));
+        let t = ay.clamp(work.top + 8, (work.bottom - h_px - 8).max(work.top + 8));
+        (l, t)
+    } else {
+        (work.left + (work.width() - w_px) / 2, work.top + (work.height() - h_px) / 3)
+    };
     let win_rect = rf_win::dock::Rect::new(left, top, left + w_px, top + h_px);
 
     let display = DisplayId::new(mon_handle as u64);
@@ -126,7 +152,7 @@ pub fn toggle_snap_layouts(cx: &mut App) {
     };
 
     let Ok(handle) = cx.open_window_sync(opts, move |window, cx| {
-        cx.new(|cx| SnapLayoutsView::new(target_hwnd, mon_handle, cur_mode, custom, dark, snap_assist_on, window, cx))
+        cx.new(|cx| SnapLayoutsView::new(target_hwnd, mon_handle, cur_mode, custom, dark, snap_assist_on, from_hover, win_rect, window, cx))
     }) else {
         return;
     };
@@ -156,9 +182,12 @@ struct SnapLayoutsView {
     custom_zones: Vec<ZoneRect>,
     dark: bool,
     snap_assist_on: bool,
+    from_hover: bool,
+    win_rect: rf_win::dock::Rect,
     focus: FocusHandle,
     popup: Option<PopupGlass>,
     _watch: Option<Task<()>>,
+    _hover_guard: Option<Task<()>>,
     _subs: Vec<Subscription>,
     been_active: bool,
 }
@@ -172,6 +201,8 @@ impl SnapLayoutsView {
         custom_zones: Vec<ZoneRect>,
         dark: bool,
         snap_assist_on: bool,
+        from_hover: bool,
+        win_rect: rf_win::dock::Rect,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -194,9 +225,12 @@ impl SnapLayoutsView {
             custom_zones,
             dark,
             snap_assist_on,
+            from_hover,
+            win_rect,
             focus: cx.focus_handle(),
             popup: None,
             _watch: None,
+            _hover_guard: None,
             _subs: vec![sub],
             been_active: false,
         }
@@ -206,6 +240,27 @@ impl SnapLayoutsView {
         self.popup = Some(PopupGlass::start_dock_panel_thin_rim(self.hwnd, self.dark, RIM_CAP));
         self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         window.focus(&self.focus, cx);
+        if self.from_hover {
+            // Auto-dismiss cleanly when the cursor leaves both the flyout and the Maximize button strip above it.
+            let r = self.win_rect;
+            self._hover_guard = Some(cx.spawn(async move |_, cx| {
+                let mut away_ticks = 0u32;
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(90)).await;
+                    let Some((x, y)) = geo::cursor() else { continue };
+                    let inside = x >= r.left - 24 && x <= r.right + 24 && y >= r.top - 56 && y <= r.bottom + 24;
+                    if inside {
+                        away_ticks = 0;
+                    } else {
+                        away_ticks += 1;
+                        if away_ticks >= 5 {
+                            let _ = cx.update(|cx| close_snap_layouts(cx));
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
         cx.notify();
     }
 
@@ -310,8 +365,8 @@ impl Render for SnapLayoutsView {
         let preset_cards: Vec<(&'static str, &'static str, Vec<ZoneRect>)> = vec![
             ("snap-halves", "50 / 50", SnapPreset::Halves.zones()),
             ("snap-wide", "68 / 32", SnapPreset::WideLeft.zones()),
+            ("snap-lstack", "50 / 25+25", SnapPreset::LeftAndStack.zones()),
             ("snap-3col", "33 / 33 / 33", SnapPreset::ThreeColumns.zones()),
-            ("snap-ultra", "25 / 50 / 25", SnapPreset::UltrawideCenter.zones()),
             ("snap-2x2", "2 × 2", SnapPreset::Quarters.zones()),
             ("snap-custom", t!("Özel bölgeler"), self.custom_zones.clone()),
         ];
@@ -785,7 +840,7 @@ fn sync_drag_overlay(cx: &mut App) {
 
 static DRAG_WATCHER_INIT: AtomicBool = AtomicBool::new(false);
 
-/// Starts the event-driven Shift-drag overlay watcher once inside the Dock/Shell process.
+/// Starts the event-driven Shift-drag overlay & Maximize-hover Snap Layouts watchers once in the Dock process.
 pub fn init_drag_overlay_watcher(cx: &mut App) {
     if DRAG_WATCHER_INIT.swap(true, Ordering::SeqCst) {
         return;
@@ -797,9 +852,23 @@ pub fn init_drag_overlay_watcher(cx: &mut App) {
     cx.spawn(async move |cx| {
         use futures::StreamExt as _;
         while rx.next().await.is_some() {
-            // Coalesce burst notifications before syncing GPUI.
             while rx.try_recv().is_ok() {}
             let _ = cx.update(|cx| sync_drag_overlay(cx));
+        }
+    })
+    .detach();
+
+    let (ftx, mut frx) = futures::channel::mpsc::unbounded::<()>();
+    rf_win::tiling::set_flyout_listener(Arc::new(move || {
+        let _ = ftx.unbounded_send(());
+    }));
+    cx.spawn(async move |cx| {
+        use futures::StreamExt as _;
+        while frx.next().await.is_some() {
+            while frx.try_recv().is_ok() {}
+            if let Some(req) = rf_win::tiling::take_flyout_request() {
+                let _ = cx.update(|cx| open_snap_layouts_at(req, cx));
+            }
         }
     })
     .detach();

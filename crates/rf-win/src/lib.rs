@@ -184,6 +184,7 @@ pub mod weather;
 pub mod weather_location;
 pub mod window;
 pub mod winanim;
+pub mod winanim_gpu;
 pub mod winsnap;
 pub mod winkey;
 pub mod volume;

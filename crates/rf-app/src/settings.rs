@@ -718,7 +718,7 @@ mod tests {
         assert!(def.shell_tiling_enabled);
         assert_eq!(def.shell_tiling_default_mode, TilingModePref::Floating);
         assert_eq!(def.shell_tiling_gap, 8);
-        assert!(def.shell_tiling_active_border && def.shell_tiling_shift_drag && def.shell_snap_assist && def.dock_tiling_pill);
+        assert!(def.shell_tiling_active_border && def.shell_tiling_shift_drag && def.shell_replace_windows_snap_layouts && def.shell_snap_assist && def.dock_tiling_pill);
         assert!(!def.shell_tiling_vim_keys);
         assert!(def.shell_win_anim_enabled && def.shell_win_anim_hide_to_tray && def.shell_win_anim_pause_fullscreen);
         assert_eq!(def.shell_win_anim_minimize, WinAnimMinimizePref::Genie);
@@ -728,9 +728,10 @@ mod tests {
         let custom = Settings {
             shell_tiling_default_mode: TilingModePref::Bsp,
             shell_tiling_gap: 12,
+            shell_replace_windows_snap_layouts: false,
             shell_tiling_vim_keys: true,
             shell_win_anim_minimize: WinAnimMinimizePref::Swell,
-            shell_win_anim_open_close: WinAnimOpenClosePref::ThanosDissolve,
+            shell_win_anim_open_close: WinAnimOpenClosePref::PerlinDissolve,
             shell_win_anim_workspace: WinAnimWorkspacePref::Fade,
             shell_win_anim_speed: 150,
             ..Default::default()
@@ -738,9 +739,10 @@ mod tests {
         let back = Settings::parse_lenient(&toml::to_string_pretty(&custom).unwrap()).unwrap();
         assert_eq!(back.shell_tiling_default_mode, TilingModePref::Bsp);
         assert_eq!(back.shell_tiling_gap, 12);
+        assert!(!back.shell_replace_windows_snap_layouts);
         assert!(back.shell_tiling_vim_keys);
         assert_eq!(back.shell_win_anim_minimize, WinAnimMinimizePref::Swell);
-        assert_eq!(back.shell_win_anim_open_close, WinAnimOpenClosePref::ThanosDissolve);
+        assert_eq!(back.shell_win_anim_open_close, WinAnimOpenClosePref::PerlinDissolve);
         assert_eq!(back.shell_win_anim_workspace, WinAnimWorkspacePref::Fade);
         assert_eq!(back.shell_win_anim_speed, 150);
     }

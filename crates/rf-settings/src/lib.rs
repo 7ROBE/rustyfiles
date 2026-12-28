@@ -618,6 +618,7 @@ pub enum WinAnimOpenClosePref {
     Slide,
     SquareShatter,
     ThanosDissolve,
+    PerlinDissolve,
     RetroTvOff,
     CyberGlitch,
     PixelMelt,
@@ -2701,6 +2702,8 @@ pub struct Settings {
     pub shell_tiling_active_border: bool,
     /// Show visual FancyZones-style drop-zone overlay when dragging windows while holding Shift.
     pub shell_tiling_shift_drag: bool,
+    /// Replace Windows 11's built-in grey Maximize-button Snap Layouts flyout and top Snap Bar with RustyFiles' HyperGlass Snap Layouts.
+    pub shell_replace_windows_snap_layouts: bool,
     /// Show compact HyperGlass Snap Assist picker on the opposite half after `Win+Left` / `Win+Right` or Snap Layouts.
     pub shell_snap_assist: bool,
     /// Also allow `Win+Alt+H/J/K/L` and `Win+Alt+Shift+H/J/K/L` alongside Arrow keys for tiling focus and swap.
@@ -3654,6 +3657,7 @@ impl Default for Settings {
             shell_tiling_gap: 8,
             shell_tiling_active_border: true,
             shell_tiling_shift_drag: true,
+            shell_replace_windows_snap_layouts: true,
             shell_snap_assist: true,
             shell_tiling_vim_keys: false,
             dock_tiling_pill: true,

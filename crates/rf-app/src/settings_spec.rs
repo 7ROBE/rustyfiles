@@ -427,6 +427,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_tiling_gap", Some(DockLook), Child),
     p("shell_tiling_active_border", Some(DockLook), Child),
     p("shell_tiling_shift_drag", Some(DockLook), Child),
+    p("shell_replace_windows_snap_layouts", Some(DockLook), Child),
     p("shell_snap_assist", Some(DockLook), Child),
     p("shell_tiling_vim_keys", Some(DockLook), Child),
     p("dock_tiling_pill", Some(DockLook), Child),

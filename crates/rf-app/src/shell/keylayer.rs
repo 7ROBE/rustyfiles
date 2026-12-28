@@ -1391,7 +1391,7 @@ fn apply(cx: &mut App, role: Role) {
                 true,
                 true,
                 String::new(),
-                (true, rf_core::tiling::TilingMode::Floating, 8i32, true, true, false, String::new(), String::new()),
+                (true, rf_core::tiling::TilingMode::Floating, 8i32, true, true, true, false, String::new(), String::new()),
                 rf_win::winanim::AnimConfig::default(),
             ),
             |s| {
@@ -1407,6 +1407,7 @@ fn apply(cx: &mut App, role: Role) {
                     crate::settings::WinAnimOpenClosePref::Slide => rf_win::winanim::OpenCloseStyle::Slide,
                     crate::settings::WinAnimOpenClosePref::SquareShatter => rf_win::winanim::OpenCloseStyle::SquareShatter,
                     crate::settings::WinAnimOpenClosePref::ThanosDissolve => rf_win::winanim::OpenCloseStyle::ThanosDissolve,
+                    crate::settings::WinAnimOpenClosePref::PerlinDissolve => rf_win::winanim::OpenCloseStyle::PerlinDissolve,
                     crate::settings::WinAnimOpenClosePref::RetroTvOff => rf_win::winanim::OpenCloseStyle::RetroTvOff,
                     crate::settings::WinAnimOpenClosePref::CyberGlitch => rf_win::winanim::OpenCloseStyle::CyberGlitch,
                     crate::settings::WinAnimOpenClosePref::PixelMelt => rf_win::winanim::OpenCloseStyle::PixelMelt,
@@ -1416,6 +1417,12 @@ fn apply(cx: &mut App, role: Role) {
                     crate::settings::WinAnimWorkspacePref::Slide => rf_win::winanim::WorkspaceStyle::Slide,
                     crate::settings::WinAnimWorkspacePref::Fade => rf_win::winanim::WorkspaceStyle::Fade,
                     crate::settings::WinAnimWorkspacePref::Off => rf_win::winanim::WorkspaceStyle::Off,
+                };
+                let dock_edge = match s.dock_position {
+                    crate::settings::DockPosition::Bottom => 0,
+                    crate::settings::DockPosition::Top => 1,
+                    crate::settings::DockPosition::Left => 2,
+                    crate::settings::DockPosition::Right => 3,
                 };
                 (
                     s.dock_own_control_centre,
@@ -1430,6 +1437,7 @@ fn apply(cx: &mut App, role: Role) {
                         s.shell_tiling_gap as i32,
                         s.shell_tiling_active_border,
                         s.shell_tiling_shift_drag,
+                        s.shell_replace_windows_snap_layouts,
                         s.shell_tiling_vim_keys,
                         s.shell_tiling_exclude.clone(),
                         s.tiling_custom_zones.clone(),
@@ -1442,11 +1450,12 @@ fn apply(cx: &mut App, role: Role) {
                         speed_pct: s.shell_win_anim_speed,
                         hide_to_tray: s.shell_win_anim_hide_to_tray,
                         pause_fullscreen: s.shell_win_anim_pause_fullscreen,
+                        dock_edge,
                     },
                 )
             },
         );
-    let (tiling_on, tiling_mode, tiling_gap, tiling_border, tiling_shift, tiling_vim, tiling_excl, tiling_zones) = tiling_cfg;
+    let (tiling_on, tiling_mode, tiling_gap, tiling_border, tiling_shift, tiling_replace_snap, tiling_vim, tiling_excl, tiling_zones) = tiling_cfg;
     if role == Role::Dock {
         static VDESK_INIT: std::sync::Once = std::sync::Once::new();
         VDESK_INIT.call_once(|| {
@@ -1458,8 +1467,7 @@ fn apply(cx: &mut App, role: Role) {
         rf_win::vdesktop::set_enabled(vdesktop_on);
         rf_win::winborders::sync(inv_borders, &inv_borders_excl);
         crate::tiling::init_drag_overlay_watcher(cx);
-        rf_win::tiling::sync(tiling_on, tiling_mode, tiling_gap, tiling_border, tiling_shift, &tiling_excl, &tiling_zones);
-        crate::winanim_overlay::init_watcher(cx);
+        rf_win::tiling::sync(tiling_on, tiling_mode, tiling_gap, tiling_border, tiling_shift, tiling_replace_snap, &tiling_excl, &tiling_zones);
         rf_win::winanim::sync(anim_cfg);
     }
     // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)

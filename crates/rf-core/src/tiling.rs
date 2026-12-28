@@ -386,6 +386,10 @@ impl TilingManager {
         self.floating.contains(&hwnd)
     }
 
+    pub fn has_window(&self, key: WorkspaceKey, hwnd: isize) -> bool {
+        self.workspaces.get(&key).is_some_and(|ws| ws.windows.contains(&hwnd))
+    }
+
     /// Toggles explicit floating state for `hwnd`. Returns `true` if now floating.
     pub fn toggle_float(&mut self, hwnd: isize) -> bool {
         if self.floating.contains(&hwnd) {

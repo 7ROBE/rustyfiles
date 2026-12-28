@@ -1,18 +1,21 @@
-//! Win32 event-driven Hybrid Window Tiling & Shift-Drag Drop-Zone engine (`rf-win`).
+//! Win32 event-driven Hybrid Window Tiling, Shift-Drag Zones & Maximize-Hover Snap Layouts engine (`rf-win`).
 //!
-//! Pure Rust, zero DLL injection, 0% idle CPU:
-//! - Uses `SetWinEventHook` (`EVENT_OBJECT_SHOW`, `EVENT_OBJECT_DESTROY`, `EVENT_SYSTEM_FOREGROUND`,
-//!   `EVENT_SYSTEM_MINIMIZESTART/END`, `EVENT_SYSTEM_MOVESIZESTART/END`) to maintain auto-tiled
-//!   workspaces (`BSP`, `MasterStack`, `Columns`, `Monocle`) per `(monitor, virtual_desktop)`.
-//! - Applies DWM `DWMWA_EXTENDED_FRAME_BOUNDS` border compensation so tiled windows align cleanly
-//!   with razor-sharp pixel gaps.
+//! Pure Rust, zero DLL injection:
+//! - Uses `SetWinEventHook` (`EVENT_OBJECT_SHOW`, `EVENT_OBJECT_DESTROY`, `EVENT_OBJECT_UNCLOAKED`,
+//!   `EVENT_SYSTEM_FOREGROUND`, `EVENT_SYSTEM_MINIMIZESTART/END`, `EVENT_SYSTEM_MOVESIZESTART/END`)
+//!   to maintain auto-tiled workspaces (`BSP`, `MasterStack`, `Columns`, `Monocle`) per `(monitor, desktop)`.
+//! - Catches newly launched windows (including `Win+E` RustyFiles, Electron, Chromium, and UWP apps)
+//!   on BOTH `SHOW`/`UNCLOAKED` and first `FOREGROUND`, running an atomic `BeginDeferWindowPos` batch
+//!   plus a single coalesced settle pass so apps restoring saved bounds never escape BSP tiling.
+//! - Replaces Windows 11's dark-grey Maximize-button Snap Layouts flyout (`EnableSnapAssistFlyout` /
+//!   `EnableSnapBar`) with RustyFiles' own HyperGlass Snap Layouts flyout anchored beneath `HTMAXBUTTON`
+//!   (and cleanly restores Windows' original registry values if disabled or on shell shutdown).
 //! - Coordinates focused-window accent borders cleanly with `crate::winborders::set_active_override`.
-//! - Drives an on-demand Shift-drag timer (active ONLY while dragging a window) to report live
-//!   hovered drop zones to `rf-app`'s transparent HyperGlass overlay and snap cleanly on release.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rf_core::tiling::{
@@ -25,14 +28,16 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SW_RESTORE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_TIMER,
-    WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    BeginDeferWindowPos, DeferWindowPos, DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+    EndDeferWindowPos, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTMAXBUTTON, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SMTO_ABORTIFHUNG,
+    SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCHITTEST,
+    WM_QUIT, WM_TIMER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    WindowFromPoint,
 };
 
 use crate::dock::layout::Rect;
@@ -43,8 +48,10 @@ use crate::switcher::{ComRoute, Options, is_shell_window};
 pub const DEFAULT_EXCLUDED: &[&str] = &["Taskmgr.exe", "SnippingTool.exe"];
 
 const VK_SHIFT_I32: i32 = 0x10;
-const DRAG_TIMER_ID: usize = 1;
-const DRAG_POLL_MS: u32 = 30;
+const DRAG_POLL_MS: u32 = 25;
+const HOVER_POLL_MS: u32 = 160;
+const MAX_HOVER_DWELL_MS: u64 = 340;
+const EXPLORER_ADV_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 
 /// Live configuration mirrored from Settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +61,7 @@ pub struct Config {
     pub gap: i32,
     pub active_border: bool,
     pub shift_drag: bool,
+    pub replace_windows_snap_layouts: bool,
     pub exclusions: Vec<String>,
     pub custom_zones: Vec<ZoneRect>,
 }
@@ -66,13 +74,14 @@ impl Default for Config {
             gap: 8,
             active_border: true,
             shift_drag: true,
+            replace_windows_snap_layouts: true,
             exclusions: DEFAULT_EXCLUDED.iter().map(|s| s.to_string()).collect(),
             custom_zones: default_custom_zones(),
         }
     }
 }
 
-/// Live snapshot for the Shift-drag transparent HyperGlass drop-zone overlay.
+/// Live snapshot for the Shift-drag / top-edge transparent HyperGlass drop-zone overlay.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragOverlayState {
     pub hwnd: isize,
@@ -84,13 +93,39 @@ pub struct DragOverlayState {
     pub gap: i32,
 }
 
+/// Request sent to `rf-app::tiling` when hovering a window's Maximize button (`HTMAXBUTTON`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapFlyoutRequest {
+    pub target_hwnd: isize,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub monitor: isize,
+    pub from_hover: bool,
+}
+
+#[derive(Default)]
+struct SavedWindowsSnapReg {
+    saved: bool,
+    flyout: Option<u32>,
+    bar: Option<u32>,
+}
+
+struct HoverTrack {
+    hwnd: isize,
+    since: Instant,
+    fired: bool,
+}
+
 struct Engine {
     cfg: Config,
     mgr: TilingManager,
     drag_overlay: Option<DragOverlayState>,
     drag_listener: Option<Arc<dyn Fn() + Send + Sync>>,
+    flyout_request: Option<SnapFlyoutRequest>,
+    flyout_listener: Option<Arc<dyn Fn() + Send + Sync>>,
+    hover: Option<HoverTrack>,
+    saved_reg: SavedWindowsSnapReg,
     thread: Option<JoinHandle<()>>,
-    /// Guard to suppress recursive retiles triggered by our own `SetWindowPos`.
     applying: bool,
 }
 
@@ -98,8 +133,10 @@ static ENGINE: OnceLock<Mutex<Engine>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static REV: AtomicU64 = AtomicU64::new(1);
+static RETILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static DRAG_HWND: AtomicIsize = AtomicIsize::new(0);
-static DRAG_TIMER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DRAG_TIMER_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HOVER_TIMER_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn engine() -> &'static Mutex<Engine> {
     ENGINE.get_or_init(|| {
@@ -110,6 +147,10 @@ fn engine() -> &'static Mutex<Engine> {
             mgr,
             drag_overlay: None,
             drag_listener: None,
+            flyout_request: None,
+            flyout_listener: None,
+            hover: None,
+            saved_reg: SavedWindowsSnapReg::default(),
             thread: None,
             applying: false,
         })
@@ -149,9 +190,48 @@ fn notify_drag_listener() {
     }
 }
 
-/// Current Shift-drag drop-zone overlay state (`None` when not Shift-dragging).
+/// Registers a wake callback notified when hovering a Maximize button triggers Snap Layouts.
+pub fn set_flyout_listener(cb: Arc<dyn Fn() + Send + Sync>) {
+    engine().lock().flyout_listener = Some(cb);
+}
+
+pub fn take_flyout_request() -> Option<SnapFlyoutRequest> {
+    engine().lock().flyout_request.take()
+}
+
+/// Current Shift-drag drop-zone overlay state (`None` when not dragging in a zone).
 pub fn drag_overlay_state() -> Option<DragOverlayState> {
     engine().lock().drag_overlay.clone()
+}
+
+/// Suppresses or restores Windows 11's built-in grey Maximize-hover Snap Layouts flyout & top Snap Bar.
+fn sync_windows_snap_registry(replace: bool) {
+    let mut e = engine().lock();
+    if replace {
+        if !e.saved_reg.saved {
+            if let Ok(key) = windows_registry::CURRENT_USER.open(EXPLORER_ADV_KEY) {
+                e.saved_reg.flyout = key.get_u32("EnableSnapAssistFlyout").ok();
+                e.saved_reg.bar = key.get_u32("EnableSnapBar").ok();
+            }
+            e.saved_reg.saved = true;
+        }
+        if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
+            let _ = key.set_u32("EnableSnapAssistFlyout", 0);
+            let _ = key.set_u32("EnableSnapBar", 0);
+        }
+    } else if e.saved_reg.saved {
+        if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
+            match e.saved_reg.flyout {
+                Some(v) => { let _ = key.set_u32("EnableSnapAssistFlyout", v); }
+                None => { let _ = key.remove_value("EnableSnapAssistFlyout"); }
+            }
+            match e.saved_reg.bar {
+                Some(v) => { let _ = key.set_u32("EnableSnapBar", v); }
+                None => { let _ = key.remove_value("EnableSnapBar"); }
+            }
+        }
+        e.saved_reg = SavedWindowsSnapReg::default();
+    }
 }
 
 fn to_tile_rect(r: Rect) -> TileRect {
@@ -185,7 +265,6 @@ pub fn is_tileable_style(style: u32, ex_style: u32, is_shell: bool, exe: Option<
     if style & WS_CHILD.0 != 0 || ex_style & WS_EX_TOOLWINDOW.0 != 0 {
         return false;
     }
-    // Must be a resizable top-level application window (skips fixed dialogs, splash screens, popups).
     if style & WS_THICKFRAME.0 == 0 || (style & (WS_CAPTION.0 | WS_MAXIMIZEBOX.0) == 0) {
         return false;
     }
@@ -249,7 +328,17 @@ fn dwm_frame_margins(h: HWND) -> (i32, i32, i32, i32) {
         )
         .is_ok()
     };
-    if !ok {
+    if !ok || ext_r.right <= ext_r.left || ext_r.bottom <= ext_r.top {
+        return (0, 0, 0, 0);
+    }
+    // Reject uninitialized / stale DWM bounds that lie outside the current window rect (happens on
+    // brand-new Win+E windows before DWM finishes composing frame 1, which would otherwise clamp
+    // `mr`/`mb` to +24px and oversize the window past its BSP cell).
+    if ext_r.left < win_r.left - 2
+        || ext_r.right > win_r.right + 2
+        || ext_r.top < win_r.top - 2
+        || ext_r.bottom > win_r.bottom + 2
+    {
         return (0, 0, 0, 0);
     }
     let ml = (ext_r.left - win_r.left).clamp(0, 24);
@@ -276,7 +365,68 @@ pub fn snap_window_to_rect(raw: isize, target: TileRect) -> bool {
     let y = target.top - mt;
     let w = (target.width() + ml + mr).max(120);
     let h_px = (target.height() + mt + mb).max(80);
-    unsafe { SetWindowPos(h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_ok() }
+    unsafe { SetWindowPos(h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() }
+}
+
+/// Applies a whole monitor's tiling layout atomically via `BeginDeferWindowPos` / `EndDeferWindowPos`
+/// so all tiled windows snap cleanly in a single DWM frame with zero staggered flicker.
+fn apply_placements_atomic(placements: &[(isize, TileRect)]) {
+    if placements.is_empty() {
+        return;
+    }
+    // First restore any maximized/minimized windows so `dwm_frame_margins` reads true normal borders.
+    for &(raw, _) in placements {
+        if raw != 0 && is_alive(raw) {
+            let h = hwnd_of(raw);
+            if unsafe { IsZoomed(h) }.as_bool() || unsafe { IsIconic(h) }.as_bool() {
+                unsafe {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+            }
+        }
+    }
+    let mut hdwp = unsafe { BeginDeferWindowPos(placements.len() as i32) }.ok();
+    for &(raw, target) in placements {
+        if raw == 0 || !is_alive(raw) || is_shell_window(raw) {
+            continue;
+        }
+        let h = hwnd_of(raw);
+        let (ml, mt, mr, mb) = dwm_frame_margins(h);
+        let x = target.left - ml;
+        let y = target.top - mt;
+        let w = (target.width() + ml + mr).max(120);
+        let h_px = (target.height() + mt + mb).max(80);
+        // Skip windows already settled within ±1px so coalesced follow-up passes cause zero flicker.
+        let mut cur_r = RECT::default();
+        if unsafe { GetWindowRect(h, &mut cur_r) }.is_ok()
+            && (cur_r.left - x).abs() <= 1
+            && (cur_r.top - y).abs() <= 1
+            && ((cur_r.right - cur_r.left) - w).abs() <= 1
+            && ((cur_r.bottom - cur_r.top) - h_px).abs() <= 1
+        {
+            continue;
+        }
+        if let Some(cur) = hdwp {
+            match unsafe { DeferWindowPos(cur, h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE) } {
+                Ok(next) => hdwp = Some(next),
+                Err(_) => {
+                    hdwp = None;
+                    unsafe {
+                        let _ = SetWindowPos(h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
+            }
+        } else {
+            unsafe {
+                let _ = SetWindowPos(h, None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+    if let Some(cur) = hdwp {
+        unsafe {
+            let _ = EndDeferWindowPos(cur);
+        }
+    }
 }
 
 fn accent_colorref() -> u32 {
@@ -317,6 +467,24 @@ fn visible_tileable_on_monitor(mon: isize, exclusions: &[String]) -> Vec<isize> 
         .collect()
 }
 
+/// Schedules an immediate retile plus one coalesced 110ms settle retile on `mon` so newly opened
+/// windows (like `Win+E` RustyFiles, Brave, or Electron apps) snap immediately into BSP even if
+/// the app restores its own saved window rect moments after `ShowWindow`.
+pub fn schedule_retile(mon: isize) {
+    let seq = RETILE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    std::thread::spawn(move || {
+        retile_monitor(mon);
+        std::thread::sleep(Duration::from_millis(110));
+        if RETILE_SEQ.load(Ordering::Acquire) == seq {
+            retile_monitor(mon);
+            std::thread::sleep(Duration::from_millis(170));
+            if RETILE_SEQ.load(Ordering::Acquire) == seq {
+                retile_monitor(mon);
+            }
+        }
+    });
+}
+
 /// Re-applies the active auto-tiling layout on monitor `mon` (no-op in Floating mode or fullscreen).
 pub fn retile_monitor(mon: isize) {
     let Some(screen) = winmove::screens().into_iter().find(|s| s.handle == mon) else { return };
@@ -344,9 +512,7 @@ pub fn retile_monitor(mon: isize) {
         e.mgr.sync_windows(key, &visible);
         e.mgr.compute_layout(key, to_tile_rect(screen.work))
     };
-    for (h, rect) in placements {
-        snap_window_to_rect(h, rect);
-    }
+    apply_placements_atomic(&placements);
     engine().lock().applying = false;
     update_active_border_for(crate::dock::foreground_root());
 }
@@ -361,6 +527,17 @@ fn retile_all_auto_monitors() {
 pub fn mode_for_monitor(mon: isize) -> TilingMode {
     let key = WorkspaceKey { monitor: mon, desktop: crate::vdesktop::active_index() };
     engine().lock().mgr.mode(key)
+}
+
+/// Returns true if auto-tiling is currently active on the monitor under the cursor or primary monitor.
+pub fn is_auto_tiling_active_for_new_window() -> Option<isize> {
+    let (screen, _, _) = screen_at_cursor()?;
+    let enabled = engine().lock().cfg.enabled;
+    if enabled && mode_for_monitor(screen.handle).is_auto() {
+        Some(screen.handle)
+    } else {
+        None
+    }
 }
 
 /// Returns the active tiling mode on the primary monitor (for the Dock pill badge).
@@ -456,7 +633,6 @@ fn current_placements_for(fg: isize) -> Option<(Screen, WorkspaceKey, Vec<(isize
         };
         Some((screen, key, placements))
     } else {
-        // Even in Floating mode, directional focus works across real window rectangles on this monitor!
         let listing = crate::switcher::list(ComRoute::OwnThread, Options::default());
         let mut placements = Vec::new();
         for it in listing.items {
@@ -507,7 +683,6 @@ pub fn resize_focused(delta: f32) {
 }
 
 /// Snaps `target_hwnd` (or foreground if 0) to normalized zone `zone` on its monitor.
-/// Returns `(hwnd, snapped_rect, work_rect)` for optional Snap Assist.
 pub fn snap_to_zone(target_hwnd: isize, zone: ZoneRect) -> Option<(isize, TileRect, TileRect)> {
     let h = if target_hwnd != 0 { target_hwnd } else { crate::dock::foreground_root() };
     if h == 0 || !is_alive(h) || is_shell_window(h) {
@@ -545,7 +720,7 @@ pub fn on_desktop_changed() {
         return;
     }
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(45));
         retile_all_auto_monitors();
         update_active_border_for(crate::dock::foreground_root());
     });
@@ -557,24 +732,21 @@ fn poll_shift_drag() {
         clear_drag_overlay();
         return;
     }
-    let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT_I32) } < 0;
-    if !shift_down {
-        clear_drag_overlay();
-        return;
-    }
     let Some((screen, cx, cy)) = screen_at_cursor() else {
         clear_drag_overlay();
         return;
     };
-    let (zones, gap) = {
+    let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT_I32) } < 0;
+    let at_top_edge = cy <= screen.work.top + 10;
+    let (enabled, shift_drag, replace_snap, zones, gap) = {
         let e = engine().lock();
-        if !e.cfg.enabled || !e.cfg.shift_drag {
-            drop(e);
-            clear_drag_overlay();
-            return;
-        }
-        (e.cfg.custom_zones.clone(), e.cfg.gap)
+        (e.cfg.enabled, e.cfg.shift_drag, e.cfg.replace_windows_snap_layouts, e.cfg.custom_zones.clone(), e.cfg.gap)
     };
+    let show_zones = enabled && ((shift_drag && shift_down) || (replace_snap && at_top_edge));
+    if !show_zones {
+        clear_drag_overlay();
+        return;
+    }
     let work = to_tile_rect(screen.work);
     let hovered = hit_zone(&zones, work, gap, gap, cx, cy);
     let scale = crate::dock::monitors::displays()
@@ -593,6 +765,91 @@ fn poll_shift_drag() {
     };
     if changed {
         notify_drag_listener();
+    }
+}
+
+/// Lightweight Maximize-button hover detector replacing Windows 11's dark-grey Snap Layouts flyout.
+/// Returns immediately in <2 µs whenever the cursor is outside the foreground window's top-right titlebar strip.
+fn poll_maximize_hover() {
+    if DRAG_HWND.load(Ordering::Relaxed) != 0 {
+        engine().lock().hover = None;
+        return;
+    }
+    let (enabled, replace, exclusions) = {
+        let e = engine().lock();
+        (e.cfg.enabled, e.cfg.replace_windows_snap_layouts, e.cfg.exclusions.clone())
+    };
+    if !enabled || !replace {
+        engine().lock().hover = None;
+        return;
+    }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return;
+    }
+    // Check whichever visible top-level window is directly under the cursor (works on both focused
+    // and unfocused windows, matching Windows 11's own Snap Layouts hover behavior).
+    let raw_under = unsafe { WindowFromPoint(pt) };
+    if raw_under.0.is_null() {
+        engine().lock().hover = None;
+        return;
+    }
+    let root = unsafe { GetAncestor(raw_under, GA_ROOT) };
+    let fg = if !root.0.is_null() { root.0 as isize } else { raw_under.0 as isize };
+    if fg == 0 || is_shell_window(fg) || !is_tileable_hwnd(fg, &exclusions) {
+        engine().lock().hover = None;
+        return;
+    }
+    let mut wr = RECT::default();
+    if unsafe { GetWindowRect(hwnd_of(fg), &mut wr) }.is_err() {
+        return;
+    }
+    // Fast bounding reject: only query WM_NCHITTEST if cursor is inside the top-right 200×64 px titlebar zone.
+    if pt.x < wr.right - 200 || pt.x > wr.right || pt.y < wr.top || pt.y > wr.top + 64 {
+        engine().lock().hover = None;
+        return;
+    }
+    let mut hit: usize = 0;
+    let lparam = ((pt.y as u16 as usize) << 16) | (pt.x as u16 as usize);
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd_of(fg),
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM(lparam as isize),
+            SMTO_ABORTIFHUNG,
+            15,
+            Some(&mut hit),
+        )
+    };
+    if ok.0 == 0 || hit as u32 != HTMAXBUTTON {
+        engine().lock().hover = None;
+        return;
+    }
+    let listener = {
+        let mut e = engine().lock();
+        let now = Instant::now();
+        let tr = e.hover.get_or_insert(HoverTrack { hwnd: fg, since: now, fired: false });
+        if tr.hwnd != fg {
+            *tr = HoverTrack { hwnd: fg, since: now, fired: false };
+            return;
+        }
+        if tr.fired || now.duration_since(tr.since) < Duration::from_millis(MAX_HOVER_DWELL_MS) {
+            return;
+        }
+        tr.fired = true;
+        let mon = crate::switcher::monitor_handle_of_window(fg);
+        e.flyout_request = Some(SnapFlyoutRequest {
+            target_hwnd: fg,
+            anchor_x: pt.x,
+            anchor_y: wr.top + 42,
+            monitor: mon,
+            from_hover: true,
+        });
+        e.flyout_listener.clone()
+    };
+    if let Some(cb) = listener {
+        cb();
     }
 }
 
@@ -618,27 +875,56 @@ unsafe extern "system" fn winevent_proc(
     let raw = hwnd.0 as isize;
     match event {
         EVENT_SYSTEM_FOREGROUND => {
-            update_active_border_for(raw);
+            // If a newly opened window (e.g. Win+E RustyFiles, Brave, Electron) became foreground on
+            // an auto-tiling monitor and wasn't tracked yet, tile it immediately!
+            let need_tile = if !is_shell_window(raw) {
+                if let Some(s) = monitor_of(raw) {
+                    let key = WorkspaceKey { monitor: s.handle, desktop: crate::vdesktop::active_index() };
+                    let (auto, tracked, floating, excl) = {
+                        let e = engine().lock();
+                        (
+                            e.cfg.enabled && e.mgr.mode(key).is_auto(),
+                            e.mgr.has_window(key, raw),
+                            e.mgr.is_floating(raw),
+                            e.cfg.exclusions.clone(),
+                        )
+                    };
+                    if auto && !tracked && !floating && is_tileable_hwnd(raw, &excl) {
+                        Some(s.handle)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(mon) = need_tile {
+                schedule_retile(mon);
+            } else {
+                update_active_border_for(raw);
+            }
         }
         EVENT_SYSTEM_MOVESIZESTART => {
-            let (enabled, shift_drag, exclusions) = {
+            let (enabled, shift_drag, replace_snap, exclusions) = {
                 let e = engine().lock();
-                (e.cfg.enabled, e.cfg.shift_drag, e.cfg.exclusions.clone())
+                (e.cfg.enabled, e.cfg.shift_drag, e.cfg.replace_windows_snap_layouts, e.cfg.exclusions.clone())
             };
-            if enabled && shift_drag && is_tileable_hwnd(raw, &exclusions) {
+            if enabled && (shift_drag || replace_snap) && is_tileable_hwnd(raw, &exclusions) {
                 DRAG_HWND.store(raw, Ordering::SeqCst);
-                if !DRAG_TIMER_ACTIVE.swap(true, Ordering::SeqCst) {
-                    unsafe {
-                        let _ = SetTimer(None, DRAG_TIMER_ID, DRAG_POLL_MS, None);
-                    }
+                if DRAG_TIMER_ID.load(Ordering::SeqCst) == 0 {
+                    let tid = unsafe { SetTimer(None, 0, DRAG_POLL_MS, None) };
+                    DRAG_TIMER_ID.store(tid, Ordering::SeqCst);
                 }
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             let drag_h = DRAG_HWND.swap(0, Ordering::SeqCst);
-            if DRAG_TIMER_ACTIVE.swap(false, Ordering::SeqCst) {
+            let dt = DRAG_TIMER_ID.swap(0, Ordering::SeqCst);
+            if dt != 0 {
                 unsafe {
-                    let _ = KillTimer(None, DRAG_TIMER_ID);
+                    let _ = KillTimer(None, dt);
                 }
             }
             let drop_target = { engine().lock().drag_overlay.take() };
@@ -656,17 +942,24 @@ unsafe extern "system" fn winevent_proc(
                 }
             }
             if let Some(s) = monitor_of(raw) {
-                retile_monitor(s.handle);
+                let key = WorkspaceKey { monitor: s.handle, desktop: crate::vdesktop::active_index() };
+                if engine().lock().mgr.mode(key).is_auto() {
+                    schedule_retile(s.handle);
+                }
             }
         }
         EVENT_OBJECT_SHOW
+        | EVENT_OBJECT_UNCLOAKED
         | EVENT_OBJECT_DESTROY
         | EVENT_SYSTEM_MINIMIZESTART
         | EVENT_SYSTEM_MINIMIZEEND => {
+            if is_shell_window(raw) {
+                return;
+            }
             if let Some(s) = monitor_of(raw) {
                 let key = WorkspaceKey { monitor: s.handle, desktop: crate::vdesktop::active_index() };
                 if engine().lock().mgr.mode(key).is_auto() {
-                    retile_monitor(s.handle);
+                    schedule_retile(s.handle);
                 }
             }
         }
@@ -686,19 +979,30 @@ fn start_hook_thread() {
         let hooks = [
             unsafe { SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, None, Some(winevent_proc), 0, 0, flags) },
+            unsafe { SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, Some(winevent_proc), 0, 0, flags) },
             unsafe { SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, None, Some(winevent_proc), 0, 0, flags) },
         ];
+        let ht = unsafe { SetTimer(None, 0, HOVER_POLL_MS, None) };
+        HOVER_TIMER_ID.store(ht, Ordering::SeqCst);
 
         retile_all_auto_monitors();
         update_active_border_for(crate::dock::foreground_root());
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-            if msg.message == WM_TIMER && DRAG_HWND.load(Ordering::Relaxed) != 0 {
-                poll_shift_drag();
-                continue;
+            if msg.message == WM_TIMER {
+                let dt = DRAG_TIMER_ID.load(Ordering::Relaxed);
+                let ht_cur = HOVER_TIMER_ID.load(Ordering::Relaxed);
+                if dt != 0 && msg.wParam.0 == dt && DRAG_HWND.load(Ordering::Relaxed) != 0 {
+                    poll_shift_drag();
+                    continue;
+                }
+                if ht_cur != 0 && msg.wParam.0 == ht_cur {
+                    poll_maximize_hover();
+                    continue;
+                }
             }
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -706,9 +1010,16 @@ fn start_hook_thread() {
             }
         }
 
-        if DRAG_TIMER_ACTIVE.swap(false, Ordering::SeqCst) {
+        let ht_end = HOVER_TIMER_ID.swap(0, Ordering::SeqCst);
+        if ht_end != 0 {
             unsafe {
-                let _ = KillTimer(None, DRAG_TIMER_ID);
+                let _ = KillTimer(None, ht_end);
+            }
+        }
+        let dt_end = DRAG_TIMER_ID.swap(0, Ordering::SeqCst);
+        if dt_end != 0 {
+            unsafe {
+                let _ = KillTimer(None, dt_end);
             }
         }
         for hook in hooks {
@@ -742,7 +1053,17 @@ fn stop_hook_thread() {
 }
 
 /// Synchronizes the Tiling Manager with Settings. Non-blocking.
-pub fn sync(enabled: bool, default_mode: TilingMode, gap: i32, active_border: bool, shift_drag: bool, raw_exclusions: &str, raw_zones: &str) {
+#[allow(clippy::too_many_arguments)]
+pub fn sync(
+    enabled: bool,
+    default_mode: TilingMode,
+    gap: i32,
+    active_border: bool,
+    shift_drag: bool,
+    replace_windows_snap_layouts: bool,
+    raw_exclusions: &str,
+    raw_zones: &str,
+) {
     let mut exclusions = parse_exclusions(raw_exclusions);
     if raw_exclusions.trim().is_empty() {
         exclusions = DEFAULT_EXCLUDED.iter().map(|s| s.to_string()).collect();
@@ -754,6 +1075,7 @@ pub fn sync(enabled: bool, default_mode: TilingMode, gap: i32, active_border: bo
         gap: gap.clamp(0, 48),
         active_border,
         shift_drag,
+        replace_windows_snap_layouts,
         exclusions,
         custom_zones,
     };
@@ -768,6 +1090,7 @@ pub fn sync(enabled: bool, default_mode: TilingMode, gap: i32, active_border: bo
         e.mgr.custom_zones = next_cfg.custom_zones;
         changed
     };
+    sync_windows_snap_registry(enabled && replace_windows_snap_layouts);
     if !changed && (enabled == RUNNING.load(Ordering::Relaxed)) {
         return;
     }
@@ -786,10 +1109,11 @@ pub fn sync(enabled: bool, default_mode: TilingMode, gap: i32, active_border: bo
     }
 }
 
-/// Clean shutdown called on shell host exit or panic.
+/// Clean shutdown called on shell host exit or panic. Restores Windows' snap flyout registry keys cleanly.
 pub fn shutdown() {
     clear_drag_overlay();
     stop_hook_thread();
+    sync_windows_snap_registry(false);
     crate::winborders::set_active_override(None);
 }
 
