@@ -80,14 +80,40 @@ pub fn is_protected_drive_letter(letter: char, sys_drive: char) -> bool {
     !up.is_ascii_alphabetic() || up == sys_drive.to_ascii_uppercase() || up == 'C'
 }
 
-/// Strips characters illegal in Windows volume labels and truncates to the filesystem's limit. Pure.
+/// Strips characters illegal in Windows volume labels or `cmd.exe` command lines and truncates to the filesystem's limit. Pure.
 pub fn sanitize_volume_label(raw: &str, fs: FormatFs) -> String {
-    let illegal = |c: char| matches!(c, '*' | '?' | '/' | '\\' | '|' | '.' | ',' | ';' | ':' | '+' | '=' | '[' | ']' | '<' | '>' | '"' | '\t' | '\r' | '\n');
-    raw.trim()
+    let illegal = |c: char| {
+        matches!(
+            c,
+            '*' | '?' | '/' | '\\' | '|' | '.' | ',' | ';' | ':' | '+' | '=' | '[' | ']' | '<' | '>' | '"' | '&' | '%' | '^' | '!' | '`' | '\t' | '\r' | '\n'
+        )
+    };
+    let cleaned: String = raw
+        .trim()
         .chars()
         .filter(|&c| !c.is_control() && !illegal(c))
         .take(fs.max_label_len())
-        .collect()
+        .collect();
+    cleaned.trim_end().to_string()
+}
+
+fn format_alloc_flag(a: u32) -> anyhow::Result<String> {
+    let s = match a {
+        512 => "512",
+        1024 => "1024",
+        2048 => "2048",
+        4096 => "4096",
+        8192 => "8192",
+        16384 => "16K",
+        32768 => "32K",
+        65536 => "64K",
+        131072 => "128K",
+        262144 => "256K",
+        524288 => "512K",
+        1048576 => "1M",
+        _ => anyhow::bail!("Unsupported allocation unit size: {a}"),
+    };
+    Ok(format!("/A:{s}"))
 }
 
 /// Validates `opts` and builds the exact argument list for `format.com`. Pure.
@@ -98,19 +124,46 @@ pub fn build_format_args(opts: &FormatOptions, sys_drive: char) -> anyhow::Resul
     }
     let mut args = vec![format!("{letter}:"), format!("/FS:{}", opts.fs.cli_name())];
     let label = sanitize_volume_label(&opts.label, opts.fs);
-    args.push(format!("/V:{label}"));
+    if !label.is_empty() {
+        args.push(format!("/V:{label}"));
+    }
     if let Some(a) = opts.allocation_bytes {
-        let valid = matches!(a, 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576);
-        if !valid {
-            anyhow::bail!("Unsupported allocation unit size: {a}");
-        }
-        args.push(format!("/A:{a}"));
+        args.push(format_alloc_flag(a)?);
     }
     if opts.quick {
         args.push("/Q".into());
     }
+    args.push("/X".into());
     args.push("/Y".into());
     Ok(args)
+}
+
+/// Builds the `/d /c "..."` parameter string for launching `format.com` through elevated `cmd.exe`.
+///
+/// WHY `cmd.exe` instead of `ShellExecuteExW("runas", "format.com")`: Windows' `comfile` registry
+/// class has no `runas` verb, so calling `ShellExecuteExW("runas", format.com)` fails with
+/// `SE_ERR_NOASSOC` ("This file does not have an app associated with it"). `cmd.exe` is an `.exe`
+/// (`exefile`), which always supports `runas`. Pure.
+pub fn build_cmd_format_params(format_exe: &Path, args: &[String], log_path: &Path) -> String {
+    let quoted_args = args
+        .iter()
+        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "/d /c \"\"{}\" {} > \"{}\" 2>&1\"",
+        format_exe.display(),
+        quoted_args,
+        log_path.display()
+    )
+}
+
+fn summarize_format_log(raw: &str) -> Option<String> {
+    raw.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.ends_with("percent completed.") && !l.starts_with("The type of the file system"))
+        .next_back()
+        .map(|s| s.to_string())
 }
 
 /// Reads volume metadata for `letter` (blocking Win32 — call off the UI thread).
@@ -173,9 +226,9 @@ pub fn inspect_volume(letter: char) -> Option<VolumeInfo> {
     })
 }
 
-/// Formats `opts.letter` via elevated `format.com` (blocking — call off the UI thread).
-/// Refuses protected system drives. Waits for completion and returns an error if UAC is cancelled
-/// or `format.com` exits non-zero.
+/// Formats `opts.letter` via elevated `cmd.exe /d /c format.com` (blocking — call off the UI thread).
+/// Refuses protected system drives. Waits for completion and returns an error (including `format.com`'s
+/// diagnostic line if available) if UAC is cancelled or formatting fails.
 pub fn format_volume(opts: &FormatOptions) -> anyhow::Result<()> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
@@ -184,16 +237,20 @@ pub fn format_volume(opts: &FormatOptions) -> anyhow::Result<()> {
     use windows::core::{PCWSTR, w};
 
     let args = build_format_args(opts, system_drive_letter())?;
-    let param_str = args
-        .iter()
-        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let format_exe = std::env::var_os("SystemRoot")
+    let sys_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\format.com");
-    let exe_w = crate::wide::wide(&format_exe);
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let cmd_exe = sys_root.join(r"System32\cmd.exe");
+    let format_exe = sys_root.join(r"System32\format.com");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let log_path = std::env::temp_dir().join(format!("rf-fmt-{}-{stamp}.log", std::process::id()));
+    let _ = std::fs::remove_file(&log_path);
+
+    let param_str = build_cmd_format_params(&format_exe, &args, &log_path);
+    let exe_w = crate::wide::wide(&cmd_exe);
     let params_w = crate::wide::wide(&param_str);
 
     let mut sei = SHELLEXECUTEINFOW {
@@ -208,13 +265,19 @@ pub fn format_volume(opts: &FormatOptions) -> anyhow::Result<()> {
     unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| anyhow::anyhow!("Elevation cancelled or failed: {e}"))?;
     let proc = sei.hProcess;
     if proc.is_invalid() {
+        let _ = std::fs::remove_file(&log_path);
         anyhow::bail!("Format process did not start");
     }
     unsafe { WaitForSingleObject(proc, INFINITE) };
     let mut exit_code = 1u32;
     let _ = unsafe { GetExitCodeProcess(proc, &mut exit_code) };
     let _ = unsafe { CloseHandle(proc) };
+    let log_text = std::fs::read_to_string(&log_path).ok();
+    let _ = std::fs::remove_file(&log_path);
     if exit_code != 0 {
+        if let Some(detail) = log_text.as_deref().and_then(summarize_format_log) {
+            anyhow::bail!("{detail}");
+        }
         anyhow::bail!("format.com exited with code {exit_code}");
     }
     Ok(())
@@ -373,7 +436,23 @@ mod tests {
             quick: true,
         };
         let args = build_format_args(&ok, 'C').unwrap();
-        assert_eq!(args, vec!["E:", "/FS:FAT32", "/V:MyUSBDriveL", "/A:4096", "/Q", "/Y"]);
+        assert_eq!(args, vec!["E:", "/FS:FAT32", "/V:MyUSBDriveL", "/A:4096", "/Q", "/X", "/Y"]);
+
+        let ok_64k = FormatOptions {
+            letter: 'f',
+            fs: FormatFs::ExFat,
+            label: "New Volume & %TEMP%".into(),
+            allocation_bytes: Some(65536),
+            quick: true,
+        };
+        let args_64k = build_format_args(&ok_64k, 'C').unwrap();
+        assert_eq!(args_64k, vec!["F:", "/FS:exFAT", "/V:New Volume", "/A:64K", "/Q", "/X", "/Y"]);
+        let cmd = build_cmd_format_params(
+            Path::new(r"C:\Windows\System32\format.com"),
+            &args_64k,
+            Path::new(r"C:\Users\D H O\AppData\Local\Temp\rf-fmt.log"),
+        );
+        assert!(cmd.starts_with("/d /c \"\"C:\\Windows\\System32\\format.com\" F: /FS:exFAT \"/V:New Volume\" /A:64K /Q /X /Y > \"C:\\Users\\D H O\\AppData\\Local\\Temp\\rf-fmt.log\" 2>&1\""));
     }
 
     #[test]

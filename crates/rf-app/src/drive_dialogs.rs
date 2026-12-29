@@ -23,11 +23,14 @@ pub const MAP_DRIVE_ARG: &str = "--map-drive";
 fn fmt_bytes(b: u64) -> String {
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
     let f = b as f64;
     if f >= GB {
         format!("{:.1} GB", f / GB)
     } else if f >= MB {
         format!("{:.0} MB", f / MB)
+    } else if f >= KB {
+        format!("{:.0} KB", f / KB)
     } else {
         format!("{b} B")
     }
@@ -60,7 +63,7 @@ pub fn open_format(letter: char, cx: &mut App) {
         .flatten()
         .or_else(|| cx.primary_display().map(|d| d.id()));
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(456.), px(452.)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(476.), px(512.)), cx))),
         display_id: display,
         is_resizable: false,
         window_background: crate::theme::properties_material(),
@@ -179,10 +182,21 @@ impl FormatDriveView {
         };
         cx.notify();
 
+        let letter = self.letter;
         cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { drive_tools::format_volume(&opts) }).await;
+            let (res, refreshed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = drive_tools::format_volume(&opts);
+                    let refreshed = if res.is_ok() { drive_tools::inspect_volume(letter) } else { None };
+                    (res, refreshed)
+                })
+                .await;
             let _ = this.update(cx, |me, cx| {
                 me.running = false;
+                if let Some(info) = refreshed {
+                    me.info = Some(info);
+                }
                 me.status = Some(match res {
                     Ok(()) => (true, t!("Biçimlendirme tamamlandı.").to_string()),
                     Err(e) => (false, e.to_string()),
@@ -308,8 +322,8 @@ impl Render for FormatDriveView {
                                 .border_1()
                                 .border_color(danger)
                                 .items_center()
-                                .child(Icon::new(L::ShieldAlert).size(px(16.)).text_color(danger))
-                                .child(div().text_xs().child(t!("Sistem sürücüsü biçimlendirilemez."))),
+                                .child(div().flex_shrink_0().child(Icon::new(L::ShieldAlert).size(px(16.)).text_color(danger)))
+                                .child(div().flex_1().min_w_0().text_xs().child(t!("Sistem sürücüsü biçimlendirilemez."))),
                         )
                     })
                     .child(
@@ -403,20 +417,27 @@ impl Render for FormatDriveView {
                     .when(self.confirming, |d| {
                         d.child(
                             h_flex()
+                                .w_full()
                                 .p_2p5()
                                 .gap_2()
                                 .rounded(theme::RADIUS_SM)
                                 .bg(danger.opacity(0.16))
                                 .border_1()
                                 .border_color(danger)
-                                .items_center()
-                                .child(Icon::new(L::TriangleAlert).size(px(15.)).text_color(danger))
-                                .child(div().text_xs().child(t!("UYARI: Bu sürücüdeki TÜM veriler silinecek. Onaylamak için tekrar Başlat'a tıklayın."))),
+                                .items_start()
+                                .child(div().pt_0p5().flex_shrink_0().child(Icon::new(L::TriangleAlert).size(px(15.)).text_color(danger)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .child(t!("UYARI: Bu sürücüdeki TÜM veriler kalıcı olarak silinecek. Devam etmek için Biçimlendirmeyi onayla düğmesine tıklayın.")),
+                                ),
                         )
                     })
                     .when_some(self.status.clone(), |d, (ok, msg)| {
                         let c: Hsla = if ok { rgb(0x22C55E).into() } else { danger };
-                        d.child(div().text_xs().text_color(c).child(msg))
+                        d.child(div().w_full().min_w_0().text_xs().text_color(c).child(msg))
                     }),
             )
             .child(

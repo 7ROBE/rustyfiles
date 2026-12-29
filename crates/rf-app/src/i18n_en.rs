@@ -5083,7 +5083,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Diğer uygulamalar", "Other apps"),
     ("Eşleşen uygulama bulunamadı.", "No matching apps found."),
     ("Sistem sürücüsü biçimlendirilemez.", "The Windows system drive cannot be formatted."),
-    ("UYARI: Bu sürücüdeki TÜM veriler silinecek. Onaylamak için tekrar Başlat'a tıklayın.", "WARNING: ALL data on this drive will be permanently erased. Click Start again to confirm."),
+    ("UYARI: Bu sürücüdeki TÜM veriler kalıcı olarak silinecek. Devam etmek için Biçimlendirmeyi onayla düğmesine tıklayın.", "WARNING: ALL data on this drive will be permanently erased. Click Confirm format to continue."),
     ("Biçimlendirmeyi onayla", "Confirm format"),
     ("Klasör (UNC yolu)", "Folder (UNC path)"),
     ("Oturum açılışında yeniden bağlan", "Reconnect at sign-in"),
