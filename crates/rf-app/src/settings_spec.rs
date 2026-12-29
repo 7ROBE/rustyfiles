@@ -571,6 +571,8 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_own_kbd_osd", Some(DockApps), Top),
     p("shell_hw_osd_mode", Some(DockApps), Top),
     p("shell_idle_memory_trim", Some(Performance), Top),
+    p("shell_reclaim_idle_panels", Some(Performance), Top),
+    p("shell_bloat_trim", Some(Performance), Top),
     // 1.1 windows/hubs (HyperGlass system dialogs & hubs)
     p("shell_cpl_mode", Some(WindowsSystemHubs), Top),
     p("shell_own_power_dialog", Some(WindowsSystemHubs), Top),

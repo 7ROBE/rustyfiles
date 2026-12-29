@@ -4222,6 +4222,8 @@ pub fn shutdown(cx: &mut App) {
     let mut host = cx.remove_global::<Host>();
     // the news the Settings page read about the parts goes with the dock
     super::parts_status::stop();
+    // Always resume any Windows shell hosts that the opt-in bloat trimmer suspended before tearing down the shell.
+    let _ = rf_win::shell_bloat::resume_all_suspended();
     // the keyboard hook goes first of all: from here on Windows' own Start and Alt+Tab are back
     crate::shell::keylayer::stop(cx);
     // Explorer's taskbar comes back before anything else is torn down
@@ -4614,6 +4616,18 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
                     Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),
+                    Command::OptimizeMemory => {
+                        let reclaimed = cx.update(super::panel::reclaim_hidden_now);
+                        let (before, after) = cx.background_executor().spawn(async { rf_win::memory::optimize_shell_memory() }).await;
+                        log::info!(
+                            "dock: optimize-memory reclaimed {reclaimed} hidden panel(s), {} -> {}",
+                            rf_win::memory::format_mb(before),
+                            rf_win::memory::format_mb(after),
+                        );
+                    }
+                    Command::ResumeBloat => {
+                        let _ = cx.background_executor().spawn(async { rf_win::shell_bloat::resume_all_suspended() }).await;
+                    }
                     Command::Size(m) => cx.update(|cx| on_size_message(m, cx)),
                     Command::Nothing => {}
                 }
@@ -4663,6 +4677,54 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
             });
             if !alive {
                 break;
+            }
+        }
+    })
+    .detach();
+
+    // Unified zero-thread shell memory & Windows bloat maintenance loop:
+    // - Every 60 s: tears down hidden Dock flyout panels when `shell_reclaim_idle_panels` is on.
+    // - Every 5 min (every 5th tick): trims idle working set (`shell_idle_memory_trim`) and applies
+    //   the opt-in Windows shell-host trimmer (`shell_bloat_trim`).
+    cx.spawn(async move |cx| {
+        let mut tick: u32 = 0;
+        loop {
+            cx.background_executor().timer(Duration::from_secs(60)).await;
+            tick = tick.wrapping_add(1);
+            let cfg = cx.update(|cx| {
+                if cx.try_global::<Host>().is_none() {
+                    return None;
+                }
+                let s = cx.try_global::<Settings>()?;
+                let reclaim = s.shell_reclaim_idle_panels;
+                let idle_trim = s.shell_idle_memory_trim;
+                let bloat = crate::dock_page::bloat_policy_of(s);
+                if reclaim {
+                    let _ = super::panel::reclaim_idle(cx);
+                }
+                Some((idle_trim, bloat))
+            });
+            let Some((idle_trim, bloat)) = cfg else { break };
+            if tick % 5 == 0 {
+                if idle_trim {
+                    cx.background_executor()
+                        .spawn(async {
+                            let (before, after) = rf_win::memory::optimize_shell_memory();
+                            log::debug!(
+                                "idle memory trim: {} -> {}",
+                                rf_win::memory::format_mb(before),
+                                rf_win::memory::format_mb(after),
+                            );
+                        })
+                        .detach();
+                }
+                if bloat.mode != rf_win::shell_bloat::BloatMode::Off {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = rf_win::shell_bloat::apply_bloat_trim(bloat);
+                        })
+                        .detach();
+                }
             }
         }
     })

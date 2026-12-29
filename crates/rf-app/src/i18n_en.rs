@@ -5400,6 +5400,18 @@ pub const EN: &[(&str, &str)] = &[
     ("Rüzgâr", "Wind"),
     ("Sağanak rüzgâr", "Gusts"),
     ("Yağmur", "Rain"),
+    ("Boştaki açılır panelleri bellekten boşalt", "Unload idle Dock flyout panels"),
+    ("Kapatıldıktan sonra uzun süre kullanılmayan Dock açılır pencerelerini ve GPU katmanlarını serbest bırakır; yeniden tıklandığında anında oluşturulur.", "Releases hidden Dock flyout windows and GPU swapchains after sitting idle (90s for flyouts, 5 min for Start); recreated lazily on next click."),
+    ("Gereksiz Windows kabuk süreçlerini hafiflet", "Trim redundant Windows shell hosts"),
+    ("SearchHost, StartMenuExperienceHost ve WebView2 süreçlerinin RAM kullanımını azaltır; Başlat ve Arama bizdeyken isteğe bağlı olarak güvenli biçimde askıya alır.", "Trims RAM working sets of idle Windows shell hosts (SearchHost + its WebView2 tree, StartMenuExperienceHost, Widgets, ShellHost, TextInputHost), and optionally suspends redundant Search/Start/Widgets hosts safely with automatic resume."),
+    ("Yalnızca RAM kırp", "Trim RAM only"),
+    ("RAM kırp + güvenli askıya al", "Trim RAM + safe suspend"),
+    ("İş parçacığı", "Threads"),
+    ("Windows kabuk yükü", "Windows shell hosts overhead"),
+    ("Şimdi kırp", "Trim now"),
+    ("Askıdakileri sürdür", "Resume all"),
+    ("Askıda", "Suspended"),
+    ("Arka planda taranıyor…", "Scanning in background…"),
 ];
 
 

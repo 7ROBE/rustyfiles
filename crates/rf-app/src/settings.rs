@@ -2200,22 +2200,28 @@ mod hidden_recent_tests {
 
     #[test]
     fn milestone7_settings_defaults_and_roundtrip() {
-        use super::{Settings, ShellCplPref};
+        use super::{Settings, ShellBloatTrimPref, ShellCplPref};
         let d = Settings::default();
         assert_eq!(d.shell_cpl_mode, ShellCplPref::Modern);
         assert!(d.shell_own_kbd_osd);
         assert!(d.shell_win10_acrylic);
         assert!(!d.shell_idle_memory_trim);
+        assert!(!d.shell_reclaim_idle_panels);
+        assert_eq!(d.shell_bloat_trim, ShellBloatTrimPref::Off);
         let mut s = d;
         s.shell_cpl_mode = ShellCplPref::Classic;
         s.shell_own_kbd_osd = false;
         s.shell_win10_acrylic = false;
         s.shell_idle_memory_trim = true;
+        s.shell_reclaim_idle_panels = true;
+        s.shell_bloat_trim = ShellBloatTrimPref::TrimAndSuspend;
         let parsed = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
         assert_eq!(parsed.shell_cpl_mode, ShellCplPref::Classic);
         assert!(!parsed.shell_own_kbd_osd);
         assert!(!parsed.shell_win10_acrylic);
         assert!(parsed.shell_idle_memory_trim);
+        assert!(parsed.shell_reclaim_idle_panels);
+        assert_eq!(parsed.shell_bloat_trim, ShellBloatTrimPref::TrimAndSuspend);
     }
 
     #[test]

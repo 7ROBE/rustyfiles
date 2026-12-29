@@ -3240,6 +3240,10 @@ pub struct Settings {
     pub shell_win10_acrylic: bool,
     /// Periodically flush stale animation caches and trim idle working set in Shell mode every 5 minutes (Milestone 7, off by default).
     pub shell_idle_memory_trim: bool,
+    /// Release hidden Dock flyout windows and their GPU swapchains after sitting idle (90 s for flyouts, 5 min for Start; off by default).
+    pub shell_reclaim_idle_panels: bool,
+    /// Opt-in Windows shell-host RAM trimmer & safe suppressor (`Off` default / `TrimOnly` / `TrimAndSuspend`).
+    pub shell_bloat_trim: ShellBloatTrimPref,
     /// Native HyperGlass Desktop `Alt+F4` Power Dialog instead of Windows' legacy Shut Down box (Milestone 8).
     pub shell_own_power_dialog: bool,
     /// Last action selected inside the HyperGlass `Alt+F4` Power Dialog (0=Shutdown, 1=Restart, 2=Sleep, ...).
@@ -3291,6 +3295,16 @@ pub struct Settings {
     /// The address of the Settings page shown last (`dock/look`); empty: Settings opens on the Overview.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+}
+
+/// Settings -> Dock -> Shell performance: opt-in RAM trimming & safe suspension for redundant Windows shell hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellBloatTrimPref {
+    #[default]
+    Off,
+    TrimOnly,
+    TrimAndSuspend,
 }
 
 /// Settings -> Dock: modern Windows Settings (`ms-settings:`) vs classic Control Panel (`.cpl`) for legacy `shell:::{CLSID}` & Win+X links (Milestone 7).
@@ -4134,6 +4148,8 @@ impl Default for Settings {
             shell_own_kbd_osd: true,
             shell_win10_acrylic: true,
             shell_idle_memory_trim: false,
+            shell_reclaim_idle_panels: false,
+            shell_bloat_trim: ShellBloatTrimPref::Off,
             shell_own_power_dialog: true,
             power_dialog_last_action: 0,
             shell_hw_osd_mode: HwOsdMode::HyperIsland,

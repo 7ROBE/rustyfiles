@@ -1472,9 +1472,10 @@ fn apply(cx: &mut App, role: Role) {
         crate::tiling::init_drag_overlay_watcher(cx);
         rf_win::tiling::sync(tiling_on, tiling_mode, tiling_gap, tiling_border, tiling_shift, tiling_replace_snap, &tiling_excl, &tiling_zones);
         rf_win::winanim::sync(anim_cfg);
-        let (cpl_classic, win10_acr, idle_trim) = cx
-            .try_global::<Settings>()
-            .map_or((false, true, false), |s| (s.shell_cpl_mode == crate::settings::ShellCplPref::Classic, s.shell_win10_acrylic, s.shell_idle_memory_trim));
+        let (cpl_classic, win10_acr, bloat_policy) = cx.try_global::<Settings>().map_or(
+            (false, true, rf_win::shell_bloat::BloatPolicy::default()),
+            |s| (s.shell_cpl_mode == crate::settings::ShellCplPref::Classic, s.shell_win10_acrylic, crate::dock_page::bloat_policy_of(s)),
+        );
         rf_win::shell_links::set_prefer_classic(cpl_classic);
         crate::glass_watch::set_win10_acrylic_fallback(win10_acr);
         static STARTUP_TRIM: std::sync::Once = std::sync::Once::new();
@@ -1484,19 +1485,22 @@ fn apply(cx: &mut App, role: Role) {
                 rf_win::memory::trim_working_set();
             });
         });
-        static IDLE_TRIM_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        static IDLE_TRIM_STARTED: std::sync::Once = std::sync::Once::new();
-        IDLE_TRIM_ON.store(idle_trim, std::sync::atomic::Ordering::Relaxed);
-        if idle_trim {
-            IDLE_TRIM_STARTED.call_once(|| {
-                let _ = std::thread::Builder::new().name("rf-idle-memtrim".into()).spawn(|| loop {
-                    std::thread::sleep(Duration::from_secs(300));
-                    if IDLE_TRIM_ON.load(std::sync::atomic::Ordering::Relaxed) {
-                        let (before, after) = rf_win::memory::optimize_shell_memory();
-                        log::debug!("idle memory trim: {} -> {}", rf_win::memory::format_mb(before), rf_win::memory::format_mb(after));
-                    }
-                });
-            });
+        static LAST_BLOAT_POLICY: std::sync::Mutex<Option<rf_win::shell_bloat::BloatPolicy>> = std::sync::Mutex::new(None);
+        let bloat_changed = {
+            let mut g = LAST_BLOAT_POLICY.lock().unwrap_or_else(|p| p.into_inner());
+            if *g != Some(bloat_policy) {
+                *g = Some(bloat_policy);
+                true
+            } else {
+                false
+            }
+        };
+        if bloat_changed {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = rf_win::shell_bloat::apply_bloat_trim(bloat_policy);
+                })
+                .detach();
         }
     }
     // (a window manager's workspaces on Win+1 .. Win+0: discussion 1622)
@@ -1606,6 +1610,8 @@ pub fn shell_changed(cx: &mut App) {
 
 /// Removes the hook and everything that served it, because the host ends. Safe to call at any time.
 pub fn stop(cx: &mut App) {
+    // Always restore any Windows shell hosts suspended by the opt-in shell bloat trimmer before exiting.
+    let _ = rf_win::shell_bloat::resume_all_suspended();
     // A pending probe must not retake the claim during Dock shutdown.
     if cx.has_global::<Watch>() { cx.remove_global::<Watch>(); }
     release_panel(cx);

@@ -834,6 +834,7 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
             // a part of the dock that could not start tells the page so (a look in the background; not while the search builds pages)
             if !collecting() {
                 crate::dock::parts_status::poll(cx);
+                crate::dock_page::poll_telemetry(cx);
             }
             // (the weather-from-position card is part of the page, directly under the weather city's row: `dock_page::page`)
             crate::dock_page::page(p, s, Some(size), Some(side), Some(opacity))

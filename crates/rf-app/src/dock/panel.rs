@@ -30,6 +30,7 @@
 //! (see the notes at the top of `host.rs`).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -155,6 +156,8 @@ struct PanelHost {
     /// `open_panel` makes it the active monitor of the pop-ups (`host::force_active`) and everything the panel asks about the islands
     /// (their glass, the work area, the unit) is then about that monitor's dock.
     want_mon: MonId,
+    /// When each currently hidden panel slot was last hidden, for cold idle GPU/HWND teardown.
+    last_hidden: HashMap<PanelId, Instant>,
 }
 
 impl Global for PanelHost {}
@@ -191,6 +194,7 @@ fn host_global(cx: &mut App) -> &mut PanelHost {
             clicked_at: None,
             made_for_click: false,
             want_mon: MonId::HOME,
+            last_hidden: HashMap::new(),
         });
     }
     cx.global_mut::<PanelHost>()
@@ -728,6 +732,7 @@ fn open_panel(id: PanelId, cx: &mut App) {
             }
         }
         p.open = Some(id);
+        p.last_hidden.remove(&id);
         p.rect = rect;
         p.content = content;
         p.dark = dark;
@@ -1170,6 +1175,7 @@ pub fn close(cause: CloseCause, cx: &mut App) {
         // gives it back when it is put away. A waiting panel that could not open leaves the keyboard with nobody: it is given back here.
         let handing_over = cx.update(|cx| {
             hooks.on_hidden(cx);
+            host_global(cx).last_hidden.insert(id, Instant::now());
             if was_grown {
                 grow_host::finish(id, cx);
             }
@@ -1213,6 +1219,75 @@ fn put_away_now(id: PanelId, cx: &mut App) {
     }
     geo::hide(hwnd);
     hooks.on_hidden(cx);
+    host_global(cx).last_hidden.insert(id, Instant::now());
+}
+
+/// How long a hidden Dock panel slot stays warm before cold teardown releases its GPUI window and
+/// Direct3D11/DXGI swapchain when `shell_reclaim_idle_panels` is enabled. Pure.
+fn idle_reclaim_threshold(id: PanelId) -> Duration {
+    if id == PanelId::START {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(90)
+    }
+}
+
+/// Tears down hidden Dock panel windows that have been closed longer than their idle threshold
+/// (90 s for flyouts, 300 s for Start). Reopened lazily on the next click via `toggle_made`.
+pub fn reclaim_idle(cx: &mut App) -> usize {
+    reclaim_matching(cx, |id, hidden_since, now| {
+        hidden_since.is_some_and(|t| now.saturating_duration_since(t) >= idle_reclaim_threshold(id))
+    })
+}
+
+/// Immediately tears down every currently hidden, idle Dock panel window (called by Settings'
+/// "Optimize memory" button via dock IPC). Active, closing, or growing panels are untouched.
+pub fn reclaim_hidden_now(cx: &mut App) -> usize {
+    reclaim_matching(cx, |_, hidden_since, _| hidden_since.is_some())
+}
+
+fn reclaim_matching(
+    cx: &mut App,
+    predicate: impl Fn(PanelId, Option<Instant>, Instant) -> bool,
+) -> usize {
+    let now = Instant::now();
+    let candidates: Vec<PanelId> = {
+        let Some(p) = panel(cx) else { return 0 };
+        p.slots
+            .iter()
+            .map(|s| s.id)
+            .filter(|&id| {
+                p.open != Some(id)
+                    && p.after != Some(id)
+                    && !grow_host::active_for(id, cx)
+                    && !more::is_making(id)
+                    && predicate(id, p.last_hidden.get(&id).copied(), now)
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut removed_hooks = Vec::with_capacity(candidates.len());
+    {
+        let p = host_global(cx);
+        for id in &candidates {
+            if let Some(pos) = p.slots.iter().position(|s| s.id == *id) {
+                let slot = p.slots.remove(pos);
+                p.last_hidden.remove(id);
+                if *id == PanelId::START {
+                    p.start = None;
+                }
+                removed_hooks.push((*id, slot.hooks));
+            }
+        }
+    }
+    let count = removed_hooks.len();
+    for (id, hooks) in removed_hooks {
+        hooks.remove(cx);
+        log::info!("dock: reclaimed idle hidden panel {}", id.0);
+    }
+    count
 }
 
 /// The Start panel opened or closed: the logo on the left island keeps its "active" plate while it is open and plays the press and
@@ -1270,6 +1345,14 @@ mod expanded_panel_tests {
             let left_panel = Rect::from_xywh(left, 130, overflow_width, 180);
             assert_eq!(grown_content(PanelId::START, glass, left_panel, Side::Left), left_panel);
         }
+    }
+
+    #[test]
+    fn start_panel_has_longer_idle_reclaim_grace_than_flyouts() {
+        assert_eq!(super::idle_reclaim_threshold(PanelId::START), std::time::Duration::from_secs(300));
+        assert_eq!(super::idle_reclaim_threshold(PanelId::CONTROL_CENTRE), std::time::Duration::from_secs(90));
+        assert_eq!(super::idle_reclaim_threshold(CALENDAR), std::time::Duration::from_secs(90));
+        assert_eq!(super::idle_reclaim_threshold(NOTIFICATIONS), std::time::Duration::from_secs(90));
     }
 }
 

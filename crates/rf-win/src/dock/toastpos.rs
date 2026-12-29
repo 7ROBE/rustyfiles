@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetMessageW, GetWindowLongW, GetWindowRect, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WS_CHILD, WS_EX_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_TOPMOST,
 };
 
 /// A banner is narrower and lower than this (physical px). The notification centre is higher on a high screen only: see
@@ -68,10 +68,17 @@ pub fn reaches_the_top(win: RECT, screen_top: i32) -> bool {
     win.top <= screen_top
 }
 
+const CORE_WINDOW_W: &[u16] = &[
+    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16, b'.' as u16,
+    b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'r' as u16, b'e' as u16, b'.' as u16,
+    b'C' as u16, b'o' as u16, b'r' as u16, b'e' as u16, b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16,
+    b'o' as u16, b'w' as u16,
+];
+
 fn is_core_window(hwnd: HWND) -> bool {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..n]) == "Windows.UI.Core.CoreWindow"
+    n == CORE_WINDOW_W.len() && buf[..n] == *CORE_WINDOW_W
 }
 
 /// Whether the window belongs to ShellExperienceHost (the banners' host; the class alone is shared by every Store app).
@@ -104,11 +111,15 @@ pub fn is_toast_styles(style: u32, ex_style: u32) -> bool {
 
 /// The banner and notification centre are both shell overlays. Neither needs a Dock button, but only the banner may be moved.
 pub(crate) fn is_shell_overlay(hwnd: HWND, ex_style: u32) -> bool {
-    if !is_core_window(hwnd) {
+    // Reject non-topmost windows in 1 cycle before any GetWindowLongW(GWL_STYLE) or GetClassNameW syscall.
+    if (ex_style & WS_EX_TOPMOST.0) == 0 {
         return false;
     }
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-    is_toast_styles(style, ex_style) && is_shell_experience(hwnd)
+    if !is_toast_styles(style, ex_style) {
+        return false;
+    }
+    is_core_window(hwnd) && is_shell_experience(hwnd)
 }
 
 fn place(hwnd: HWND) {
@@ -153,8 +164,9 @@ pub fn start() {
         return;
     }
     let spawned = std::thread::Builder::new().name("rf-dock-toasts".into()).spawn(|| unsafe {
-        let a = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT);
-        let b = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let a = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_event), 0, 0, flags);
+        let b = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_event), 0, 0, flags);
         if a.is_invalid() && b.is_invalid() {
             log::warn!("dock: cannot watch Windows' notification banners");
             return;

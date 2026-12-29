@@ -148,7 +148,21 @@ struct State {
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static OPEN_CLOSE_ON: AtomicBool = AtomicBool::new(false);
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static EVENT_TX: OnceLock<crossbeam_channel::Sender<(u32, isize)>> = OnceLock::new();
+
+fn event_worker_tx() -> &'static crossbeam_channel::Sender<(u32, isize)> {
+    EVENT_TX.get_or_init(|| {
+        let (tx, rx) = crossbeam_channel::bounded::<(u32, isize)>(64);
+        let _ = std::thread::Builder::new().name("rf-winanim-ev".into()).spawn(move || {
+            while let Ok((event, raw)) = rx.recv() {
+                handle_event_async(event, raw);
+            }
+        });
+        tx
+    })
+}
 
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
@@ -869,11 +883,21 @@ unsafe extern "system" fn winevent_proc(
     if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.0.is_null() {
         return;
     }
+    // Skip foreground/show/hide/movesize events completely when Open/Close animations are Off
+    // (avoiding both worker wakeups and PrintWindow work). Minimize/Restore/Destroy still run.
+    if !OPEN_CLOSE_ON.load(Ordering::Relaxed)
+        && matches!(
+            event,
+            EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_SYSTEM_MOVESIZEEND
+        )
+    {
+        return;
+    }
     let raw = hwnd.0 as isize;
     if is_shell_window(raw) {
         return;
     }
-    std::thread::spawn(move || handle_event_async(event, raw));
+    let _ = event_worker_tx().try_send((event, raw));
 }
 
 fn start_hook_thread() {
@@ -896,8 +920,8 @@ fn start_hook_thread() {
         winanim_gpu::warm_up();
         sweep_suppress_all();
         let fg = crate::dock::foreground_root();
-        if fg != 0 && !is_shell_window(fg) {
-            std::thread::spawn(move || cache_window(fg));
+        if fg != 0 && OPEN_CLOSE_ON.load(Ordering::Relaxed) && !is_shell_window(fg) {
+            let _ = event_worker_tx().try_send((EVENT_SYSTEM_FOREGROUND, fg));
         }
 
         let mut msg = MSG::default();
@@ -945,6 +969,7 @@ pub fn sync(cfg: AnimConfig) {
             || cfg.open_close != OpenCloseStyle::Off
             || cfg.workspace != WorkspaceStyle::Off);
     let close_off = !cfg.enabled || cfg.open_close == OpenCloseStyle::Off;
+    OPEN_CLOSE_ON.store(!close_off, Ordering::Relaxed);
     {
         let mut s = state().lock();
         s.cfg = cfg;
@@ -1014,6 +1039,7 @@ pub fn clear_idle_caches() -> usize {
 
 /// Clean shutdown called on shell exit/panic. Restores all DWM transitions cleanly.
 pub fn shutdown() {
+    OPEN_CLOSE_ON.store(false, Ordering::Relaxed);
     {
         let mut s = state().lock();
         s.cfg.enabled = false;

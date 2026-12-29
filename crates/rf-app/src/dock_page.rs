@@ -1049,6 +1049,26 @@ fn shell_perf_rows() -> Vec<Entry> {
             Some(t!("Her 5 dakikada bir eski pencere animasyon önbelleğini temizler ve kullanılmayan RAM sayfalarını Windows'a iade eder.")),
             Control::Switch(|s| s.shell_idle_memory_trim, |s, v| s.shell_idle_memory_trim = v),
         ),
+        e(
+            "shell-reclaim-idle-panels",
+            "shell_reclaim_idle_panels",
+            ShellPerf,
+            dock,
+            L::Layers,
+            t!("Boştaki açılır panelleri bellekten boşalt"),
+            Some(t!("Kapatıldıktan sonra uzun süre kullanılmayan Dock açılır pencerelerini ve GPU katmanlarını serbest bırakır; yeniden tıklandığında anında oluşturulur.")),
+            Control::Switch(|s| s.shell_reclaim_idle_panels, |s, v| s.shell_reclaim_idle_panels = v),
+        ),
+        e(
+            "shell-bloat-trim",
+            "shell_bloat_trim",
+            ShellPerf,
+            dock,
+            L::Cpu,
+            t!("Gereksiz Windows kabuk süreçlerini hafiflet"),
+            Some(t!("SearchHost, StartMenuExperienceHost ve WebView2 süreçlerinin RAM kullanımını azaltır; Başlat ve Arama bizdeyken isteğe bağlı olarak güvenli biçimde askıya alır.")),
+            Control::Pick(shell_bloat_trim_of, set_shell_bloat_trim, shell_bloat_choices),
+        ),
     ]
 }
 
@@ -2420,9 +2440,9 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
                 let live = Needs::DockOn.met(s);
                 out.push(crate::dock::status_card::card(p, s, live).when(!live, |d| d.child(reason_line(p, Needs::DockOn))).into_any_element());
             }
-            // Live Shell Health & Memory telemetry card + one-click optimize button (Milestone 7)
-            if e.field == "shell_idle_memory_trim" {
-                out.push(shell_health_card(p));
+            // Live Shell Health & Windows Shell Hosts Overhead telemetry cards (anchored after the last ShellPerf row)
+            if e.field == "shell_bloat_trim" {
+                out.push(shell_health_card(p, s));
             }
         }
     }
@@ -3000,6 +3020,43 @@ fn shell_cpl_choices() -> Vec<(u8, String)> {
     ]
 }
 
+fn shell_bloat_trim_of(s: &Settings) -> u8 {
+    match s.shell_bloat_trim {
+        crate::settings::ShellBloatTrimPref::Off => 0,
+        crate::settings::ShellBloatTrimPref::TrimOnly => 1,
+        crate::settings::ShellBloatTrimPref::TrimAndSuspend => 2,
+    }
+}
+
+fn set_shell_bloat_trim(s: &mut Settings, v: u8) {
+    s.shell_bloat_trim = match v {
+        1 => crate::settings::ShellBloatTrimPref::TrimOnly,
+        2 => crate::settings::ShellBloatTrimPref::TrimAndSuspend,
+        _ => crate::settings::ShellBloatTrimPref::Off,
+    };
+}
+
+fn shell_bloat_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, t!("Kapalı").into()),
+        (1, t!("Yalnızca RAM kırp").into()),
+        (2, t!("RAM kırp + güvenli askıya al").into()),
+    ]
+}
+
+/// Converts RustyFiles' Settings into the `rf-win` shell-bloat policy, gating SearchHost / StartMenu
+/// strictly on whether RustyFiles currently owns those roles.
+pub(crate) fn bloat_policy_of(s: &Settings) -> rf_win::shell_bloat::BloatPolicy {
+    let mode = match s.shell_bloat_trim {
+        crate::settings::ShellBloatTrimPref::Off => rf_win::shell_bloat::BloatMode::Off,
+        crate::settings::ShellBloatTrimPref::TrimOnly => rf_win::shell_bloat::BloatMode::TrimOnly,
+        crate::settings::ShellBloatTrimPref::TrimAndSuspend => rf_win::shell_bloat::BloatMode::TrimAndSuspend,
+    };
+    let owns_start = s.dock_enabled && s.dock_own_start && s.shell_win_key;
+    let owns_search = s.dock_enabled && (s.dock_win_search || s.dock_search_hypersearch || owns_start);
+    rf_win::shell_bloat::BloatPolicy { mode, owns_start, owns_search }
+}
+
 fn hyperisland_pos_of(s: &Settings) -> u8 {
     match s.dock_hyperisland_position {
         rf_settings::HyperIslandPosition::AboveDock => 0,
@@ -3128,94 +3185,315 @@ fn hijri_offset_choices() -> Vec<(u8, String)> {
     ]
 }
 
-fn shell_health_card(p: &Palette) -> AnyElement {
-    let h = rf_win::memory::suite_health();
-    let (tier_lbl, tier_col) = match h.tier() {
-        rf_win::memory::HealthTier::Healthy => (t!("Sağlıklı"), rgb(0x22C55E)),
-        rf_win::memory::HealthTier::Elevated => (t!("Artmış"), rgb(0xF59E0B)),
-        rf_win::memory::HealthTier::High => (t!("Yüksek"), rgb(0xEF4444)),
+#[derive(Default)]
+struct TelemetryCache {
+    health: Option<rf_win::memory::ShellHealth>,
+    bloat: Option<rf_win::shell_bloat::BloatSnapshot>,
+    updated: Option<std::time::Instant>,
+    busy: bool,
+}
+
+static TELEMETRY: std::sync::OnceLock<std::sync::Mutex<TelemetryCache>> = std::sync::OnceLock::new();
+
+fn telemetry_cache() -> &'static std::sync::Mutex<TelemetryCache> {
+    TELEMETRY.get_or_init(|| std::sync::Mutex::new(TelemetryCache::default()))
+}
+
+fn store_telemetry(health: rf_win::memory::ShellHealth, bloat: rf_win::shell_bloat::BloatSnapshot) {
+    let mut g = telemetry_cache().lock().unwrap_or_else(|p| p.into_inner());
+    g.health = Some(health);
+    g.bloat = Some(bloat);
+    g.updated = Some(std::time::Instant::now());
+    g.busy = false;
+}
+
+/// Refreshes live Shell Health + Windows Shell Hosts telemetry off the UI thread at most once every 4 s.
+pub(crate) fn poll_telemetry(cx: &mut App) {
+    let should_run = {
+        let mut g = telemetry_cache().lock().unwrap_or_else(|p| p.into_inner());
+        let stale = g.updated.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4));
+        if stale && !g.busy {
+            g.busy = true;
+            true
+        } else {
+            false
+        }
     };
-    let stats_line = format!(
-        "RAM {} ({}) · {} {} · VRAM {} · {} {} · GDI {} · USER {}",
-        rf_win::memory::format_mb(h.working_set_bytes),
-        h.process_count.max(1),
-        t!("Özel bellek"),
-        rf_win::memory::format_mb(h.private_bytes),
-        rf_win::memory::format_mb(h.gpu_dedicated_bytes),
-        t!("Tutamak"),
-        h.handles,
-        h.gdi_objects,
-        h.user_objects,
-    );
+    if !should_run {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let (health, bloat) = cx
+            .background_executor()
+            .spawn(async move { (rf_win::memory::suite_health(), rf_win::shell_bloat::scan_shell_bloat()) })
+            .await;
+        store_telemetry(health, bloat);
+        let _ = cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+fn shell_health_card(p: &Palette, s: &Settings) -> AnyElement {
+    let (health, bloat) = {
+        let g = telemetry_cache().lock().unwrap_or_else(|p| p.into_inner());
+        (g.health, g.bloat)
+    };
+    let bloat_policy = bloat_policy_of(s);
+
+    let suite_card = if let Some(h) = health {
+        let (tier_lbl, tier_col) = match h.tier() {
+            rf_win::memory::HealthTier::Healthy => (t!("Sağlıklı"), rgb(0x22C55E)),
+            rf_win::memory::HealthTier::Elevated => (t!("Artmış"), rgb(0xF59E0B)),
+            rf_win::memory::HealthTier::High => (t!("Yüksek"), rgb(0xEF4444)),
+        };
+        let stats_line = format!(
+            "RAM {} ({}) · {} {} · VRAM {} · {} {} · {} {} · GDI {} · USER {}",
+            rf_win::memory::format_mb(h.working_set_bytes),
+            h.process_count.max(1),
+            t!("Özel bellek"),
+            rf_win::memory::format_mb(h.private_bytes),
+            rf_win::memory::format_mb(h.gpu_dedicated_bytes),
+            t!("İş parçacığı"),
+            h.threads,
+            t!("Tutamak"),
+            h.handles,
+            h.gdi_objects,
+            h.user_objects,
+        );
+        (Some((tier_lbl, tier_col)), stats_line)
+    } else {
+        (None, t!("Arka planda taranıyor…").to_string())
+    };
+
+    let bloat_line = if let Some(b) = bloat {
+        let mut parts: Vec<String> = Vec::new();
+        if b.search_total_bytes() > 0 {
+            if b.search_webview_count > 0 {
+                parts.push(format!(
+                    "SearchHost + {}× WebView2 {}",
+                    b.search_webview_count,
+                    rf_win::memory::format_mb(b.search_total_bytes()),
+                ));
+            } else {
+                parts.push(format!("SearchHost {}", rf_win::memory::format_mb(b.search_total_bytes())));
+            }
+        }
+        if b.start_menu_bytes > 0 {
+            parts.push(format!("StartMenu {}", rf_win::memory::format_mb(b.start_menu_bytes)));
+        }
+        if b.shell_host_bytes > 0 {
+            parts.push(format!("ShellHost {}", rf_win::memory::format_mb(b.shell_host_bytes)));
+        }
+        if b.text_input_bytes > 0 {
+            parts.push(format!("TextInput {}", rf_win::memory::format_mb(b.text_input_bytes)));
+        }
+        if b.widgets_bytes > 0 {
+            parts.push(format!("Widgets {}", rf_win::memory::format_mb(b.widgets_bytes)));
+        }
+        if parts.is_empty() {
+            "0.0 MB".to_string()
+        } else {
+            format!("{} — {}", rf_win::memory::format_mb(b.total_bytes), parts.join(" · "))
+        }
+    } else {
+        t!("Arka planda taranıyor…").to_string()
+    };
+    let suspended_count = bloat.map_or(0, |b| b.suspended_count);
+
     div()
         .id("shell-health-memory-card")
-        .rounded(px(10.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.tile_bg)
-        .px_3p5()
-        .py_2p5()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
+        .flex_col()
+        .gap_2()
         .child(
             div()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.tile_bg)
+                .px_3p5()
+                .py_2p5()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_3()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Icon::new(L::Cpu).size(icon::SM).text_color(p.accent))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Kabuk sağlığı ve bellek")))
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .min_w_0()
                         .child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(5.))
-                                .bg(tier_col)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(gpui::white())
-                                .child(tier_lbl),
-                        ),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::new(L::Cpu).size(icon::SM).text_color(p.accent))
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Kabuk sağlığı ve bellek")))
+                                .when_some(suite_card.0, |d, (tier_lbl, tier_col)| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.))
+                                            .bg(tier_col)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(gpui::white())
+                                            .child(tier_lbl),
+                                    )
+                                }),
+                        )
+                        .child(div().text_xs().text_color(p.text_secondary).child(suite_card.1)),
                 )
-                .child(div().text_xs().text_color(p.text_secondary).child(stats_line)),
+                .child(
+                    div()
+                        .id("shell-optimize-mem-btn")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(p.accent)
+                        .bg(p.tile_hover)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .child(t!("Belleği optimize et"))
+                        .on_click(|_, window, cx| {
+                            let win = window.window_handle();
+                            cx.spawn(async move |cx| {
+                                let (before, after, health, bloat) = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        let _ = crate::dock::control::send_optimize_memory();
+                                        let (before, after) = rf_win::memory::optimize_shell_memory();
+                                        (before, after, rf_win::memory::suite_health(), rf_win::shell_bloat::scan_shell_bloat())
+                                    })
+                                    .await;
+                                store_telemetry(health, bloat);
+                                log::info!(
+                                    "settings: memory optimized {} -> {}",
+                                    rf_win::memory::format_mb(before),
+                                    rf_win::memory::format_mb(after)
+                                );
+                                let _ = win.update(cx, |_, window, _| window.refresh());
+                            })
+                            .detach();
+                        }),
+                ),
         )
         .child(
             div()
-                .id("shell-optimize-mem-btn")
-                .px_3()
-                .py_1p5()
-                .rounded(px(7.))
+                .id("windows-shell-bloat-card")
+                .rounded(px(10.))
                 .border_1()
-                .border_color(p.accent)
-                .bg(p.tile_hover)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .cursor_pointer()
-                .flex_shrink_0()
-                .child(t!("Belleği optimize et"))
-                .on_click(|_, window, cx| {
-                    let win = window.window_handle();
-                    cx.spawn(async move |cx| {
-                        let (before, after) = cx
-                            .background_executor()
-                            .spawn(async move { rf_win::memory::optimize_shell_memory() })
-                            .await;
-                        log::info!(
-                            "settings: memory optimized {} -> {}",
-                            rf_win::memory::format_mb(before),
-                            rf_win::memory::format_mb(after)
-                        );
-                        let _ = win.update(cx, |_, window, _| window.refresh());
-                    })
-                    .detach();
-                }),
+                .border_color(p.border)
+                .bg(p.tile_bg)
+                .px_3p5()
+                .py_2p5()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::new(L::Activity).size(icon::SM).text_color(p.accent))
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t!("Windows kabuk yükü")))
+                                .when(suspended_count > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.))
+                                            .bg(rgb(0xF59E0B))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(gpui::white())
+                                            .child(format!("{} ({suspended_count})", t!("Askıda"))),
+                                    )
+                                }),
+                        )
+                        .child(div().text_xs().text_color(p.text_secondary).child(bloat_line)),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("shell-bloat-trim-now-btn")
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(p.accent)
+                                .bg(p.tile_hover)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .cursor_pointer()
+                                .child(t!("Şimdi kırp"))
+                                .on_click(move |_, window, cx| {
+                                    let win = window.window_handle();
+                                    let owns_start = bloat_policy.owns_start;
+                                    let owns_search = bloat_policy.owns_search;
+                                    cx.spawn(async move |cx| {
+                                        let (health, bloat) = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let _ = rf_win::shell_bloat::trim_once(owns_start, owns_search);
+                                                (rf_win::memory::suite_health(), rf_win::shell_bloat::scan_shell_bloat())
+                                            })
+                                            .await;
+                                        store_telemetry(health, bloat);
+                                        let _ = win.update(cx, |_, window, _| window.refresh());
+                                    })
+                                    .detach();
+                                }),
+                        )
+                        .when(suspended_count > 0, |d| {
+                            d.child(
+                                div()
+                                    .id("shell-bloat-resume-all-btn")
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .bg(p.tile_hover)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .child(t!("Askıdakileri sürdür"))
+                                    .on_click(|_, window, cx| {
+                                        let win = window.window_handle();
+                                        cx.spawn(async move |cx| {
+                                            let (health, bloat) = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    let _ = crate::dock::control::send_resume_bloat();
+                                                    let _ = rf_win::shell_bloat::resume_all_suspended();
+                                                    (rf_win::memory::suite_health(), rf_win::shell_bloat::scan_shell_bloat())
+                                                })
+                                                .await;
+                                            store_telemetry(health, bloat);
+                                            let _ = win.update(cx, |_, window, _| window.refresh());
+                                        })
+                                        .detach();
+                                    }),
+                            )
+                        }),
+                ),
         )
         .into_any_element()
 }
@@ -3806,7 +4084,7 @@ mod tests {
         assert_eq!(ids(Section::Tiling), ["shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_replace_windows_snap_layouts", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_invisible_borders", "shell_invisible_borders_exclude"]);
         assert_eq!(ids(Section::Animations), ["shell_win_anim_enabled", "shell_win_anim_minimize", "shell_win_anim_open_close", "shell_win_anim_workspace", "shell_win_anim_speed", "shell_win_anim_hide_to_tray", "shell_win_anim_pause_fullscreen"]);
         assert_eq!(ids(Section::SystemHubs), ["shell_own_sys_settings", "shell_own_sys_admin", "shell_cpl_mode", "shell_own_power_dialog", "shell_own_open_with", "shell_own_drive_dialogs", "shell_own_winver"]);
-        assert_eq!(ids(Section::ShellPerf), ["shell_idle_memory_trim"]);
+        assert_eq!(ids(Section::ShellPerf), ["shell_idle_memory_trim", "shell_reclaim_idle_panels", "shell_bloat_trim"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
         assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "dock_language_hint", "dock_prayer_place", "dock_prayer_city", "dock_prayer_method", "dock_prayer_asr_hanafi", "dock_prayer_hijri_offset", "dock_prayer_12h", "dock_prayer_alerts"]);

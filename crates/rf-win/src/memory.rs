@@ -69,6 +69,7 @@ pub struct ShellHealth {
     pub gpu_dedicated_bytes: u64,
     pub gpu_shared_bytes: u64,
     pub handles: u32,
+    pub threads: u32,
     pub gdi_objects: u32,
     pub user_objects: u32,
     pub anim_cache_bytes: u64,
@@ -140,7 +141,7 @@ fn read_process_stats(proc: windows::Win32::Foundation::HANDLE, out: &mut ShellH
     true
 }
 
-fn rustyfiles_pids() -> Vec<u32> {
+fn rustyfiles_pids() -> Vec<(u32, u32)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 
@@ -155,7 +156,7 @@ fn rustyfiles_pids() -> Vec<u32> {
             let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
             if name == "rustyfiles.exe" || name == "rustyfiles-shellguard.exe" || name == "rustyfiles-elevated.exe" {
-                pids.push(entry.th32ProcessID);
+                pids.push((entry.th32ProcessID, entry.cntThreads));
             }
             if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
                 break;
@@ -197,12 +198,16 @@ pub fn suite_health() -> ShellHealth {
     };
     let cur_pid = std::process::id();
     let mut saw_cur = false;
-    for pid in rustyfiles_pids() {
+    for (pid, threads) in rustyfiles_pids() {
         if pid == cur_pid {
             saw_cur = true;
-            read_process_stats(unsafe { windows::Win32::System::Threading::GetCurrentProcess() }, &mut out);
+            if read_process_stats(unsafe { windows::Win32::System::Threading::GetCurrentProcess() }, &mut out) {
+                out.threads = out.threads.saturating_add(threads);
+            }
         } else if let Ok(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-            read_process_stats(h, &mut out);
+            if read_process_stats(h, &mut out) {
+                out.threads = out.threads.saturating_add(threads);
+            }
             let _ = unsafe { CloseHandle(h) };
         }
     }
@@ -227,7 +232,7 @@ pub fn optimize_shell_memory() -> (u64, u64) {
     let _ = crate::winanim::clear_idle_caches();
     trim_working_set();
     let cur_pid = std::process::id();
-    for pid in rustyfiles_pids() {
+    for (pid, _) in rustyfiles_pids() {
         if pid == cur_pid {
             continue;
         }
