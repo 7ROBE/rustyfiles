@@ -320,22 +320,23 @@ pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel:
         if cancel() {
             break;
         }
-        if std::fs::symlink_metadata(bin).is_err() {
+        let (to, from) = (crate::wide::exact(orig), crate::wide::exact(bin));
+        if std::fs::symlink_metadata(&from).is_err() {
             out.gone += 1;
             continue;
         }
-        if std::fs::symlink_metadata(orig).is_ok() {
+        if std::fs::symlink_metadata(&to).is_ok() {
             out.taken.push((orig.clone(), bin.clone()));
             continue;
         }
-        if let Some(dir) = orig.parent() {
+        if let Some(dir) = to.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match std::fs::rename(bin, orig) {
+        match std::fs::rename(&from, &to) {
             Ok(()) => {
                 out.done.push((orig.clone(), bin.clone()));
                 if let Some(info) = info_record_of(bin) {
-                    let _ = std::fs::remove_file(info);
+                    let _ = std::fs::remove_file(crate::wide::exact(&info));
                 }
             }
             // (another volume, a lock: the shell's restore may still manage it)
@@ -601,7 +602,7 @@ fn run_delete_passes(
     if !needs_elevation {
         if let Some(err) = first.perform_err {
             notify();
-            return Err(err.into());
+            return Err(delete_error(err));
         }
         return finish_delete_items(first.aborted, notify);
     }
@@ -609,7 +610,7 @@ fn run_delete_passes(
         Some(second) => {
             if let Some(err) = second.perform_err {
                 notify();
-                return Err(err.into());
+                return Err(delete_error(err));
             }
             finish_delete_items(second.aborted, notify)
         }
@@ -617,10 +618,20 @@ fn run_delete_passes(
     }
 }
 
+fn delete_error(err: windows::core::Error) -> anyhow::Error {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+    if err.code() == COPYENGINE_E_USER_CANCELLED || err.code() == ERROR_CANCELLED.to_hresult() {
+        rf_core::recycle_bin::DeleteCancelled.into()
+    } else {
+        err.into()
+    }
+}
+
 fn finish_delete_items(aborted: bool, notify: impl FnOnce()) -> anyhow::Result<()> {
     // Deleting bin items through IFileOperation does not update the shell's Recycle Bin icon state on its own (issue 1844).
     notify();
-    anyhow::ensure!(!aborted, "the deletion was cancelled");
+    anyhow::ensure!(!aborted, rf_core::recycle_bin::DeleteCancelled);
     Ok(())
 }
 
@@ -758,7 +769,7 @@ fn empty_locked(confirm: bool) -> anyhow::Result<()> {
     match unsafe { SHEmptyRecycleBinW(crate::fileops::dialog_owner(), PCWSTR::null(), flags) } {
         Ok(()) => Ok(()),
         Err(_) if !crate::engine_guard::shell_present() => empty_without_shell(),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(delete_error(e)),
     }
 }
 
@@ -1464,6 +1475,16 @@ mod tests {
         let err = super::finish_delete_items(true, || aborted_notified = true).expect_err("aborted returns error");
         assert!(err.to_string().contains("cancelled"));
         assert!(aborted_notified);
+        assert!(err.is::<rf_core::recycle_bin::DeleteCancelled>());
+
+        let hr = windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
+        let err = run_delete_passes(
+            |_| Ok(Some(crate::fileops::DeleteArrayPass {
+                aborted: false, failures: vec![hr], perform_err: Some(windows::core::Error::from_hresult(hr)),
+            })),
+            || {},
+        ).unwrap_err();
+        assert!(err.is::<rf_core::recycle_bin::DeleteCancelled>());
     }
 
     /// Issue #4819: normal Recycle Bin deletes stay strictly on the single quiet pass (keeping issue #870's silent flags),
