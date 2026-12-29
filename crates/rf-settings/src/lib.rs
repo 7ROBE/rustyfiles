@@ -971,6 +971,68 @@ pub enum IsoOpenAction {
     DefaultApp,
 }
 
+/// Where a Dock widget (Weather or Prayer Times) stands on the Dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DockWidgetPlace {
+    /// Far left of the left island, before the Start button (Windows 11 weather corner).
+    LeftStart,
+    /// On the left island after Start and Search.
+    #[default]
+    Left,
+    /// On the right island before tray and system status icons (Awqat Salaat style).
+    Right,
+    /// On the right island beside the clock and notification bell.
+    RightEnd,
+    /// Hidden from the Dock.
+    Hidden,
+}
+
+impl DockWidgetPlace {
+    pub fn is_left(self) -> bool {
+        matches!(self, Self::LeftStart | Self::Left)
+    }
+
+    pub fn is_right(self) -> bool {
+        matches!(self, Self::Right | Self::RightEnd)
+    }
+
+    pub fn is_shown(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::LeftStart => 0,
+            Self::Left => 1,
+            Self::Right => 2,
+            Self::RightEnd => 3,
+            Self::Hidden => 4,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::LeftStart,
+            1 => Self::Left,
+            2 => Self::Right,
+            3 => Self::RightEnd,
+            _ => Self::Hidden,
+        }
+    }
+}
+
+/// A saved city in the rich Weather flyout (`Settings::weather_saved_cities`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedWeatherCity {
+    pub name: String,
+    pub region: String,
+    pub country: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
 /// What an extraction does with a file whose name is taken (discussion 1580).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1359,6 +1421,14 @@ pub enum RendererPref {
 
 pub fn is_true(b: &bool) -> bool {
     *b
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_prayer_place() -> DockWidgetPlace {
+    DockWidgetPlace::Left
 }
 
 pub fn is_default_preview_height(h: &f32) -> bool {
@@ -2627,6 +2697,39 @@ pub struct Settings {
     /// Colorize the left island's weather icon (sun, moon, rain, snow) and temperature readout by condition and temperature (off by default).
     #[serde(default)]
     pub dock_weather_colors: bool,
+    /// Where the weather widget stands on the Dock (far left, left island, right island, or hidden).
+    #[serde(default)]
+    pub dock_weather_place: DockWidgetPlace,
+    /// Show the weather condition state ("Mostly sunny", "Partly cloudy") beside the temperature on the Dock.
+    #[serde(default = "default_true_bool")]
+    pub dock_weather_show_state: bool,
+    /// Saved cities in the rich Weather flyout Locations manager.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weather_saved_cities: Vec<SavedWeatherCity>,
+    /// Currently selected saved city name in the Weather flyout (`""` = current position / primary weather city).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub weather_active_city: String,
+    /// Where the always-Arabic Prayer Times & Adhkar widget stands on the Dock (default: left island alongside Weather).
+    #[serde(default = "default_prayer_place")]
+    pub dock_prayer_place: DockWidgetPlace,
+    /// Optional dedicated city for Prayer Times; when empty, shares the weather city / Windows location (or Makkah fallback).
+    #[serde(default)]
+    pub dock_prayer_city: String,
+    /// Prayer times calculation convention (default: Umm al-Qura / Makkah).
+    #[serde(default)]
+    pub dock_prayer_method: rf_core::prayer::PrayerMethod,
+    /// Use Hanafi juristic method (shadow = 2x) for Asr instead of Shafi'i / Maliki / Hanbali (shadow = 1x).
+    #[serde(default)]
+    pub dock_prayer_asr_hanafi: bool,
+    /// Hijri date day adjustment (`-2..=+2` days).
+    #[serde(default)]
+    pub dock_prayer_hijri_offset: i8,
+    /// Format prayer times in 12-hour Arabic (`ص` / `م`) instead of 24-hour (`15:20`).
+    #[serde(default)]
+    pub dock_prayer_12h: bool,
+    /// Show a gentle Arabic toast alert 10 minutes before and at Adhan time.
+    #[serde(default = "default_true_bool")]
+    pub dock_prayer_alerts: bool,
     /// The dock's logo opens our own Start panel and its search field our own search (on). Off: the old behaviour, the logo sends the
     /// Windows key and the field opens the quick search window.
     pub dock_own_start: bool,
@@ -3823,6 +3926,17 @@ impl Default for Settings {
             dock_weather_location: false,
             dock_weather_fahrenheit: false,
             dock_weather_colors: false,
+            dock_weather_place: DockWidgetPlace::Left,
+            dock_weather_show_state: true,
+            weather_saved_cities: Vec::new(),
+            weather_active_city: String::new(),
+            dock_prayer_place: DockWidgetPlace::Left,
+            dock_prayer_city: String::new(),
+            dock_prayer_method: rf_core::prayer::PrayerMethod::UmmAlQura,
+            dock_prayer_asr_hanafi: false,
+            dock_prayer_hijri_offset: 0,
+            dock_prayer_12h: false,
+            dock_prayer_alerts: true,
             dock_own_start: true,
             dock_start_icon: String::new(),
             dock_own_control_centre: true,

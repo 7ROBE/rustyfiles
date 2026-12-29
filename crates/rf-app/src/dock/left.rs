@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rf_ui::{Icon, IconName as L};
 use gpui::*;
-use rf_ui::{FluentBuilder as _, h_flex, v_flex};
+use rf_ui::{FluentBuilder as _, h_flex};
 use rf_win::dock::monitors::{Content, Search};
 use rf_win::dock::panel as geo;
 use rf_win::dock::status_order;
@@ -500,7 +500,7 @@ impl LeftIsland {
     /// Works out whether the display has room for the condition line (told by the host's last layout). True when that changed, so the
     /// island's width has to be reported again.
     fn sync_room(&mut self, cx: &App) -> bool {
-        let Some(o) = self.weather else { return false };
+        let Some(o) = super::widget_pills::current_weather(self.weather, cx) else { return false };
         let Some(label) = weather_text::code_label(o.code) else { return false };
         let Some((display, right, middle)) = super::host::weather_room(cx) else { return false };
         let fits = plan::condition_line_fits(display, right, middle, plan::left_width_lines(Some(&o.text_in(self.fahrenheit)), Some(label)));
@@ -618,6 +618,18 @@ impl LeftIsland {
         let point = ((f32::from(at.x) - ml) / k, (f32::from(at.y) - mt) / k);
         let vertical = super::host::vertical(cx);
         let point = if vertical { (point.1, point.0) } else { point };
+        let lead_extra = super::widget_pills::slot_extra_length(
+            crate::settings::DockWidgetPlace::LeftStart,
+            self.mon.is_home(),
+            vertical,
+            self.weather,
+            self.condition_room,
+            cx,
+        );
+        let point = (point.0 - lead_extra, point.1);
+        if point.0 < 0.0 {
+            return false;
+        }
         let controls = if vertical {
             let mut c = super::empty::left_controls_secondary(Search::Button);
             let start = self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP;
@@ -662,9 +674,26 @@ impl LeftIsland {
     }
 
     fn auto_length(&self, cx: &App) -> f32 {
-        let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
-        plan::left_length(self.mon.is_home(), self.search, super::host::vertical(cx), super::host::leading_is_merged(self.mon, cx), temp.as_deref(), self.condition_text())
-            + pins_extra(self.pins_n)
+        let vertical = super::host::vertical(cx);
+        let merged = super::host::leading_is_merged(self.mon, cx);
+        let base = plan::left_length(self.mon.is_home(), self.search, vertical, merged, None, None);
+        let start_widgets = super::widget_pills::slot_extra_length(
+            crate::settings::DockWidgetPlace::LeftStart,
+            self.mon.is_home(),
+            vertical,
+            self.weather,
+            self.condition_room,
+            cx,
+        );
+        let end_widgets = super::widget_pills::slot_extra_length(
+            crate::settings::DockWidgetPlace::Left,
+            self.mon.is_home(),
+            vertical,
+            self.weather,
+            self.condition_room,
+            cx,
+        );
+        base + start_widgets + end_widgets + pins_extra(self.pins_n)
     }
 
     fn report_width(&mut self, cx: &mut Context<Self>) {
@@ -776,6 +805,7 @@ fn width_to_report(reported: f32, wanted: f32) -> Option<f32> {
 
 /// Natural colour for each weather icon (warm golden sun, luminous lunar moon, cool rain/snow),
 /// tuned for legibility on both dark and light glass surfaces.
+#[cfg(test)]
 fn weather_icon_color(p: WeatherPicture, dark: bool) -> Hsla {
     let hex = match (p, dark) {
         (WeatherPicture::Sun, true) => 0xFBBF24,
@@ -800,6 +830,7 @@ fn weather_icon_color(p: WeatherPicture, dark: bool) -> Hsla {
 
 /// Temperature-appropriate colour (freezing icy blue → cold blue → cool teal → mild green →
 /// warm amber → hot orange → extreme red-orange), tuned for dark and light glass surfaces.
+#[cfg(test)]
 fn temperature_color(temp_c: f32, dark: bool) -> Hsla {
     let hex = if !temp_c.is_finite() {
         if dark { 0xE2E8F0 } else { 0x334155 }
@@ -821,6 +852,7 @@ fn temperature_color(temp_c: f32, dark: bool) -> Hsla {
     rgb(hex).into()
 }
 
+#[cfg(test)]
 fn picture_icon(p: WeatherPicture) -> L {
     match p {
         WeatherPicture::Sun => L::Sun,
@@ -1141,46 +1173,86 @@ impl Render for LeftIsland {
                 }))
             }));
 
-        // the picture at the left of the temperature and, when the display has room, the condition in words under it
-        let words = if vertical { None } else { self.condition_text() };
-        let dark_glass = pal.mix < 0.5;
-        let weather_colors = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_weather_colors);
-        let weather = self.weather.map(|o| {
-            // the text column is exactly as wide as the plan says (the island's width is the sum), whatever the real font makes of the
-            // words: a longer one is cut with an ellipsis inside the column and never pushes into the search field
-            let temp = o.text_in(self.fahrenheit);
-            let pic = plan::weather_picture(o.code, o.is_day);
-            let icon_color = if weather_colors { weather_icon_color(pic, dark_glass) } else { pal.text().hsla() };
-            let temp_color = weather_colors.then(|| temperature_color(o.temp_c, dark_glass));
-            let column = px(plan::weather_text_width(&temp, words) * k);
-            let text = match words {
-                Some(words) => v_flex()
-                    .w(column)
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .child(text_14(div(), k).line_height(px(17. * k)).when_some(temp_color, |d, c| d.text_color(c)).child(temp))
-                    .child(div().text_size(px(11. * k)).line_height(px(14. * k)).text_color(secondary).truncate().child(words))
-                    .into_any_element(),
-                None => text_14(div(), k).when_some(temp_color, |d, c| d.text_color(c)).child(temp).into_any_element(),
-            };
-            h_flex()
-                .when(!vertical, |d| d.ml(px(plan::WEATHER_GAP * k)).gap(px(plan::WEATHER_TEXT_GAP * k)))
-                .when(vertical, |d| d.flex_col().mt(px(plan::WEATHER_GAP * k)).gap(px(2. * k)))
-                .items_center()
-                .opacity(weather_alpha)
-                // (the panel's widened field lies under this part of the island's window: a press here is a press on that field)
-                .when(field_hidden, |d| {
-                    d.cursor_text()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| super::panel::focus_start_field(cx))
-                        .on_mouse_down(MouseButton::Right, |ev, window, cx| {
-                            cx.stop_propagation();
-                            let pos = window.bounds().origin + ev.position;
-                            cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
-                        })
-                })
-                .child(Icon::new(picture_icon(pic)).size(px(plan::WEATHER_ICON * k)).text_color(icon_color))
-                .child(text)
-        });
+        // Movable Weather and Prayer Times pills on the Left island (`LeftStart` before Start, or `Left` after Search)
+        let obs_now = super::widget_pills::current_weather(self.weather, cx);
+        let w_place = super::widget_pills::weather_place(cx);
+        let p_place = super::widget_pills::prayer_place(cx);
+        let home = self.mon.is_home();
+
+        let make_weather_pill = |id: &'static str, leading: bool| {
+            obs_now.map(|o| {
+                let mut el = super::widget_pills::weather_pill_el(
+                    id,
+                    mon,
+                    o,
+                    pal,
+                    k,
+                    vertical,
+                    self.condition_room,
+                    if leading { 1.0 } else { weather_alpha },
+                    cx,
+                );
+                if leading {
+                    el = el
+                        .when(!vertical, |d| d.mr(px(super::widget_pills::WIDGET_GAP * k)))
+                        .when(vertical, |d| d.mb(px(super::widget_pills::WIDGET_GAP * k)));
+                } else {
+                    el = el
+                        .when(!vertical, |d| d.ml(px(super::widget_pills::WIDGET_GAP * k)))
+                        .when(vertical, |d| d.mt(px(super::widget_pills::WIDGET_GAP * k)));
+                    if field_hidden {
+                        el = el
+                            .cursor_text()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| super::panel::focus_start_field(cx))
+                            .on_mouse_down(MouseButton::Right, |ev, window, cx| {
+                                cx.stop_propagation();
+                                let pos = window.bounds().origin + ev.position;
+                                cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
+                            });
+                    }
+                }
+                el.into_any_element()
+            })
+        };
+        let make_prayer_pill = |id: &'static str, leading: bool| {
+            super::widget_pills::prayer_pill_el(id, mon, pal, k, vertical, cx).map(|el| {
+                if leading {
+                    el.when(!vertical, |d| d.mr(px(super::widget_pills::WIDGET_GAP * k)))
+                        .when(vertical, |d| d.mb(px(super::widget_pills::WIDGET_GAP * k)))
+                        .into_any_element()
+                } else {
+                    el.opacity(weather_alpha)
+                        .when(!vertical, |d| d.ml(px(super::widget_pills::WIDGET_GAP * k)))
+                        .when(vertical, |d| d.mt(px(super::widget_pills::WIDGET_GAP * k)))
+                        .into_any_element()
+                }
+            })
+        };
+
+        let mut leading_widgets: Vec<AnyElement> = Vec::new();
+        let mut trailing_widgets: Vec<AnyElement> = Vec::new();
+        if home {
+            if w_place == crate::settings::DockWidgetPlace::LeftStart {
+                if let Some(el) = make_weather_pill("dock-left-start-weather", true) {
+                    leading_widgets.push(el);
+                }
+            }
+            if p_place == crate::settings::DockWidgetPlace::LeftStart {
+                if let Some(el) = make_prayer_pill("dock-left-start-prayer", true) {
+                    leading_widgets.push(el);
+                }
+            }
+            if w_place == crate::settings::DockWidgetPlace::Left {
+                if let Some(el) = make_weather_pill("dock-left-weather", false) {
+                    trailing_widgets.push(el);
+                }
+            }
+            if p_place == crate::settings::DockWidgetPlace::Left {
+                if let Some(el) = make_prayer_pill("dock-left-prayer", false) {
+                    trailing_widgets.push(el);
+                }
+            }
+        }
 
         // The launchers at the island's right end: the island's own (apps dropped on it, which stand here whether they run or not)
         // and, with the setting, the middle island's pinned apps that are not running (issue 137). A click starts the app or brings
@@ -1365,7 +1437,7 @@ impl Render for LeftIsland {
                         DockEdge::Right => d.items_end().pr(foot),
                         DockEdge::Left => d.items_start().pl(foot),
                     }
-                }).when(show_logo, |d| d.child(logo)).children(search).children(weather)
+                }).children(leading_widgets).when(show_logo, |d| d.child(logo)).children(search).children(trailing_widgets)
                 // (the launchers stand at the right end, also when the island is wider than its content)
                 .when(launchers.is_some(), |d| d.child(div().flex_1().when(!vertical, |s| s.min_w(px(PIN_START_GAP * k))).when(vertical, |s| s.min_h(px(PIN_START_GAP * k)))))
                 .children(launchers))

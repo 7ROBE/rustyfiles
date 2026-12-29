@@ -18,12 +18,18 @@ use crate::dock::backdrop::IslandGlass;
 use crate::dock::cal_view::{self, CalView};
 use crate::dock::host::{Kind, MonId};
 use crate::dock::notif_view::{self, NotifView};
+use crate::dock::prayer_view::{self, PrayerView};
+use crate::dock::weather_view::{self, WeatherView};
 use gpui::*;
 
 /// The clock's panel.
 pub const CALENDAR: PanelId = PanelId("calendar");
 /// The bell's panel.
 pub const NOTIFICATIONS: PanelId = PanelId("notifications");
+/// The rich Weather flyout panel (movable between Left and Right islands).
+pub const WEATHER: PanelId = PanelId("weather");
+/// The always-Arabic Prayer Times & Adhkar flyout panel (movable between Left and Right islands).
+pub const PRAYER: PanelId = PanelId("prayer");
 
 // ---------------------------------------------------------------- the calendar
 
@@ -109,6 +115,80 @@ fn scrub(handle: &WindowHandle<NotifView>, cx: &mut App) {
     }
 }
 
+// ---------------------------------------------------------------- the rich weather flyout
+
+struct WeatherHooks {
+    handle: WindowHandle<WeatherView>,
+    view: Entity<WeatherView>,
+}
+
+impl Hooks for WeatherHooks {
+    fn on_open(&self, dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_open(dark, window, cx));
+    }
+    fn on_reopen(&self, _dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_reopen(window, cx));
+    }
+    fn on_shown(&self, dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_shown(dark, window, cx));
+    }
+    fn on_close(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_close(window, cx));
+    }
+    fn on_hidden(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
+    }
+    fn size(&self, cx: &App) -> (f32, f32) {
+        self.view.read(cx).desired_size()
+    }
+    fn redraw(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |_, window, _| window.refresh());
+    }
+    fn remove(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| {
+            v.on_hidden(window, cx);
+            window.remove_window();
+        });
+    }
+}
+
+// ---------------------------------------------------------------- the Arabic prayer times & adhkar flyout
+
+struct PrayerHooks {
+    handle: WindowHandle<PrayerView>,
+    view: Entity<PrayerView>,
+}
+
+impl Hooks for PrayerHooks {
+    fn on_open(&self, dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_open(dark, window, cx));
+    }
+    fn on_reopen(&self, _dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_reopen(window, cx));
+    }
+    fn on_shown(&self, dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_shown(dark, window, cx));
+    }
+    fn on_close(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_close(window, cx));
+    }
+    fn on_hidden(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
+    }
+    fn size(&self, cx: &App) -> (f32, f32) {
+        self.view.read(cx).desired_size()
+    }
+    fn redraw(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |_, window, _| window.refresh());
+    }
+    fn remove(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| {
+            v.on_hidden(window, cx);
+            window.remove_window();
+        });
+    }
+}
+
 // ---------------------------------------------------------------- making them
 
 fn has_slot(id: PanelId, cx: &App) -> bool {
@@ -134,9 +214,41 @@ fn create(id: PanelId, cx: &mut App) -> bool {
         return super::eject_panel::create(cx);
     }
     let Some((scale, _)) = host::monitor_work(cx) else { return false };
+    let display = cx.primary_display().map(|d| d.id());
+    if id == WEATHER {
+        let (kind, side) = super::dynamic_slot_anchor(id, Kind::Left, Side::Left, cx);
+        let Some(near) = host::visible_glass_rect(kind, cx).or_else(|| host::visible_glass_rect(Kind::Right, cx)) else { return false };
+        let Some(island) = host::island_glass(kind, cx)
+            .or_else(|| panel(cx).and_then(|p| p.left_island.clone()))
+            .or_else(|| panel(cx).and_then(|p| p.right_island.clone()))
+        else {
+            return false;
+        };
+        let Some(handle) = open_hidden((weather_view::WIDTH, weather_view::HEIGHT), display, near, scale, WeatherView::new, cx) else { return false };
+        let Ok(view) = handle.entity(cx) else { return false };
+        let hwnd = hwnd_of(&handle, cx);
+        if hwnd == 0 { return false; }
+        host_global(cx).slots.push(Slot { id, kind, side, hwnd, window: handle.window_id(), island, hooks: Rc::new(WeatherHooks { handle, view }) });
+        return true;
+    }
+    if id == PRAYER {
+        let (kind, side) = super::dynamic_slot_anchor(id, Kind::Left, Side::Left, cx);
+        let Some(near) = host::visible_glass_rect(kind, cx).or_else(|| host::visible_glass_rect(Kind::Right, cx)) else { return false };
+        let Some(island) = host::island_glass(kind, cx)
+            .or_else(|| panel(cx).and_then(|p| p.left_island.clone()))
+            .or_else(|| panel(cx).and_then(|p| p.right_island.clone()))
+        else {
+            return false;
+        };
+        let Some(handle) = open_hidden((prayer_view::WIDTH, prayer_view::HEIGHT_TIMES), display, near, scale, PrayerView::new, cx) else { return false };
+        let Ok(view) = handle.entity(cx) else { return false };
+        let hwnd = hwnd_of(&handle, cx);
+        if hwnd == 0 { return false; }
+        host_global(cx).slots.push(Slot { id, kind, side, hwnd, window: handle.window_id(), island, hooks: Rc::new(PrayerHooks { handle, view }) });
+        return true;
+    }
     let Some(near) = host::visible_glass_rect(Kind::Right, cx) else { return false };
     let Some(island) = panel(cx).and_then(|p| p.right_island.clone()) else { return false };
-    let display = cx.primary_display().map(|d| d.id());
     if id == CALENDAR {
         let Some(handle) = open_hidden(cal_view::size(), display, near, scale, CalView::new, cx) else { return false };
         return register(id, island, handle.window_id(), hwnd_of(&handle, cx), Rc::new(CalHooks { handle }), cx);
@@ -172,6 +284,16 @@ pub fn toggle_calendar_on(mon: MonId, cx: &mut App) {
 /// The bell's click on this monitor's dock: opens the notifications there, closes them when they are the open panel there.
 pub fn toggle_notifications_on(mon: MonId, cx: &mut App) {
     toggle_made(NOTIFICATIONS, mon, cx);
+}
+
+/// The weather pill's click on this monitor's dock: opens the rich Weather flyout anchored above whichever island hosts it.
+pub fn toggle_weather_on(mon: MonId, cx: &mut App) {
+    toggle_made(WEATHER, mon, cx);
+}
+
+/// The Arabic Prayer Times pill's click on this monitor's dock: opens the Prayer Times & Adhkar flyout anchored above whichever island hosts it.
+pub fn toggle_prayer_on(mon: MonId, cx: &mut App) {
+    toggle_made(PRAYER, mon, cx);
 }
 
 /// The panels whose window is being made by a task that has not run yet: a second click before it runs must not start a second task

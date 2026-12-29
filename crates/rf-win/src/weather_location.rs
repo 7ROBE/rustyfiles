@@ -316,6 +316,18 @@ impl PositionSource for WindowsLocator {
     }
 }
 
+/// One-shot approximate location helper (rounded to 2 decimal places) respecting Windows location privacy.
+/// Blocks up to `LOCATE_TIMEOUT`; always call on a worker thread.
+pub fn locate_current_position() -> Option<Position> {
+    if windows_permission() == Permission::Denied {
+        return None;
+    }
+    match WindowsLocator.position() {
+        Fix::Found(p) => Some(p),
+        Fix::Denied | Fix::Unavailable => None,
+    }
+}
+
 fn ask_windows() -> Fix {
     use windows::Devices::Geolocation::{Geolocator, PositionAccuracy, PositionStatus};
     use windows::Foundation::TimeSpan;

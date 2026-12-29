@@ -152,6 +152,8 @@ pub(crate) enum Control {
     /// The left island's search (a dropdown).
     Search(fn(&Settings) -> crate::settings::DockSearch, fn(&mut Settings, crate::settings::DockSearch)),
     City(fn(&Settings) -> &str, fn(&mut Settings, String)),
+    /// Prayer times city text setting (empty shares weather city or Windows location).
+    PrayerCity(fn(&Settings) -> &str, fn(&mut Settings, String)),
     /// The apps the dock leaves out ("chrome.exe, Spotify"): a text asked for in a window of its own, like the city, but with
     /// nothing of the weather in it.
     Apps(fn(&Settings) -> &str, fn(&mut Settings, String)),
@@ -1269,6 +1271,26 @@ fn start_rows() -> Vec<Entry> {
         ),
         e("dock-city-edit", "dock_weather_city", Start, dock, L::MapPin, t!("Hava durumu şehri"), None, Control::City(|s| s.dock_weather_city.as_str(), |s, v| s.dock_weather_city = v)),
         e(
+            "dock-weather-place",
+            "dock_weather_place",
+            Start,
+            dock,
+            L::MoveHorizontal,
+            t!("Hava durumu konumu"),
+            Some(t!("Hava durumu bileşeninin Dock'ta sol adada mı, en solda mı yoksa sağ adada mı duracağını ya da gizleneceğini seçin.")),
+            Control::Pick(weather_place_of, set_weather_place, widget_place_choices),
+        ),
+        e(
+            "dock-weather-show-state",
+            "dock_weather_show_state",
+            Start,
+            dock,
+            L::CloudSun,
+            t!("Dock'ta hava durumunu yazıyla göster"),
+            Some(t!("Sıcaklığın yanında ya da altında \"Çoğunlukla açık\", \"Parçalı bulutlu\" gibi hava durumu bilgisini gösterir.")),
+            Control::Switch(|s| s.dock_weather_show_state, |s, v| s.dock_weather_show_state = v),
+        ),
+        e(
             "dock-weather-colors",
             "dock_weather_colors",
             Start,
@@ -1887,6 +1909,76 @@ fn tray_rows() -> Vec<Entry> {
             Some(t!("Klavye dili değişince (Win+Boşluk, Alt+Shift ya da başka bir yolla) yeni dilin kısa adı bir anlığına yazı imlecinin yanında, imleç bulunamazsa fare işaretçisinin yanında görünür.")),
             Control::Switch(|s| s.dock_language_hint, |s, v| s.dock_language_hint = v),
         ),
+        e(
+            "dock-prayer-place",
+            "dock_prayer_place",
+            Tray,
+            dock,
+            L::Moon,
+            t!("Namaz vakitleri konumu"),
+            Some(t!("Arapça namaz vakitleri ve zikir bileşeninin Dock'ta sağ adada mı, sol adada mı duracağını ya da gizleneceğini seçin.")),
+            Control::Pick(prayer_place_of, set_prayer_place, widget_place_choices),
+        ),
+        e(
+            "dock-prayer-city",
+            "dock_prayer_city",
+            Tray,
+            dock,
+            L::MapPin,
+            t!("Namaz vakitleri şehri"),
+            None,
+            Control::PrayerCity(|s| s.dock_prayer_city.as_str(), |s, v| s.dock_prayer_city = v),
+        ),
+        e(
+            "dock-prayer-method",
+            "dock_prayer_method",
+            Tray,
+            dock,
+            L::SunMoon,
+            t!("Namaz vakti hesaplama yöntemi"),
+            Some(t!("Fecr ve yatsı açıları için kullanılacak resmi takvim yöntemini seçin (Ümmü'l-Kura, MWL, Diyanet, Mısır vb.).")),
+            Control::Pick(prayer_method_of, set_prayer_method, prayer_method_choices),
+        ),
+        e(
+            "dock-prayer-asr-hanafi",
+            "dock_prayer_asr_hanafi",
+            Tray,
+            dock,
+            L::Sun,
+            t!("İkindi için Hanefi mezhebini kullan"),
+            Some(t!("İkindi vaktini gölge boyunun iki katına göre hesaplar; kapalıyken Cumhur (Şafii/Maliki/Hanbeli) kuralı uygulanır.")),
+            Control::Switch(|s| s.dock_prayer_asr_hanafi, |s, v| s.dock_prayer_asr_hanafi = v),
+        ),
+        e(
+            "dock-prayer-hijri-offset",
+            "dock_prayer_hijri_offset",
+            Tray,
+            dock,
+            L::Calendar,
+            t!("Hicri tarih gün düzeltmesi"),
+            Some(t!("Hilal gözlemine göre Hicri tarihi -2 ile +2 gün arasında ileri veya geri kaydırır.")),
+            Control::Pick(hijri_offset_of, set_hijri_offset, hijri_offset_choices),
+        ),
+        e(
+            "dock-prayer-12h",
+            "dock_prayer_12h",
+            Tray,
+            dock,
+            L::Clock,
+            t!("Namaz vakitlerinde 12 saat biçimi"),
+            Some(t!("Vakitleri 24 saat (15:20) yerine 12 saatlik Arapça biçimde (3:20 م) gösterir.")),
+            Control::Switch(|s| s.dock_prayer_12h, |s, v| s.dock_prayer_12h = v),
+        ),
+        e(
+            "dock-prayer-alerts",
+            "dock_prayer_alerts",
+            Tray,
+            dock,
+            L::Bell,
+            t!("Ezan ve vakit yaklaşırken bildirim"),
+            Some(t!("Sonraki namaz vaktine 10 dakika kala ve vakit girdiğinde ekranda Arapça bildirim kartı gösterir.")),
+            Control::Switch(|s| s.dock_prayer_alerts, |s, v| s.dock_prayer_alerts = v),
+        ),
     ]
 }
 
@@ -2177,6 +2269,7 @@ pub(crate) fn group_heading(field: &str) -> Option<&'static str> {
         "dock_own_control_centre" => t!("Denetim merkezi ve ses"),
         "dock_own_calendar" => t!("Takvim ve bildirimler"),
         "dock_battery_level" => t!("Saat ve simgeler"),
+        "dock_prayer_place" => t!("Namaz vakitleri ve zikirler"),
         _ => return None,
     })
 }
@@ -2312,8 +2405,8 @@ pub(crate) fn page(p: &Palette, s: &Settings, size_slider: Option<AnyElement>, s
             }
             // the right island's own buttons, their order and which are shown: a list, so a card of its own (`dock/status_card.rs`) at
             // the end of the right island's section; dimmed and inert with its line while the Dock is off, like the entries
-            // (the last entry of the section: the language at the caret, after the clock's seconds)
-            if e.field == "dock_language_hint" {
+            // (the last entry of the section: Prayer alerts, closing the Right Island / Tray section)
+            if e.field == "dock_prayer_alerts" {
                 let live = Needs::DockOn.met(s);
                 out.push(crate::dock::status_card::card(p, s, live).when(!live, |d| d.child(reason_line(p, Needs::DockOn))).into_any_element());
             }
@@ -2356,6 +2449,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
     let state = row_state(e, s, shell_holds_dock);
     let desc: Option<String> = match e.control {
         Control::City(get, _) => Some(city_line(get(s), s.dock_weather_location)),
+        Control::PrayerCity(get, _) => Some(prayer_city_line(get(s), &s.dock_weather_city, s.dock_weather_location)),
         Control::Apps(get, _) => Some(get(s).trim().to_string()).filter(|v| !v.is_empty()),
         Control::Calendar(get, _) => {
             let feeds = crate::dock::cal_feed::parse_urls(get(s)).len();
@@ -2534,7 +2628,7 @@ fn value_words(e: &Entry, s: &Settings) -> Option<String> {
         Control::Search(get, _) => label_of(search_choices(), get(s)),
         Control::Color(get, _) => Some(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
         Control::LeftWidth(get, _) => Some(left_width_label(get(s))),
-        Control::City(..) | Control::Apps(..) | Control::Calendar(..) | Control::StartIcon(..) | Control::Program(..) => None,
+        Control::City(..) | Control::PrayerCity(..) | Control::Apps(..) | Control::Calendar(..) | Control::StartIcon(..) | Control::Program(..) => None,
     }
 }
 
@@ -2575,7 +2669,7 @@ fn reset_entry(e: &Entry, s: &mut Settings) {
         Control::WinAnimOpenClose(get, set) => set(s, get(&d)),
         Control::WinAnimWorkspace(get, set) => set(s, get(&d)),
         Control::Search(get, set) => set(s, get(&d)),
-        Control::City(get, set) | Control::Apps(get, set) | Control::Calendar(get, set) | Control::Color(get, set) | Control::StartIcon(get, set) | Control::Program(get, set) => {
+        Control::City(get, set) | Control::PrayerCity(get, set) | Control::Apps(get, set) | Control::Calendar(get, set) | Control::Color(get, set) | Control::StartIcon(get, set) | Control::Program(get, set) => {
             set(s, get(&d).to_string())
         }
         Control::LeftWidth(get, set) => set(s, get(&d)),
@@ -2940,6 +3034,90 @@ fn hw_osd_mode_choices() -> Vec<(u8, String)> {
     ]
 }
 
+fn widget_place_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, t!("Sol ada (Başlat öncesi)").into()),
+        (1, t!("Sol ada (Arama sonrası)").into()),
+        (2, t!("Sağ ada (Tepsi öncesi)").into()),
+        (3, t!("Sağ ada (Saat yanı)").into()),
+        (4, t!("Gizli").into()),
+    ]
+}
+
+fn weather_place_of(s: &Settings) -> u8 {
+    s.dock_weather_place.to_u8()
+}
+
+fn set_weather_place(s: &mut Settings, v: u8) {
+    s.dock_weather_place = crate::settings::DockWidgetPlace::from_u8(v);
+}
+
+fn prayer_place_of(s: &Settings) -> u8 {
+    s.dock_prayer_place.to_u8()
+}
+
+fn set_prayer_place(s: &mut Settings, v: u8) {
+    s.dock_prayer_place = crate::settings::DockWidgetPlace::from_u8(v);
+}
+
+fn prayer_city_line(prayer_city: &str, weather_city: &str, location: bool) -> String {
+    let pc = prayer_city.trim();
+    if !pc.is_empty() {
+        return pc.to_string();
+    }
+    let wc = weather_city.trim();
+    if !wc.is_empty() {
+        return format!("{wc} ({})", t!("Hava durumu şehriyle ortak"));
+    }
+    if location {
+        return t!("Otomatik: Windows konumu kullanılır").to_string();
+    }
+    t!("Otomatik: konum veya Mekke varsayılanı").to_string()
+}
+
+fn prayer_method_of(s: &Settings) -> u8 {
+    rf_core::prayer::PrayerMethod::ALL.iter().position(|&m| m == s.dock_prayer_method).unwrap_or(0) as u8
+}
+
+fn set_prayer_method(s: &mut Settings, v: u8) {
+    s.dock_prayer_method = rf_core::prayer::PrayerMethod::ALL.get(usize::from(v)).copied().unwrap_or_default();
+}
+
+fn prayer_method_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, t!("Ümmü'l-Kura (Mekke)").into()),
+        (1, t!("Dünya İslam Birliği (MWL)").into()),
+        (2, t!("Mısır Genel Ölçüm Kurumu").into()),
+        (3, t!("Kuzey Amerika (ISNA)").into()),
+        (4, t!("Karaçi İslam Bilimleri").into()),
+        (5, t!("Dubai (BAE)").into()),
+        (6, t!("Katar").into()),
+        (7, t!("Kuveyt").into()),
+        (8, t!("Diyanet (Türkiye)").into()),
+        (9, t!("Cezayir").into()),
+        (10, t!("Fas").into()),
+        (11, t!("Tunus").into()),
+    ]
+}
+
+fn hijri_offset_of(s: &Settings) -> u8 {
+    (s.dock_prayer_hijri_offset.clamp(-2, 2) + 2) as u8
+}
+
+fn set_hijri_offset(s: &mut Settings, v: u8) {
+    s.dock_prayer_hijri_offset = (v.min(4) as i8) - 2;
+}
+
+fn hijri_offset_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, "-2".into()),
+        (1, "-1".into()),
+        (2, "0".into()),
+        (3, "+1".into()),
+        (4, "+2".into()),
+    ]
+}
+
 fn shell_health_card(p: &Palette) -> AnyElement {
     let h = rf_win::memory::suite_health();
     let (tier_lbl, tier_col) = match h.tier() {
@@ -3130,6 +3308,17 @@ fn live_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
             t!("Hava durumu şehri"),
             Some(t!("Dock'un sol adasında sıcaklık gösterilir (Open-Meteo). Boş bırakırsanız hava durumu gösterilmez ve ağa hiç istek gitmez.").to_string()),
             t!("Şehir adı, örneğin: Erzincan").to_string(),
+            false,
+        ),
+        Control::PrayerCity(get, set) => text_editor(
+            e.id,
+            p,
+            get(s),
+            set,
+            "dock-prayer-city-clear",
+            t!("Namaz vakitleri şehri"),
+            Some(t!("Namaz vakitleri için şehir adı yazın (ör. Riyadh, Makkah, Istanbul, Cairo). Boş bırakırsanız hava durumu şehri veya Windows konumu paylaşılır.").to_string()),
+            t!("Şehir adı, örneğin: Riyadh").to_string(),
             false,
         ),
         // (the window is titled with the row's own title, which holds the example: the list needs no text of its own)
@@ -3338,7 +3527,7 @@ fn inert_control(p: &Palette, s: &Settings, e: &Entry) -> AnyElement {
         Control::Search(get, _) => label(search_choices().into_iter().find(|(v, _)| *v == get(s)).map(|(_, l)| l).unwrap_or_default()),
         Control::Color(get, _) => label(rf_win::accent::parse_hex(get(s)).map_or_else(|| t!("Varsayılan").to_string(), rf_win::accent::to_hex)),
         Control::LeftWidth(get, _) => label(left_width_label(get(s))),
-        Control::City(..) | Control::Apps(..) | Control::Calendar(..) | Control::StartIcon(..) | Control::Program(..) => v_flex().into_any_element(),
+        Control::City(..) | Control::PrayerCity(..) | Control::Apps(..) | Control::Calendar(..) | Control::StartIcon(..) | Control::Program(..) => v_flex().into_any_element(),
     }
 }
 
@@ -3601,7 +3790,7 @@ mod tests {
         assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_keep_room", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance", "shell_win10_acrylic"]);
-        assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
+        assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_place", "dock_weather_show_state", "dock_weather_colors"]);
         assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hyperisland_position", "dock_hyperisland_kbd_layout", "shell_hw_osd_mode", "shell_own_kbd_osd", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave", "dock_switcher_alt_tab_location", "dock_switcher_alt_tab_windows", "dock_switcher_win_alt_tab_location", "dock_switcher_win_alt_tab_windows", "shell_virtual_desktops", "dock_vdesktop_pill"]);
         assert_eq!(ids(Section::Tiling), ["shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_replace_windows_snap_layouts", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_invisible_borders", "shell_invisible_borders_exclude"]);
@@ -3610,7 +3799,7 @@ mod tests {
         assert_eq!(ids(Section::ShellPerf), ["shell_idle_memory_trim"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
-        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "dock_language_hint"]);
+        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "dock_language_hint", "dock_prayer_place", "dock_prayer_city", "dock_prayer_method", "dock_prayer_asr_hanafi", "dock_prayer_hijri_offset", "dock_prayer_12h", "dock_prayer_alerts"]);
     }
 
     /// "Reset to defaults" on a page puts back the settings one sees there: a row that moves to another page takes its reset along.
@@ -3627,7 +3816,7 @@ mod tests {
     fn the_group_headings_start_groups_of_the_page() {
         let all = entries();
         let headed: Vec<&Entry> = all.iter().filter(|e| group_heading(e.field).is_some()).collect();
-        assert_eq!(headed.len(), 23, "a heading for a field that is not on the page is never drawn");
+        assert_eq!(headed.len(), 24, "a heading for a field that is not on the page is never drawn");
         let mut titles: Vec<&str> = headed.iter().filter_map(|e| group_heading(e.field)).collect();
         titles.sort();
         titles.dedup();
@@ -3770,7 +3959,7 @@ mod tests {
                 assert_ne!(get(s), "#FFFFFF");
                 set(s, "#FFFFFF".to_string());
             }
-            Control::City(get, set) => {
+            Control::City(get, set) | Control::PrayerCity(get, set) => {
                 assert_ne!(get(s), "Erzincan");
                 set(s, "Erzincan".to_string());
             }
@@ -4044,7 +4233,7 @@ mod tests {
         while_turkish(|| {
             for e in entries() {
                 assert!(!e.title.is_empty(), "{}", e.field);
-                assert!(e.desc.is_some_and(|d| !d.is_empty()) || matches!(e.control, Control::City(..) | Control::Apps(..) | Control::Calendar(..)), "{} has no description", e.field);
+                assert!(e.desc.is_some_and(|d| !d.is_empty()) || matches!(e.control, Control::City(..) | Control::PrayerCity(..) | Control::Apps(..) | Control::Calendar(..)), "{} has no description", e.field);
                 assert!(!e.id.is_empty());
             }
             assert!(!intro().is_empty());

@@ -116,7 +116,12 @@ mod tray_strip;
 mod tray_tip;
 // the weather's condition in words, and Settings' card for the weather from the PC's position
 pub(crate) mod weather_card;
+mod weather_state;
 mod weather_text;
+mod weather_view;
+mod prayer_state;
+mod prayer_view;
+mod widget_pills;
 
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::App;

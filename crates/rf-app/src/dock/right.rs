@@ -440,13 +440,37 @@ impl RightIsland {
         }
     }
 
+    /// Width (in dock units) of movable Prayer/Weather pills placed at `DockWidgetPlace::Right` (before tray/status icons).
+    fn leading_widgets_extra(&self, cx: &App) -> f32 {
+        super::widget_pills::slot_extra_length(
+            crate::settings::DockWidgetPlace::Right,
+            self.mon.is_home(),
+            super::host::vertical(cx),
+            None,
+            true,
+            cx,
+        )
+    }
+
+    /// Width (in dock units) of movable Prayer/Weather pills placed at `DockWidgetPlace::RightEnd` (beside clock/bell).
+    fn trailing_widgets_extra(&self, cx: &App) -> f32 {
+        super::widget_pills::slot_extra_length(
+            crate::settings::DockWidgetPlace::RightEnd,
+            self.mon.is_home(),
+            super::host::vertical(cx),
+            None,
+            true,
+            cx,
+        )
+    }
+
     /// The island's own buttons on the screen (device px): the first one's left edge, the distance from one's left edge to the next
     /// one's, a button's width, and the glass they stand in as it is drawn now.
     fn status_geo(&self, cx: &App) -> Option<(i32, i32, i32, rf_win::dock::layout::Rect)> {
         let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx).upright());
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let u = |v: f32| rf_win::dock::layout::px(v, unit);
-        Some((glass.left + u(plan::SIDE_PAD + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
+        Some((glass.left + u(plan::SIDE_PAD + self.leading_widgets_extra(cx) + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
     }
 
     /// Where the pointer at `cursor` would put a dragged button: `None` when it is away from the island (more than the island's
@@ -620,16 +644,17 @@ impl RightIsland {
     /// The width the content needs now (logical px). The primary monitor's: the symbols, the clock and the bell, and the tray strip's
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
+        let widgets = self.leading_widgets_extra(cx) + self.trailing_widgets_extra(cx);
         if super::host::vertical(cx) {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
             let clock = plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H);
-            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if self.mon.is_home() && tiling_pill_on(cx) { plan::TILING_PILL_EXTRA } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
+            return 2.0 * plan::SIDE_PAD + widgets + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if self.mon.is_home() && tiling_pill_on(cx) { plan::TILING_PILL_EXTRA } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if tiling_pill_on(cx) { plan::TILING_PILL_EXTRA } else { 0.0 } + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + widgets + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if vdesktop_pill_on(cx) { plan::VDESKTOP_PILL_EXTRA } else { 0.0 } + if tiling_pill_on(cx) { plan::TILING_PILL_EXTRA } else { 0.0 } + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(clock_w, self.content.bell)
         }
@@ -806,7 +831,11 @@ impl RightIsland {
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         if self.mon.is_home() {
-            let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
+            let lead = self.leading_widgets_extra(cx);
+            let mut c: Vec<[f32; 4]> = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx))
+                .into_iter()
+                .map(|b| [b[0] + lead, b[1], b[2], b[3]])
+                .collect();
             // the virtual desktop pill (if shown) sits right after the bell
             if vdesktop_pill_on(cx)
                 && let Some(prev) = c.last().copied()
@@ -885,7 +914,12 @@ impl RightIsland {
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
-            (super::empty::right_controls_with(clock_w, shape, self.tray_extra, &self.status_widths(cx)), cells)
+            let lead = self.leading_widgets_extra(cx);
+            let boxes: Vec<[f32; 4]> = super::empty::right_controls_with(clock_w, shape, self.tray_extra, &self.status_widths(cx))
+                .into_iter()
+                .map(|b| [b[0] + lead, b[1], b[2], b[3]])
+                .collect();
+            (boxes, cells)
         } else {
             (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
         };
@@ -1827,6 +1861,52 @@ impl Render for RightIsland {
         // the other programs' tray icons, with a thin separator after them (nothing at all without a tray source); the primary monitor's
         let tray = if home { super::tray_strip::strip_element(pal, self.tray_turn(window, cx), cx) } else { None };
 
+        // Movable Arabic Prayer Times & Weather pills hosted on the Right island (`Right` before tray, or `RightEnd` beside clock/bell)
+        let mut right_leading: Vec<AnyElement> = Vec::new();
+        let mut right_trailing: Vec<AnyElement> = Vec::new();
+        if home {
+            let p_place = super::widget_pills::prayer_place(cx);
+            let w_place = super::widget_pills::weather_place(cx);
+            if p_place == crate::settings::DockWidgetPlace::Right {
+                if let Some(el) = super::widget_pills::prayer_pill_el("dock-right-prayer", mon, pal, k, vertical, cx) {
+                    right_leading.push(
+                        el.when(!vertical, |d| d.mr(px(super::widget_pills::WIDGET_GAP * k)))
+                            .when(vertical, |d| d.mb(px(super::widget_pills::WIDGET_GAP * k)))
+                            .into_any_element(),
+                    );
+                }
+            }
+            if w_place == crate::settings::DockWidgetPlace::Right {
+                if let Some(obs) = super::widget_pills::current_weather(None, cx) {
+                    right_leading.push(
+                        super::widget_pills::weather_pill_el("dock-right-weather", mon, obs, pal, k, vertical, true, 1.0, cx)
+                            .when(!vertical, |d| d.mr(px(super::widget_pills::WIDGET_GAP * k)))
+                            .when(vertical, |d| d.mb(px(super::widget_pills::WIDGET_GAP * k)))
+                            .into_any_element(),
+                    );
+                }
+            }
+            if p_place == crate::settings::DockWidgetPlace::RightEnd {
+                if let Some(el) = super::widget_pills::prayer_pill_el("dock-right-end-prayer", mon, pal, k, vertical, cx) {
+                    right_trailing.push(
+                        el.when(!vertical, |d| d.ml(px(super::widget_pills::WIDGET_GAP * k)))
+                            .when(vertical, |d| d.mt(px(super::widget_pills::WIDGET_GAP * k)))
+                            .into_any_element(),
+                    );
+                }
+            }
+            if w_place == crate::settings::DockWidgetPlace::RightEnd {
+                if let Some(obs) = super::widget_pills::current_weather(None, cx) {
+                    right_trailing.push(
+                        super::widget_pills::weather_pill_el("dock-right-end-weather", mon, obs, pal, k, vertical, true, 1.0, cx)
+                            .when(!vertical, |d| d.ml(px(super::widget_pills::WIDGET_GAP * k)))
+                            .when(vertical, |d| d.mt(px(super::widget_pills::WIDGET_GAP * k)))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
         // (keys are listened to, and focus tracked, only while a strip is drawn)
         let focus = tray.is_some().then(|| self.focus.get_or_insert_with(|| cx.focus_handle()).clone());
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
@@ -1868,6 +1948,7 @@ impl Render for RightIsland {
                 .size_full()
                 .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
                 .items_center()
+                .children(right_leading)
                 .children(tray)
                 // the island's own buttons (`status_row` above), then the separator
                 .children(status_row)
@@ -1888,6 +1969,7 @@ impl Render for RightIsland {
                 })
                 .when(home && vdesktop_pill_on(cx), |d| d.child(vdesktop_pill(pal, k, vertical)))
                 .when(home && tiling_pill_on(cx), |d| d.child(tiling_pill(pal, k, vertical, cx)))
+                .children(right_trailing)
                 .when(home && show_desktop_on(cx), |d| {
                     d.child(
                         div()

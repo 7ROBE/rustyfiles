@@ -21,6 +21,7 @@ pub mod organize;
 pub mod panecompare;
 pub mod treecompare;
 pub mod previewpane;
+pub mod prayer;
 pub mod freedesktop_trash;
 pub mod recycle_bin;
 pub mod hyperdrive;

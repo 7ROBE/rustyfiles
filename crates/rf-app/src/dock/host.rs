@@ -174,6 +174,15 @@ pub struct Prefs {
     pub active_accent: bool,
     /// Colorized weather icon and temperature readout (`dock_weather_colors`). A change draws the islands again.
     pub weather_colors: bool,
+    /// Movable weather & prayer widget placements and options.
+    pub weather_place: crate::settings::DockWidgetPlace,
+    pub weather_show_state: bool,
+    pub prayer_place: crate::settings::DockWidgetPlace,
+    pub prayer_city: String,
+    pub prayer_method: rf_core::prayer::PrayerMethod,
+    pub prayer_asr_hanafi: bool,
+    pub prayer_hijri_offset: i8,
+    pub prayer_12h: bool,
     /// App font family, so changing it refreshes dock islands, clock width, and panels.
     pub font: Option<String>,
     /// rustyfiles' chosen app icon (Settings › Appearance › App icon; issue #4891).
@@ -243,6 +252,14 @@ impl Prefs {
             text_color: rf_win::accent::parse_hex(&s.dock_text_color),
             active_accent: s.dock_active_accent,
             weather_colors: s.dock_weather_colors,
+            weather_place: s.dock_weather_place,
+            weather_show_state: s.dock_weather_show_state,
+            prayer_place: s.dock_prayer_place,
+            prayer_city: s.dock_prayer_city.trim().to_string(),
+            prayer_method: s.dock_prayer_method,
+            prayer_asr_hanafi: s.dock_prayer_asr_hanafi,
+            prayer_hijri_offset: s.dock_prayer_hijri_offset,
+            prayer_12h: s.dock_prayer_12h,
             font: crate::settings::effective_dock_font(s),
             app_icon: s.app_icon.clone(),
         }
@@ -349,6 +366,12 @@ pub struct Changes {
     pub app_icon: bool,
     /// The three islands are drawn as one Dock or back: their windows stand in other places.
     pub unified: bool,
+    /// Weather or Prayer widget placement/display state changed on the Dock.
+    pub widget_layout: bool,
+    /// Prayer Times location/city changed.
+    pub prayer_source: bool,
+    /// Prayer Times calculation parameters changed (method, Asr, Hijri offset, 12h).
+    pub prayer_calc: bool,
 }
 
 pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
@@ -373,6 +396,9 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
         position: old.position != new.position,
         app_icon: old.app_icon != new.app_icon,
         unified: old.unified != new.unified,
+        widget_layout: old.weather_place != new.weather_place || old.weather_show_state != new.weather_show_state || old.prayer_place != new.prayer_place || old.weather_colors != new.weather_colors,
+        prayer_source: old.prayer_city != new.prayer_city,
+        prayer_calc: old.prayer_method != new.prayer_method || old.prayer_asr_hanafi != new.prayer_asr_hanafi || old.prayer_hijri_offset != new.prayer_hijri_offset || old.prayer_12h != new.prayer_12h,
     }
 }
 
@@ -761,6 +787,20 @@ fn fitted_side_factor(prefs: &Prefs, mon: &MonitorInfo, home: bool) -> f32 {
 /// Whether a size slider is at work: the islands follow it but the deferred work (the band, the icons) has not been done yet.
 pub fn dock_edge(cx: &App) -> DockEdge {
     cx.try_global::<Host>().map_or_else(|| cx.try_global::<Settings>().map_or(DockEdge::Bottom, |s| s.dock_position.edge()), |h| h.prefs.position)
+}
+
+/// Immediately recalculates Left & Right island widths and re-anchors any open Weather/Prayer
+/// flyout after changing Dock widget placements or state toggles.
+pub fn refresh_widget_places(cx: &mut App) {
+    for island in left_islands(cx) {
+        island.update(cx, |v, cx| v.search_setting_changed(cx));
+    }
+    for island in right_islands(cx) {
+        island.update(cx, |v, cx| v.drives_changed(cx));
+    }
+    super::panel::place_again(super::panel::WEATHER, cx);
+    super::panel::place_again(super::panel::PRAYER, cx);
+    cx.refresh_windows();
 }
 
 /// The device names of the secondary monitors that have a dock right now: the host keeps their work areas itself when no shell window
@@ -3779,15 +3819,25 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     if ch.opacity {
         apply_opacity(cx);
     }
-    if ch.city
-        && let Some(left) = &left
-    {
-        left.update(cx, |v, cx| v.set_weather_source(&new.city, new.location, cx));
+    if ch.city {
+        if let Some(left) = &left {
+            left.update(cx, |v, cx| v.set_weather_source(&new.city, new.location, cx));
+        }
+        super::weather_state::start_or_reload(cx);
+        super::prayer_state::start_or_reload(cx);
     }
-    if ch.weather_unit
-        && let Some(left) = &left
-    {
-        left.update(cx, |v, cx| v.set_weather_fahrenheit(new.fahrenheit, cx));
+    if ch.prayer_source {
+        super::prayer_state::start_or_reload(cx);
+    } else if ch.prayer_calc {
+        super::prayer_state::recompute_now(cx);
+    }
+    if ch.weather_unit {
+        if let Some(left) = &left {
+            left.update(cx, |v, cx| v.set_weather_fahrenheit(new.fahrenheit, cx));
+        }
+        refresh_widget_places(cx);
+    } else if ch.widget_layout {
+        refresh_widget_places(cx);
     }
     if ch.search {
         // every monitor's left island is drawn again and tells its new width
@@ -4113,6 +4163,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
     // the published calendar's events (`cal_feed.rs`): the cached copy at once, the network in the background
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
+    // Start shared Weather full-forecast store & always-Arabic Prayer Times live engine
+    super::weather_state::start_or_reload(cx);
+    super::prayer_state::start_or_reload(cx);
     // (before the islands are made: their widths depend on it)
     super::plan::set_search_mode(prefs.search);
     super::plan::set_start_main_only(prefs.start_main_only);
@@ -4778,7 +4831,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, low: false, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, keep_room: false, shown_on: Vec::new(), opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
+        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, low: false, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, keep_room: false, shown_on: Vec::new(), opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, weather_place: crate::settings::DockWidgetPlace::Left, weather_show_state: true, prayer_place: crate::settings::DockWidgetPlace::Left, prayer_city: String::new(), prayer_method: rf_core::prayer::PrayerMethod::UmmAlQura, prayer_asr_hanafi: false, prayer_hijri_offset: 0, prayer_12h: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
     }
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {
@@ -4965,8 +5018,8 @@ mod tests {
     fn the_switch_for_the_position_changes_the_weather_source_like_the_city_does() {
         let base = prefs(true, "Ankara");
         let located = Prefs { location: true, ..base.clone() };
-        assert_eq!(changes(&base, &located), Changes { desktop_only: false, reserve: false, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&located, &located), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &located), Changes { desktop_only: false, reserve: false, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
+        assert_eq!(changes(&located, &located), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         // off by default, and the settings carry it through
         assert!(!Prefs::of(&Settings::default()).location);
         assert!(Prefs::of(&Settings { dock_weather_location: true, ..Default::default() }).location);
@@ -4975,16 +5028,16 @@ mod tests {
     #[test]
     fn only_what_changed_is_applied() {
         let base = prefs(true, "Ankara");
-        assert_eq!(changes(&base, &base), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&base, &prefs(false, "Ankara")), Changes { desktop_only: false, reserve: true, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&base, &prefs(true, "İzmir")), Changes { desktop_only: false, reserve: false, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&base, &prefs(false, "")), Changes { desktop_only: false, reserve: true, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &base), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
+        assert_eq!(changes(&base, &prefs(false, "Ankara")), Changes { desktop_only: false, reserve: true, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
+        assert_eq!(changes(&base, &prefs(true, "İzmir")), Changes { desktop_only: false, reserve: false, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
+        assert_eq!(changes(&base, &prefs(false, "")), Changes { desktop_only: false, reserve: true, city: true, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         let still = Prefs { magnify: crate::settings::DockMagnify::Off, ..base.clone() };
         assert!(changes(&base, &still).magnify, "issue 2431: the running dock redraws the icons when magnification changes");
         let bigger = Prefs { size: crate::dock::size_pref::DockSizePref::from_permille(1200), ..base.clone() };
-        assert_eq!(changes(&base, &bigger), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: true, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &bigger), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: true, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         let custom_icon = Prefs { app_icon: Some(r"C:\icons\rf.ico".into()), ..base.clone() };
-        assert_eq!(changes(&base, &custom_icon), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: true, unified: false });
+        assert_eq!(changes(&base, &custom_icon), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: true, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         assert!(changes(&custom_icon, &base).app_icon, "clearing back to Default also reloads the dock icon");
         let custom_font = Prefs { font: Some("Consolas".into()), ..base.clone() };
         assert!(changes(&base, &custom_font).font);
@@ -5018,12 +5071,12 @@ mod tests {
     fn the_switch_and_the_apps_rule_are_changes_the_running_dock_acts_on() {
         let base = prefs(true, "Ankara");
         let off = Prefs { all_monitors: false, ..base.clone() };
-        assert_eq!(changes(&base, &off), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: true, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &off), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: true, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         let by_window = Prefs { apps_where: crate::settings::DockAppsWhere::Window, ..base.clone() };
-        assert_eq!(changes(&base, &by_window), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: true, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &by_window), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: true, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         let main_pins = Prefs { pins_main_only: true, ..base.clone() };
-        assert_eq!(changes(&base, &main_pins), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: true, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
-        assert_eq!(changes(&base, &base), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &main_pins), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: true, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
+        assert_eq!(changes(&base, &base), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         // the other desktops' windows (issue 5261): only when asked for, and then the apps are listed again
         assert!(!Prefs::of(&Settings::default()).all_desktops);
         assert_eq!(changes(&base, &Prefs { all_desktops: true, ..base.clone() }), changes(&base, &main_pins));
@@ -5034,14 +5087,14 @@ mod tests {
         let base = prefs(true, "Ankara");
         assert!(changes(&base, &Prefs { window_titles: true, ..base.clone() }).apps, "task buttons lay the middle island out again");
         let tall = Prefs { side_tall: true, ..base.clone() };
-        assert_eq!(changes(&base, &tall), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: true, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &tall), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: true, side_size: false, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         for other in [Prefs { other_same: false, ..base.clone() }, Prefs { other_size: 125, ..base.clone() }] {
             assert!(changes(&base, &other).size, "the other monitors' docks are laid out again");
         }
         let bigger_sides = Prefs { side_size: 125, ..base.clone() };
-        assert_eq!(changes(&base, &bigger_sides), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: true, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &bigger_sides), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: true, status: false, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         let reordered = Prefs { status: [vec!["volume".into()], Vec::new()], ..base.clone() };
-        assert_eq!(changes(&base, &reordered), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: true, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false });
+        assert_eq!(changes(&base, &reordered), Changes { desktop_only: false, reserve: false, city: false, weather_unit: false, size: false, monitors: false, apps: false, side: false, side_size: false, status: true, search: false, autohide: false, opaque: false, magnify: false, opacity: false, font: false, position: false, app_icon: false, unified: false, widget_layout: false, prayer_source: false, prayer_calc: false });
         let hidden = Prefs { status: [Vec::new(), vec!["security".into()]], ..base.clone() };
         assert!(changes(&base, &hidden).status);
         // the joined Dock moves the side islands: the running one places them again

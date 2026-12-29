@@ -505,7 +505,22 @@ fn read_order(cx: &mut App) {
 /// The right island's visible glass and the device px per dock unit (the monitor's scale times the dock's size): what the strip's cells
 /// and chevron are placed with. (The overflow panel's own cells keep the monitor's scale: see `source_rect`.)
 fn glass_and_unit(cx: &App) -> Option<(Rect, f32)> {
-    Some((host::current_glass_rect_on(host::MonId::HOME, Kind::Right, cx)?, host::side_unit_on(host::MonId::HOME, cx)?))
+    let glass = host::current_glass_rect_on(host::MonId::HOME, Kind::Right, cx)?;
+    let unit = host::side_unit_on(host::MonId::HOME, cx)?;
+    let lead = super::widget_pills::slot_extra_length(
+        crate::settings::DockWidgetPlace::Right,
+        true,
+        host::vertical(cx),
+        None,
+        true,
+        cx,
+    );
+    let glass = if lead > 0.0 {
+        super::plan::begun_later(glass, host::dock_edge(cx).upright(), rf_win::dock::layout::px(lead, unit))
+    } else {
+        glass
+    };
+    Some((glass, unit))
 }
 
 /// What the strip shows now, for the right island's empty-glass test (`empty.rs`): `None` without a strip.
@@ -522,7 +537,9 @@ pub fn overflow_rect(cx: &App) -> Option<Rect> {
 /// The hidden-icons panel's limits now: what the screen allows, and at least as wide as the right island's glass, out of which the
 /// panel grows (a narrower panel left the grown glass empty at its left: a user's picture). In the monitor's logical px.
 fn panel_limits(st: &TrayState, cx: &App) -> ts::OvfLimits {
-    let island = glass_and_unit(cx).zip(host::monitor_work(cx)).map_or(0.0, |((glass, _), (scale, _))| glass.width() as f32 / scale.max(0.01));
+    let island = host::current_glass_rect_on(host::MonId::HOME, Kind::Right, cx)
+        .zip(host::monitor_work(cx))
+        .map_or(0.0, |(glass, (scale, _))| glass.width() as f32 / scale.max(0.01));
     st.ovf.at_least(island)
 }
 

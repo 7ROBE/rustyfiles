@@ -51,7 +51,7 @@ use super::start::StartView;
 // this module so that it can use the machinery below.
 #[path = "panel_more.rs"]
 mod more;
-pub use more::{CALENDAR, NOTIFICATIONS, init_extra, toggle_calendar_on, toggle_notifications_on};
+pub use more::{CALENDAR, NOTIFICATIONS, PRAYER, WEATHER, init_extra, toggle_calendar_on, toggle_notifications_on, toggle_prayer_on, toggle_weather_on};
 
 // The overflow panel of the tray strip (its slot and hooks are in `tray_panel.rs`, a child module for the same reason).
 #[path = "tray_panel.rs"]
@@ -675,8 +675,9 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let Some((scale, work)) = host::monitor_work(cx) else { return };
     let Some(p) = cx.try_global::<PanelHost>() else { return };
     let Some(slot) = p.slot(id) else { return };
-    let (kind, side, hwnd, hooks) = (slot.kind, slot.side, slot.hwnd, slot.hooks.clone());
-    let (kind, anchor) = panel_anchor(id, kind, cx);
+    let (slot_kind, slot_side, hwnd, hooks) = (slot.kind, slot.side, slot.hwnd, slot.hooks.clone());
+    let (dyn_kind, side) = dynamic_slot_anchor(id, slot_kind, slot_side, cx);
+    let (kind, anchor) = panel_anchor(id, dyn_kind, cx);
     // the glass the panel grows out of is that of the island of the active monitor (the panel's own slot remembers the home dock's)
     let island = host::island_glass(kind, cx).unwrap_or_else(|| slot.island.clone());
     let other = p.open.filter(|o| *o != id);
@@ -847,9 +848,27 @@ pub fn place_again(id: PanelId, cx: &mut App) {
     refit(id, None, cx);
 }
 
+/// Resolves dynamic island/side anchoring for movable Dock widgets (`WEATHER`, `PRAYER`).
+pub(super) fn dynamic_slot_anchor(id: PanelId, default_kind: Kind, default_side: Side, cx: &App) -> (Kind, Side) {
+    let place = if id == WEATHER {
+        Some(super::widget_pills::weather_place(cx))
+    } else if id == PRAYER {
+        Some(super::widget_pills::prayer_place(cx))
+    } else {
+        None
+    };
+    match place {
+        Some(crate::settings::DockWidgetPlace::LeftStart) => (host::leading_kind(cx), Side::Left),
+        Some(crate::settings::DockWidgetPlace::Left) => (host::leading_kind(cx), Side::Right),
+        Some(crate::settings::DockWidgetPlace::Right) => (Kind::Right, Side::Left),
+        Some(crate::settings::DockWidgetPlace::RightEnd) => (Kind::Right, Side::Right),
+        _ => (default_kind, default_side),
+    }
+}
+
 // Start keeps its slot when the setting changes, but the row can live in either window (issue 1939).
 fn panel_anchor(id: PanelId, kind: Kind, cx: &App) -> (Kind, Option<Rect>) {
-    if id == PanelId::START {
+    if id == PanelId::START || ((id == WEATHER || id == PRAYER) && kind == Kind::Middle) {
         let kind = host::leading_kind(cx);
         // the shared row's leading rect inside the middle glass when merged; the island's glass as it is drawn when not
         let rect = if kind == Kind::Middle { host::start_anchor(cx) } else { host::current_glass_rect(kind, cx) };
@@ -867,8 +886,9 @@ fn refit(id: PanelId, size: Option<(f32, f32)>, cx: &mut App) {
         return;
     }
     let Some(slot) = p.slot(id) else { return };
-    let (kind, side, hwnd, hooks) = (slot.kind, slot.side, slot.hwnd, slot.hooks.clone());
-    let (kind, anchor) = panel_anchor(id, kind, cx);
+    let (slot_kind, slot_side, hwnd, hooks) = (slot.kind, slot.side, slot.hwnd, slot.hooks.clone());
+    let (dyn_kind, side) = dynamic_slot_anchor(id, slot_kind, slot_side, cx);
+    let (kind, anchor) = panel_anchor(id, dyn_kind, cx);
     let island = host::island_glass(kind, cx).unwrap_or_else(|| slot.island.clone());
     let Some((scale, work)) = host::monitor_work(cx) else { return };
     let Some(glass) = anchor else { return };
@@ -988,7 +1008,8 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
         cx.global_mut::<PanelHost>().mouse_was_down = geo::any_button_down();
         return true;
     }
-    let (hwnd, kind, slot_window) = (slot.hwnd, slot.kind, slot.window);
+    let (hwnd, slot_kind, slot_side, slot_window) = (slot.hwnd, slot.kind, slot.side, slot.window);
+    let (kind, _) = dynamic_slot_anchor(open, slot_kind, slot_side, cx);
     let (rect, opened_at, been_front, was_down) = (p.rect, p.opened_at, p.been_front, p.mouse_was_down);
     // (a panel that grows is "on" where its glass is now, not where it will be: a click on the desktop above the half-grown glass is outside)
     let rect = grow_host::visible_rect(cx).unwrap_or(rect);

@@ -18,7 +18,7 @@ pub const REFRESH_EVERY: Duration = Duration::from_secs(30 * 60);
 /// One request's limit for connecting, sending and receiving, each.
 pub const TIMEOUT_MS: u32 = 8_000;
 /// An answer bigger than this is not an Open-Meteo answer.
-const MAX_BODY: usize = 256 * 1024;
+const MAX_BODY: usize = 512 * 1024;
 
 const GEOCODING: &str = "https://geocoding-api.open-meteo.com/v1/search";
 const FORECAST: &str = "https://api.open-meteo.com/v1/forecast";
@@ -384,6 +384,430 @@ pub fn outcome_of(result: &anyhow::Result<Option<Observation>>) -> Outcome {
     }
 }
 
+// ---------------------------------------------------------------- Full forecast & multi-city geocoding (Weather flyout + Prayer Times)
+
+/// Rich geocoding hit with region and country for city search and prayer location labels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeoPlace {
+    pub name: String,
+    pub admin1: String,
+    pub country: String,
+    pub country_code: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+impl GeoPlace {
+    /// "Ontario, Canada" / "Türkiye".
+    pub fn subtitle(&self) -> String {
+        match (self.admin1.trim(), self.country.trim()) {
+            ("", "") => String::new(),
+            ("", c) => c.to_string(),
+            (a, "") => a.to_string(),
+            (a, c) if a.eq_ignore_ascii_case(c) => c.to_string(),
+            (a, c) => format!("{a}, {c}"),
+        }
+    }
+
+    /// "Collo — Algeria" or "مكة المكرمة — السعودية".
+    pub fn display_dash(&self) -> String {
+        let name = self.name.trim();
+        let country = self.country.trim();
+        if country.is_empty() || name.eq_ignore_ascii_case(country) {
+            name.to_string()
+        } else {
+            format!("{name} — {country}")
+        }
+    }
+}
+
+/// One hourly data point across the 10-day forecast window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HourlyPoint {
+    /// ISO local timestamp from Open-Meteo, e.g. `"2026-11-14T15:00"`.
+    pub time: String,
+    /// `"15:00"`.
+    pub hour_label: String,
+    /// `"2026-11-14"`.
+    pub date_key: String,
+    pub temp_c: f32,
+    pub feels_c: f32,
+    pub code: u8,
+    pub is_day: bool,
+    pub precip_prob: u8,
+    pub precip_mm: f32,
+    pub wind_kmh: f32,
+    pub gusts_kmh: f32,
+    pub uv_index: f32,
+}
+
+/// One daily summary in the 10-day forecast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DailyPoint {
+    /// `"2026-11-14"`.
+    pub date: String,
+    pub code: u8,
+    pub temp_max_c: f32,
+    pub temp_min_c: f32,
+    pub feels_max_c: f32,
+    pub feels_min_c: f32,
+    /// `"07:16"`.
+    pub sunrise: String,
+    /// `"16:12"`.
+    pub sunset: String,
+    pub uv_max: f32,
+    pub precip_sum_mm: f32,
+    pub precip_prob_max: u8,
+    pub wind_max_kmh: f32,
+    pub gusts_max_kmh: f32,
+}
+
+/// Complete forecast snapshot for the rich Weather flyout (Next 24h curve, 10-day forecast, Day detail).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullForecast {
+    pub observation: Observation,
+    pub feels_like_c: f32,
+    pub humidity: u8,
+    pub wind_kmh: f32,
+    pub gusts_kmh: f32,
+    pub precip_prob: u8,
+    pub precip_mm: f32,
+    /// `"15:43"` local observation time from Open-Meteo.
+    pub updated_time: String,
+    /// `"2026-11-14T15:43"`.
+    pub current_time_iso: String,
+    pub utc_offset_seconds: i32,
+    pub hourly: Vec<HourlyPoint>,
+    pub daily: Vec<DailyPoint>,
+}
+
+impl FullForecast {
+    /// The next 24 hourly samples starting at the current hour (for the "Next 24 hours" curve).
+    pub fn next_24_hours(&self) -> Vec<&HourlyPoint> {
+        if self.hourly.is_empty() {
+            return Vec::new();
+        }
+        let prefix = self.current_time_iso.get(..13).unwrap_or("");
+        let start = if !prefix.is_empty() {
+            self.hourly
+                .iter()
+                .position(|h| h.time.get(..13).is_some_and(|p| p >= prefix))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.hourly.iter().skip(start).take(24).collect()
+    }
+
+    /// Hourly samples belonging to a specific day `"YYYY-MM-DD"`.
+    pub fn hours_for_day(&self, date: &str) -> Vec<&HourlyPoint> {
+        self.hourly.iter().filter(|h| h.date_key == date).collect()
+    }
+
+    /// Minimum and maximum temperatures across the entire 10-day forecast (for range bars).
+    pub fn global_temp_bounds(&self) -> (f32, f32) {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for d in &self.daily {
+            if d.temp_min_c.is_finite() {
+                lo = lo.min(d.temp_min_c);
+            }
+            if d.temp_max_c.is_finite() {
+                hi = hi.max(d.temp_max_c);
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() || (hi - lo).abs() < 0.5 {
+            (self.observation.temp_c - 5.0, self.observation.temp_c + 5.0)
+        } else {
+            (lo, hi)
+        }
+    }
+}
+
+/// Converts Celsius to display value in Celsius or Fahrenheit.
+pub fn convert_temp(temp_c: f32, fahrenheit: bool) -> f32 {
+    if fahrenheit { temp_c * 9.0 / 5.0 + 32.0 } else { temp_c }
+}
+
+/// Formats temperature as `"12°"` in Celsius or Fahrenheit.
+pub fn temp_text_in(temp_c: f32, fahrenheit: bool) -> String {
+    temperature_text(convert_temp(temp_c, fahrenheit))
+}
+
+/// Formats temperature with unit as `"12°C"` or `"54°F"`.
+pub fn temp_unit_text_in(temp_c: f32, fahrenheit: bool) -> String {
+    let t = convert_temp(temp_c, fahrenheit);
+    if !t.is_finite() {
+        return String::new();
+    }
+    format!("{}°{}", t.round() as i32, if fahrenheit { "F" } else { "C" })
+}
+
+/// Multi-hit geocoding search URL (`language`: `"en"` or `"ar"`).
+pub fn geocode_search_url(query: &str, count: usize, language: &str) -> String {
+    let n = count.clamp(1, 15);
+    format!(
+        "{GEOCODING}?name={}&count={n}&language={}&format=json",
+        percent_encode(query.trim()),
+        percent_encode(language.trim()),
+    )
+}
+
+/// Full 10-day + hourly Open-Meteo forecast URL.
+pub fn full_forecast_url(latitude: f64, longitude: f64) -> String {
+    format!(
+        "{FORECAST}?latitude={latitude:.4}&longitude={longitude:.4}\
+         &current=temperature_2m,apparent_temperature,weather_code,is_day,relative_humidity_2m,wind_speed_10m,wind_gusts_10m,precipitation,precipitation_probability\
+         &hourly=temperature_2m,apparent_temperature,weather_code,is_day,precipitation_probability,precipitation,wind_speed_10m,wind_gusts_10m,uv_index\
+         &daily=weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,sunrise,sunset,uv_index_max,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max\
+         &forecast_days=10&timezone=auto"
+    )
+}
+
+#[derive(Deserialize)]
+struct GeoListResponse {
+    results: Option<Vec<GeoListHit>>,
+}
+
+#[derive(Deserialize)]
+struct GeoListHit {
+    name: Option<String>,
+    admin1: Option<String>,
+    country: Option<String>,
+    country_code: Option<String>,
+    latitude: f64,
+    longitude: f64,
+}
+
+#[derive(Deserialize)]
+struct FullForecastResponse {
+    utc_offset_seconds: Option<i32>,
+    current: Option<FullCurrent>,
+    hourly: Option<FullHourly>,
+    daily: Option<FullDaily>,
+}
+
+#[derive(Deserialize)]
+struct FullCurrent {
+    time: Option<String>,
+    temperature_2m: Option<f64>,
+    apparent_temperature: Option<f64>,
+    weather_code: Option<i64>,
+    is_day: Option<i64>,
+    relative_humidity_2m: Option<f64>,
+    wind_speed_10m: Option<f64>,
+    wind_gusts_10m: Option<f64>,
+    precipitation: Option<f64>,
+    precipitation_probability: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct FullHourly {
+    time: Option<Vec<String>>,
+    temperature_2m: Option<Vec<Option<f64>>>,
+    apparent_temperature: Option<Vec<Option<f64>>>,
+    weather_code: Option<Vec<Option<i64>>>,
+    is_day: Option<Vec<Option<i64>>>,
+    precipitation_probability: Option<Vec<Option<f64>>>,
+    precipitation: Option<Vec<Option<f64>>>,
+    wind_speed_10m: Option<Vec<Option<f64>>>,
+    wind_gusts_10m: Option<Vec<Option<f64>>>,
+    uv_index: Option<Vec<Option<f64>>>,
+}
+
+#[derive(Deserialize)]
+struct FullDaily {
+    time: Option<Vec<String>>,
+    weather_code: Option<Vec<Option<i64>>>,
+    temperature_2m_max: Option<Vec<Option<f64>>>,
+    temperature_2m_min: Option<Vec<Option<f64>>>,
+    apparent_temperature_max: Option<Vec<Option<f64>>>,
+    apparent_temperature_min: Option<Vec<Option<f64>>>,
+    sunrise: Option<Vec<Option<String>>>,
+    sunset: Option<Vec<Option<String>>>,
+    uv_index_max: Option<Vec<Option<f64>>>,
+    precipitation_sum: Option<Vec<Option<f64>>>,
+    precipitation_probability_max: Option<Vec<Option<f64>>>,
+    wind_speed_10m_max: Option<Vec<Option<f64>>>,
+    wind_gusts_10m_max: Option<Vec<Option<f64>>>,
+}
+
+fn time_hhmm(iso: &str) -> String {
+    iso.split('T').nth(1).and_then(|t| t.get(..5)).unwrap_or(iso).to_string()
+}
+
+fn date_part(iso: &str) -> String {
+    iso.split('T').next().unwrap_or(iso).to_string()
+}
+
+/// Parses a list of rich geocoding places from Open-Meteo JSON.
+pub fn parse_geocode_list(json: &str) -> anyhow::Result<Vec<GeoPlace>> {
+    let r: GeoListResponse = serde_json::from_str(json)?;
+    Ok(r.results
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| h.latitude.is_finite() && h.longitude.is_finite() && h.latitude.abs() <= 90.0 && h.longitude.abs() <= 180.0)
+        .map(|h| GeoPlace {
+            name: h.name.unwrap_or_default(),
+            admin1: h.admin1.unwrap_or_default(),
+            country: h.country.unwrap_or_default(),
+            country_code: h.country_code.unwrap_or_default(),
+            latitude: h.latitude,
+            longitude: h.longitude,
+        })
+        .filter(|p| !p.name.is_empty())
+        .collect())
+}
+
+/// Parses a full 10-day + hourly Open-Meteo forecast JSON response.
+pub fn parse_full_forecast(json: &str) -> anyhow::Result<FullForecast> {
+    let r: FullForecastResponse = serde_json::from_str(json)?;
+    let c = r.current.ok_or_else(|| anyhow::anyhow!("the answer has no current weather"))?;
+    let temp = c.temperature_2m.ok_or_else(|| anyhow::anyhow!("the answer has no temperature"))?;
+    let code = c.weather_code.ok_or_else(|| anyhow::anyhow!("the answer has no weather code"))?;
+    anyhow::ensure!(temp.is_finite() && (-100.0..=70.0).contains(&temp), "temperature {temp} out of range");
+
+    let observation = Observation {
+        temp_c: temp as f32,
+        code: u8::try_from(code).unwrap_or(u8::MAX),
+        is_day: c.is_day.unwrap_or(1) != 0,
+    };
+    let current_time_iso = c.time.unwrap_or_default();
+    let updated_time = time_hhmm(&current_time_iso);
+
+    let mut hourly = Vec::new();
+    if let Some(h) = r.hourly {
+        let times = h.time.unwrap_or_default();
+        let temps = h.temperature_2m.unwrap_or_default();
+        let feels = h.apparent_temperature.unwrap_or_default();
+        let codes = h.weather_code.unwrap_or_default();
+        let days = h.is_day.unwrap_or_default();
+        let pprob = h.precipitation_probability.unwrap_or_default();
+        let pmm = h.precipitation.unwrap_or_default();
+        let winds = h.wind_speed_10m.unwrap_or_default();
+        let gusts = h.wind_gusts_10m.unwrap_or_default();
+        let uvs = h.uv_index.unwrap_or_default();
+        for (i, t) in times.into_iter().enumerate() {
+            let tc = temps.get(i).and_then(|v| *v).unwrap_or(temp) as f32;
+            let fc = feels.get(i).and_then(|v| *v).unwrap_or(f64::from(tc)) as f32;
+            let wc = codes.get(i).and_then(|v| *v).and_then(|v| u8::try_from(v).ok()).unwrap_or(observation.code);
+            let is_day = days.get(i).and_then(|v| *v).unwrap_or(1) != 0;
+            let pp = pprob.get(i).and_then(|v| *v).unwrap_or(0.0).clamp(0.0, 100.0).round() as u8;
+            let pm = pmm.get(i).and_then(|v| *v).unwrap_or(0.0).max(0.0) as f32;
+            let w = winds.get(i).and_then(|v| *v).unwrap_or(0.0).max(0.0) as f32;
+            let g = gusts.get(i).and_then(|v| *v).unwrap_or(0.0).max(0.0) as f32;
+            let uv = uvs.get(i).and_then(|v| *v).unwrap_or(0.0).max(0.0) as f32;
+            hourly.push(HourlyPoint {
+                hour_label: time_hhmm(&t),
+                date_key: date_part(&t),
+                time: t,
+                temp_c: tc,
+                feels_c: fc,
+                code: wc,
+                is_day,
+                precip_prob: pp,
+                precip_mm: pm,
+                wind_kmh: w,
+                gusts_kmh: g,
+                uv_index: uv,
+            });
+        }
+    }
+
+    let mut daily = Vec::new();
+    if let Some(d) = r.daily {
+        let dates = d.time.unwrap_or_default();
+        let codes = d.weather_code.unwrap_or_default();
+        let tmax = d.temperature_2m_max.unwrap_or_default();
+        let tmin = d.temperature_2m_min.unwrap_or_default();
+        let fmax = d.apparent_temperature_max.unwrap_or_default();
+        let fmin = d.apparent_temperature_min.unwrap_or_default();
+        let sunrises = d.sunrise.unwrap_or_default();
+        let sunsets = d.sunset.unwrap_or_default();
+        let uvs = d.uv_index_max.unwrap_or_default();
+        let psums = d.precipitation_sum.unwrap_or_default();
+        let pprobs = d.precipitation_probability_max.unwrap_or_default();
+        let winds = d.wind_speed_10m_max.unwrap_or_default();
+        let gusts = d.wind_gusts_10m_max.unwrap_or_default();
+        for (i, date) in dates.into_iter().enumerate() {
+            let hi = tmax.get(i).and_then(|v| *v).unwrap_or(temp) as f32;
+            let lo = tmin.get(i).and_then(|v| *v).unwrap_or(temp) as f32;
+            let fhi = fmax.get(i).and_then(|v| *v).unwrap_or(f64::from(hi)) as f32;
+            let flo = fmin.get(i).and_then(|v| *v).unwrap_or(f64::from(lo)) as f32;
+            let wc = codes.get(i).and_then(|v| *v).and_then(|v| u8::try_from(v).ok()).unwrap_or(observation.code);
+            let sr = sunrises.get(i).and_then(|v| v.as_deref()).map(time_hhmm).unwrap_or_default();
+            let ss = sunsets.get(i).and_then(|v| v.as_deref()).map(time_hhmm).unwrap_or_default();
+            let uv = uvs.get(i).and_then(|v| *v).unwrap_or(0.0).max(0.0) as f32;
+            let ps = psums.get(i).and_then(|v| *v).unwrap_or(0.0).max(0.0) as f32;
+            let pp = pprobs.get(i).and_then(|v| *v).unwrap_or(0.0).clamp(0.0, 100.0).round() as u8;
+            let w = winds.get(i).and_then(|v| *v).unwrap_or(0.0).max(0.0) as f32;
+            let g = gusts.get(i).and_then(|v| *v).unwrap_or(0.0).max(0.0) as f32;
+            daily.push(DailyPoint {
+                date,
+                code: wc,
+                temp_max_c: hi,
+                temp_min_c: lo,
+                feels_max_c: fhi,
+                feels_min_c: flo,
+                sunrise: sr,
+                sunset: ss,
+                uv_max: uv,
+                precip_sum_mm: ps,
+                precip_prob_max: pp,
+                wind_max_kmh: w,
+                gusts_max_kmh: g,
+            });
+        }
+    }
+
+    let current_precip_prob = c
+        .precipitation_probability
+        .map(|v| v.clamp(0.0, 100.0).round() as u8)
+        .or_else(|| daily.first().map(|d| d.precip_prob_max))
+        .unwrap_or(0);
+
+    Ok(FullForecast {
+        observation,
+        feels_like_c: c.apparent_temperature.unwrap_or(temp) as f32,
+        humidity: c.relative_humidity_2m.unwrap_or(0.0).clamp(0.0, 100.0).round() as u8,
+        wind_kmh: c.wind_speed_10m.unwrap_or(0.0).max(0.0) as f32,
+        gusts_kmh: c.wind_gusts_10m.unwrap_or(0.0).max(0.0) as f32,
+        precip_prob: current_precip_prob,
+        precip_mm: c.precipitation.unwrap_or(0.0).max(0.0) as f32,
+        updated_time,
+        current_time_iso,
+        utc_offset_seconds: r.utc_offset_seconds.unwrap_or(0),
+        hourly,
+        daily,
+    })
+}
+
+/// Fetches a full 10-day + hourly forecast from Open-Meteo. Blocks — call on a worker thread.
+pub fn fetch_full_forecast(latitude: f64, longitude: f64) -> anyhow::Result<FullForecast> {
+    let body = http_get(&full_forecast_url(latitude, longitude), TIMEOUT_MS)?;
+    parse_full_forecast(&body)
+}
+
+/// Searches cities via Open-Meteo Geocoding (`language`: `"en"`, `"ar"`, etc.). Blocks — call on a worker thread.
+pub fn search_cities(query: &str, count: usize, language: &str) -> anyhow::Result<Vec<GeoPlace>> {
+    let q = query.trim();
+    if q.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let body = http_get(&geocode_search_url(q, count, language), TIMEOUT_MS)?;
+    parse_geocode_list(&body)
+}
+
+/// Looks up the best matching city with region & country metadata. Blocks — call on a worker thread.
+pub fn geocode_city_full(city: &str, language: &str) -> anyhow::Result<Option<GeoPlace>> {
+    let q = city.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let body = http_get(&geocode_search_url(q, 1, language), TIMEOUT_MS)?;
+    Ok(parse_geocode_list(&body)?.into_iter().next())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,5 +1002,71 @@ mod tests {
         assert_eq!(o(-40.0).text_in(true), "-40°");
         assert_eq!(o(20.0).text_in(true), "68°");
         assert_eq!(o(-17.8).text_in(true), "0°");
+    }
+
+    #[test]
+    fn full_forecast_and_geocode_list_parse_cleanly() {
+        let places = parse_geocode_list(GEO).unwrap();
+        assert_eq!(places.len(), 2);
+        assert_eq!(places[0].name, "Erzincan");
+        assert_eq!(places[0].country, "Türkiye");
+        assert_eq!(places[0].subtitle(), "Erzincan, Türkiye");
+        assert_eq!(places[0].display_dash(), "Erzincan — Türkiye");
+
+        let full_json = r#"{
+            "utc_offset_seconds": -18000,
+            "current": {
+                "time": "2026-11-14T15:00",
+                "temperature_2m": 4.2,
+                "apparent_temperature": -1.1,
+                "weather_code": 3,
+                "is_day": 1,
+                "relative_humidity_2m": 78,
+                "wind_speed_10m": 14.5,
+                "wind_gusts_10m": 26.0,
+                "precipitation": 0.2,
+                "precipitation_probability": 12
+            },
+            "hourly": {
+                "time": ["2026-11-14T14:00", "2026-11-14T15:00", "2026-11-14T18:00"],
+                "temperature_2m": [3.0, 4.2, 5.0],
+                "apparent_temperature": [-2.0, -1.1, 0.5],
+                "weather_code": [3, 3, 2],
+                "is_day": [1, 1, 0],
+                "precipitation_probability": [6, 12, 8],
+                "precipitation": [0.0, 0.2, 0.0],
+                "wind_speed_10m": [10.0, 14.5, 9.0],
+                "wind_gusts_10m": [18.0, 26.0, 15.0],
+                "uv_index": [0.7, 0.4, 0.0]
+            },
+            "daily": {
+                "time": ["2026-11-14", "2026-11-15"],
+                "weather_code": [3, 61],
+                "temperature_2m_max": [5.0, 12.0],
+                "temperature_2m_min": [1.0, 4.0],
+                "apparent_temperature_max": [3.0, 10.0],
+                "apparent_temperature_min": [-3.0, 1.0],
+                "sunrise": ["2026-11-14T07:16", "2026-11-15T07:17"],
+                "sunset": ["2026-11-14T16:12", "2026-11-15T16:11"],
+                "uv_index_max": [0.7, 1.4],
+                "precipitation_sum": [0.2, 4.8],
+                "precipitation_probability_max": [12, 88],
+                "wind_speed_10m_max": [15.0, 22.0],
+                "wind_gusts_10m_max": [28.0, 41.0]
+            }
+        }"#;
+        let f = parse_full_forecast(full_json).unwrap();
+        assert_eq!(f.updated_time, "15:00");
+        assert_eq!(f.observation.text(), "4°");
+        assert_eq!(f.precip_prob, 12);
+        assert_eq!(f.humidity, 78);
+        assert_eq!(f.next_24_hours().len(), 2, "starts at current hour 15:00");
+        assert_eq!(f.hours_for_day("2026-11-14").len(), 3);
+        assert_eq!(f.daily.len(), 2);
+        assert_eq!(f.daily[0].sunrise, "07:16");
+        assert_eq!(f.daily[0].sunset, "16:12");
+        assert_eq!(f.global_temp_bounds(), (1.0, 12.0));
+        assert_eq!(temp_unit_text_in(36.0, false), "36°C");
+        assert_eq!(temp_unit_text_in(0.0, true), "32°F");
     }
 }
