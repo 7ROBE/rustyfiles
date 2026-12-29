@@ -230,7 +230,7 @@ pub fn islands_with(work: Rect, scale: f32, widths: Widths, side_height: f32) ->
     Islands { left, middle, right }
 }
 
-fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, side_base: f32, apps_left: bool, left_centred: Option<f32>, merge_left: bool) -> Islands {
+fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, side_base: f32, apps_left: bool, left_centred: Option<f32>, merge_left: bool, left_island_w: f32) -> Islands {
     let bottom = work.bottom - px(margin_bottom(), scale);
     let (lw, mw, rw) = (px(widths.left, side_scale).max(0), px(widths.middle, scale).max(0), px(widths.right, side_scale).max(0));
     let mh = px(MIDDLE_HEIGHT, scale);
@@ -240,10 +240,14 @@ fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, 
     let gap = px(MIN_GAP, scale);
 
     // In the two-island layout the leading row uses the app island's scale and needs no separate gap (issue 1939).
-    let left = Rect::from_xywh(work.left + side, bottom - sh, if merge_left { 0 } else { lw }, if merge_left { 0 } else { sh });
+    // When `left_island_w > 0.0` under `merge_left`, a dedicated standalone widget island occupies the leading corner
+    // while Start/search remain merged inside the centred middle island.
+    let own_left_w = if merge_left { px(left_island_w.max(0.0), side_scale).max(0) } else { lw };
+    let has_left = !merge_left || own_left_w > 0;
+    let left = Rect::from_xywh(work.left + side, bottom - sh, if has_left { own_left_w } else { 0 }, if has_left { sh } else { 0 });
     let right = Rect::from_xywh(work.right - side - rw, bottom - sh, rw, sh);
 
-    let room_l = left.right + if merge_left { 0 } else { gap };
+    let room_l = left.right + if has_left { gap } else { 0 };
     let room_r = right.left - gap;
     let room = (room_r - room_l).max(0);
     let wanted = mw + if merge_left { px(widths.left, scale).max(0) } else { 0 };
@@ -288,7 +292,7 @@ fn islands_sized_cross(work: Rect, scale: f32, side_scale: f32, widths: Widths, 
 /// (`px(MIDDLE_HEIGHT, scale)`) while never shrinking below their own scaled height (`px(SIDE_HEIGHT, side_scale)`). When
 /// `side_scale == scale`, this matches [`islands_with`] pixel for pixel.
 pub fn islands_sized(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool) -> Islands {
-    islands_sized_cross(work, scale, side_scale, widths, side_tall, SIDE_HEIGHT, false, None, false)
+    islands_sized_cross(work, scale, side_scale, widths, side_tall, SIDE_HEIGHT, false, None, false, 0.0)
 }
 
 /// Place the three islands along an edge. Widths are lengths along that edge.
@@ -340,22 +344,29 @@ pub fn view_margins([left, top, right, bottom]: [f32; 4], edge: DockEdge) -> [f3
 /// and top edges only; issue 971). With `apps_left` it is only the space between the two, which then stand at the left edge (issue 3158).
 /// `None`: the left island at the edge, and the usual space.
 pub fn islands_sized_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, edge: DockEdge, apps_left: bool, left_centred: Option<f32>) -> Islands {
-    sized_on_edge(work, scale, side_scale, widths, side_tall, edge, apps_left, left_centred, false)
+    sized_on_edge(work, scale, side_scale, widths, side_tall, edge, apps_left, left_centred, false, 0.0)
 }
 
 /// Place the shared leading/app island and the separate right island. The zero-sized left rectangle is not a placement;
 /// it only marks the leading limit in edge coordinates. Both leading and app widths use `scale`.
 pub fn two_islands_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, edge: DockEdge, apps_left: bool) -> Islands {
-    sized_on_edge(work, scale, side_scale, widths, side_tall, edge, apps_left, None, true)
+    sized_on_edge(work, scale, side_scale, widths, side_tall, edge, apps_left, None, true, 0.0)
 }
 
-fn sized_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, edge: DockEdge, apps_left: bool, left_centred: Option<f32>, merge_left: bool) -> Islands {
+/// Like [`two_islands_on_edge`], with an optional standalone left widget island (`left_island_w` in dock units) anchored at the
+/// leading screen corner while Start and search stay merged inside the middle island. When `left_island_w <= 0.0`, identical to
+/// [`two_islands_on_edge`].
+pub fn two_islands_with_widgets_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, left_island_w: f32, side_tall: bool, edge: DockEdge, apps_left: bool) -> Islands {
+    sized_on_edge(work, scale, side_scale, widths, side_tall, edge, apps_left, None, true, left_island_w)
+}
+
+fn sized_on_edge(work: Rect, scale: f32, side_scale: f32, widths: Widths, side_tall: bool, edge: DockEdge, apps_left: bool, left_centred: Option<f32>, merge_left: bool, left_island_w: f32) -> Islands {
     let side_base = if edge.is_vertical() && side_tall { MIDDLE_HEIGHT } else { SIDE_HEIGHT };
     // A vertical dock's side columns are as wide as their OWN size makes them, not at least the middle island: smaller side islands
     // kept the dock's width and only their text got smaller (cheyckit on Discord, 2026-12-13).
     let at_least_middle = side_tall && !edge.is_vertical();
     let flat = !edge.is_vertical();
-    let layout = islands_sized_cross(edge_axes(work, edge), scale, side_scale, widths, at_least_middle, side_base, apps_left && flat, left_centred.filter(|_| flat), merge_left);
+    let layout = islands_sized_cross(edge_axes(work, edge), scale, side_scale, widths, at_least_middle, side_base, apps_left && flat, left_centred.filter(|_| flat), merge_left, left_island_w);
     Islands {
         left: edge_axes_back(layout.left, edge),
         middle: edge_axes_back(layout.middle, edge),
@@ -1136,5 +1147,21 @@ mod tests {
         assert!(sec.left.left >= secondary.left && sec.right.right <= secondary.right);
         assert!(sec.left.right + px(MIN_GAP, 0.85) <= sec.middle.left);
         assert!(sec.middle.right + px(MIN_GAP, 0.85) <= sec.right.left);
+    }
+
+    #[test]
+    fn merged_dock_with_standalone_left_widget_island_places_three_clear_islands() {
+        let work = Rect::new(0, 0, 2560, 1440);
+        let widths = Widths { left: 210.0, middle: 520.0, right: 320.0 };
+        assert_eq!(
+            two_islands_with_widgets_on_edge(work, 1.0, 1.0, widths, 0.0, false, DockEdge::Bottom, false),
+            two_islands_on_edge(work, 1.0, 1.0, widths, false, DockEdge::Bottom, false),
+        );
+        let isl = two_islands_with_widgets_on_edge(work, 1.0, 1.0, widths, 224.0, false, DockEdge::Bottom, false);
+        assert_eq!(isl.left.width(), 224);
+        assert_eq!(isl.left.height(), px(SIDE_HEIGHT, 1.0));
+        assert_eq!(isl.middle.width(), 730, "Start+search + apps stay merged in middle");
+        assert!(isl.left.right + px(MIN_GAP, 1.0) <= isl.middle.left);
+        assert!(isl.middle.right + px(MIN_GAP, 1.0) <= isl.right.left);
     }
 }

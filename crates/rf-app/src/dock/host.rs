@@ -506,6 +506,10 @@ struct Dock {
     monitor: MonitorInfo,
     placed: Vec<Placed>,
     left: Option<Entity<LeftIsland>>,
+    /// Standalone HyperGlass Left Widget Island (Weather + Prayer Times) shown in the leading screen corner when Start/search are merged into Middle.
+    left_widgets: Option<Entity<super::widget_pills::WidgetIsland>>,
+    /// Width (dock units) of the standalone Left Widget Island when active (`0.0` when inactive).
+    left_widgets_width: f32,
     /// The middle island, told when the dock's size changes (its icons are asked for again at the new size).
     middle: Option<Entity<MiddleIsland>>,
     right: Option<Entity<RightIsland>>,
@@ -659,7 +663,8 @@ impl Host {
         let (mon, area) = self.area_of(dock)?;
         let size = fitted_factor(&self.prefs, &mon, dock.id.is_home());
         let side_size = fitted_side_factor(&self.prefs, &mon, dock.id.is_home());
-        Some(geo_for(&mon, area, dock.widths, if self.prefs.low { dock.low_saving } else { 0.0 }, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.start_space(rf_win::dock::size::unit(mon.scale(), size), rf_win::dock::size::unit(mon.scale(), side_size)), self.prefs.position, self.prefs.unified, merged))
+        let lw_island = if merged && !self.prefs.unified && dock.id.is_home() { dock.left_widgets_width } else { 0.0 };
+        Some(geo_for_with_widgets(&mon, area, dock.widths, lw_island, if self.prefs.low { dock.low_saving } else { 0.0 }, size, side_size, self.prefs.side_tall, self.prefs.apps_left, self.prefs.start_space(rf_win::dock::size::unit(mon.scale(), size), rf_win::dock::size::unit(mon.scale(), side_size)), self.prefs.position, self.prefs.unified, merged))
     }
 
     /// The scale and the size factor a dock is drawn at.
@@ -728,11 +733,15 @@ fn secondary_area(monitor: MonitorInfo, edge: DockEdge, told: &[i32]) -> (Monito
 /// `low_saving`: how much narrower (dock units) a dock that stays low draws its middle island, around its centre. Start and the apps
 /// stand beside each other as they are DRAWN: placed by the full width, half of it stood between them on top of the chosen space.
 fn geo_for(mon: &MonitorInfo, area: Rect, widths: Widths, low_saving: f32, size: f32, side_size: f32, side_tall: bool, apps_left: bool, left_centre: Option<f32>, edge: DockEdge, unified: bool, merged: bool) -> Geo {
+    geo_for_with_widgets(mon, area, widths, 0.0, low_saving, size, side_size, side_tall, apps_left, left_centre, edge, unified, merged)
+}
+
+fn geo_for_with_widgets(mon: &MonitorInfo, area: Rect, widths: Widths, left_widgets_w: f32, low_saving: f32, size: f32, side_size: f32, side_tall: bool, apps_left: bool, left_centre: Option<f32>, edge: DockEdge, unified: bool, merged: bool) -> Geo {
     let scale = mon.scale();
     let unit = rf_win::dock::size::unit(scale, size);
     let side_unit = rf_win::dock::size::unit(scale, side_size);
     let side_tall = side_tall || unified || edge.is_vertical();
-    let place = |widths| if merged { layout::two_islands_on_edge(area, unit, side_unit, widths, side_tall, edge, apps_left) }
+    let place = |widths| if merged { layout::two_islands_with_widgets_on_edge(area, unit, side_unit, widths, left_widgets_w, side_tall, edge, apps_left) }
         else { layout::islands_sized_on_edge(area, unit, side_unit, widths, side_tall, edge, apps_left, left_centre) };
     // (one island follows its drawn glass by itself, and without the chosen space the apps are in the middle whatever their width)
     let beside = left_centre.is_some() && !merged && !unified && !edge.is_vertical();
@@ -789,9 +798,10 @@ pub fn dock_edge(cx: &App) -> DockEdge {
     cx.try_global::<Host>().map_or_else(|| cx.try_global::<Settings>().map_or(DockEdge::Bottom, |s| s.dock_position.edge()), |h| h.prefs.position)
 }
 
-/// Immediately recalculates Left & Right island widths and re-anchors any open Weather/Prayer
-/// flyout after changing Dock widget placements or state toggles.
+/// Immediately recalculates Left & Right island widths, syncs the standalone Left Widget Island
+/// when merged, and re-anchors any open Weather/Prayer flyout.
 pub fn refresh_widget_places(cx: &mut App) {
+    sync_left_widgets(cx);
     for island in left_islands(cx) {
         island.update(cx, |v, cx| v.search_setting_changed(cx));
     }
@@ -801,6 +811,113 @@ pub fn refresh_widget_places(cx: &mut App) {
     super::panel::place_again(super::panel::WEATHER, cx);
     super::panel::place_again(super::panel::PRAYER, cx);
     cx.refresh_windows();
+}
+
+/// True when Weather & Prayer Times placed on the left should live on their own standalone
+/// HyperGlass Left Widget Island (when `dock_merge_left` merges Start/search into Middle, outside One Island).
+pub(super) fn uses_standalone_left_widgets(mon: MonId, cx: &App) -> bool {
+    mon.is_home()
+        && cx.try_global::<Host>().is_some_and(|h| {
+            h.prefs.merge_left
+                && !h.prefs.unified
+                && h.dock(mon).and_then(|d| d.geo).is_some_and(|g| g.merged)
+        })
+}
+
+/// True when the standalone bottom-left HyperGlass Widget Island window is currently open on the active monitor.
+pub(super) fn has_standalone_left_widgets(cx: &App) -> bool {
+    cx.try_global::<Host>()
+        .is_some_and(|h| h.active_dock().left_widgets.is_some())
+}
+
+pub(super) fn left_widgets_width_on(mon: MonId, cx: &App) -> f32 {
+    cx.try_global::<Host>()
+        .and_then(|h| h.dock(mon))
+        .map_or(0.0, |d| d.left_widgets_width)
+}
+
+/// Creates, resizes, or closes the standalone bottom-left HyperGlass Widget Island on the home dock
+/// whenever `dock_merge_left` is active (outside One Island) and Weather or Prayer Times is placed on the left.
+pub(super) fn sync_left_widgets(cx: &mut App) {
+    let Some((merged, unified, edge, has_win, cur_w, desktop_only, fullscreen, tucked, parked)) = cx.try_global::<Host>().and_then(|h| {
+        let d = h.dock(MonId::HOME)?;
+        let merged = d.geo.map_or(h.prefs.merge_left, |g| g.merged);
+        Some((merged, h.prefs.unified, h.prefs.position, d.left_widgets.is_some(), d.left_widgets_width, h.prefs.desktop_only, d.fullscreen, d.tucked, !d.parked.is_empty()))
+    }) else {
+        return;
+    };
+    let want_w = if merged && !unified {
+        super::widget_pills::standalone_left_width(edge.is_vertical(), cx)
+    } else {
+        0.0
+    };
+
+    if want_w > 0.0 && !has_win {
+        if let Some(d) = host_mut(cx).and_then(|h| h.dock_mut(MonId::HOME)) {
+            d.left_widgets_width = want_w;
+        }
+        let Some(geo) = cx.try_global::<Host>().and_then(|h| h.compute_geo(h.home())) else { return };
+        let glass = Rc::new(RefCell::new(IslandGlass::new()));
+        let g_clone = glass.clone();
+        let display = cx.primary_display().map(|d| d.id());
+        let Some((handle, hwnd, entity)) = open_island(
+            geo.placements.left.window,
+            geo.scale,
+            display,
+            MonId::HOME,
+            Kind::Left,
+            true,
+            move |_, cx| cx.new(|_| super::widget_pills::WidgetIsland::new(g_clone, MonId::HOME)),
+            cx,
+        ) else {
+            return;
+        };
+        let pl = geo.placements.left;
+        glass.borrow_mut().set_shape(pl.glass_in_window());
+        let show = stands_on_screen(desktop_only, fullscreen, tucked);
+        let at = if parked { parked_rect(pl.window, edge) } else { pl.window };
+        let setup = vec![Setup {
+            job: Job { hwnd, window: at, parts: Some(rest_parts(&pl, geo.side_unit)) },
+            glass: glass.clone(),
+            unit: geo.side_unit,
+            show: show || parked,
+        }];
+        if let Some(d) = host_mut(cx).and_then(|h| h.dock_mut(MonId::HOME)) {
+            d.geo = Some(geo);
+            d.left_widgets = Some(entity);
+            d.placed.push(Placed { kind: Kind::Left, handle, hwnd, glass });
+        }
+        let dark = cx.try_global::<Env>().is_some_and(|e| e.dark);
+        on_message_loop(cx, move || start_windows(setup, dark));
+        request_layout(cx);
+        apply_opaque(cx);
+        apply_visibility(MonId::HOME, cx);
+    } else if want_w <= 0.0 && has_win {
+        let removed = host_mut(cx).and_then(|h| h.dock_mut(MonId::HOME)).and_then(|d| {
+            d.left_widgets = None;
+            d.left_widgets_width = 0.0;
+            d.placed.iter().position(|p| p.kind == Kind::Left).map(|ix| d.placed.remove(ix))
+        });
+        if let Some(p) = removed {
+            cx.spawn(async move |cx| {
+                island::set_visible(p.hwnd, false);
+                p.glass.borrow_mut().release();
+                cx.update(|cx| {
+                    let _ = p.handle.update(cx, |_, window, _| window.remove_window());
+                });
+            })
+            .detach();
+        }
+        request_layout(cx);
+    } else if (cur_w - want_w).abs() > 0.5 {
+        if let Some(d) = host_mut(cx).and_then(|h| h.dock_mut(MonId::HOME)) {
+            d.left_widgets_width = want_w;
+        }
+        request_layout(cx);
+    }
+    if let Some(w) = cx.try_global::<Host>().and_then(|h| h.home().left_widgets.clone()) {
+        w.update(cx, |_, cx| cx.notify());
+    }
 }
 
 /// The device names of the secondary monitors that have a dock right now: the host keeps their work areas itself when no shell window
@@ -878,7 +995,7 @@ pub(super) fn is_remote_plain(cx: &App) -> bool {
 pub fn visible_glass_rect_on(mon: MonId, kind: Kind, cx: &App) -> Option<Rect> {
     let d = cx.try_global::<Host>()?.dock(mon)?;
     let g = d.geo?;
-    (kind != Kind::Left || !g.merged).then(|| {
+    (kind != Kind::Left || !g.merged || d.placed_of(Kind::Left).is_some()).then(|| {
         let r = g.glass(kind);
         if kind == Kind::Right && d.right_shift != (0, 0) {
             shift_rect(r, d.right_shift)
@@ -1460,7 +1577,7 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
             (p.hwnd, p.glass.clone(), lowered_on_edge(pl.glass_in_window(), drop, edge), side_parts_for(&pl, geo.side_unit, drop, edge, square_right && p.kind == Kind::Right))
         })
         .collect();
-    let (left, right) = (dock.left.clone(), dock.right.clone());
+    let (left, left_widgets, right) = (dock.left.clone(), dock.left_widgets.clone(), dock.right.clone());
     cx.spawn(async move |cx| {
         for (hwnd, glass, shape, parts) in jobs {
             hit::set_region(hwnd, &parts);
@@ -1469,6 +1586,9 @@ pub fn set_side_squeeze(mon: MonId, sq: &Squeeze, cx: &mut App) {
         // the views are laid out in the glass as it is now (`insets_on`): they draw again
         cx.update(|cx| {
             if let Some(v) = &left {
+                v.update(cx, |_, cx| cx.notify());
+            }
+            if let Some(v) = &left_widgets {
                 v.update(cx, |_, cx| cx.notify());
             }
             if let Some(v) = &right {
@@ -2560,6 +2680,8 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         monitor: d.info,
         placed: Vec::new(),
         left: None,
+        left_widgets: None,
+        left_widgets_width: 0.0,
         middle: None,
         right: None,
         widths,
@@ -2727,6 +2849,23 @@ fn make_islands(dock: &mut Dock, geo: &Geo, scale: f32, lines: &rf_win::dock::cl
     let left = cx.new(|cx| LeftIsland::new(left_glass.clone(), mon, city, locate, content, cx));
     if geo.merged {
         dock.left = Some(left);
+        if dock.id.is_home() && dock.left_widgets_width > 0.0 {
+            let wg = Rc::new(RefCell::new(IslandGlass::new()));
+            let wg_c = wg.clone();
+            if let Some((handle, hwnd, entity)) = open_island(
+                geo.placements.left.window,
+                scale,
+                display,
+                mon,
+                Kind::Left,
+                true,
+                move |_, cx| cx.new(|_| super::widget_pills::WidgetIsland::new(wg_c, mon)),
+                cx,
+            ) {
+                dock.placed.push(Placed { kind: Kind::Left, handle, hwnd, glass: wg });
+                dock.left_widgets = Some(entity);
+            }
+        }
     } else if let Some(placed) = open_left_window(mon, geo, left_glass, left.clone(), cx) {
         dock.placed.push(placed);
         dock.left = Some(left);
@@ -2781,6 +2920,22 @@ fn rehost_left(cx: &mut App) {
                 }).detach();
             }
         } else {
+            // If a standalone Left Widget Island occupied `Kind::Left` while merged, remove it cleanly before rehosting `LeftIsland`.
+            let old_widgets = host_mut(cx).and_then(|h| h.dock_mut(mon)).and_then(|d| {
+                d.left_widgets = None;
+                d.left_widgets_width = 0.0;
+                d.placed.iter().position(|p| p.kind == Kind::Left).map(|ix| d.placed.remove(ix))
+            });
+            if let Some(p) = old_widgets {
+                cx.spawn(async move |cx| {
+                    island::set_visible(p.hwnd, false);
+                    p.glass.borrow_mut().release();
+                    cx.update(|cx| {
+                        let _ = p.handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                })
+                .detach();
+            }
             let glass = Rc::new(RefCell::new(IslandGlass::new()));
             let show = cx.try_global::<Host>().and_then(|h| Some((h.dock(mon)?, h.prefs.desktop_only))).is_some_and(|(d, desktop_only)| stands_on_screen(desktop_only, d.fullscreen, d.tucked));
             let Some(placed) = open_left_window(mon, &geo, glass.clone(), view.clone(), cx) else { continue };
@@ -2799,6 +2954,7 @@ fn rehost_left(cx: &mut App) {
         }
     }
     on_message_loop(cx, move || start_windows(setup, dark));
+    sync_left_widgets(cx);
     request_layout(cx);
     apply_opaque(cx);
     let ids: Vec<_> = cx.try_global::<Host>().map(|h| h.docks.iter().map(|d| d.id).collect()).unwrap_or_default();
@@ -3899,6 +4055,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
         // the three islands are drawn as one Dock or back: the side islands stand in other places (a panel above one would be
         // left behind, as on every layout change)
         super::panel::close(rf_win::dock::panel::CloseCause::LayoutChanged, cx);
+        sync_left_widgets(cx);
         for right in right_islands(cx) {
             right.update(cx, |_, cx| cx.notify());
         }
@@ -4196,7 +4353,12 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     let lines = super::right::clock_lines(super::right::clock_seconds_on(cx), cx);
     let left = plan::left_length(true, Content::HOME.search, prefs.position == DockEdge::Right, prefs.merge_left, None, None);
     let widths = Widths { left, middle: plan::middle_width_at_rest(2, 0), right: plan::right_width(&lines) };
-    let geo = geo_for(&monitor, area, widths, 0.0, size, side_size, prefs.side_tall, prefs.apps_left, prefs.start_space(rf_win::dock::size::unit(scale, size), rf_win::dock::size::unit(scale, side_size)), prefs.position, prefs.unified, prefs.merge_left);
+    let left_widgets_width = if prefs.merge_left && !prefs.unified {
+        super::widget_pills::standalone_left_width(prefs.position.is_vertical(), cx)
+    } else {
+        0.0
+    };
+    let geo = geo_for_with_widgets(&monitor, area, widths, left_widgets_width, 0.0, size, side_size, prefs.side_tall, prefs.apps_left, prefs.start_space(rf_win::dock::size::unit(scale, size), rf_win::dock::size::unit(scale, side_size)), prefs.position, prefs.unified, prefs.merge_left);
 
     let mut home = Dock {
         id: MonId::HOME,
@@ -4204,6 +4366,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         monitor,
         placed: Vec::new(),
         left: None,
+        left_widgets: None,
+        left_widgets_width,
         middle: None,
         right: None,
         widths,
@@ -4230,7 +4394,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         told_bands: Vec::new(),
     };
     let (city, locate) = (prefs.city.clone(), prefs.location);
-    if !make_islands(&mut home, &geo, scale, &lines, &city, locate, cx) || (geo.merged && home.placed.len() != 2) {
+    let expected_merged = if home.left_widgets_width > 0.0 { 3 } else { 2 };
+    if !make_islands(&mut home, &geo, scale, &lines, &city, locate, cx) || (geo.merged && home.placed.len() != expected_merged) {
         close_windows(&mut home, cx);
         log::error!("dock: could not open its islands");
         crate::shell::exits::log_exit(crate::shell::exits::Exit::NoIsland, "");

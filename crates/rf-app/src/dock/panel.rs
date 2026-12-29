@@ -858,6 +858,7 @@ pub(super) fn dynamic_slot_anchor(id: PanelId, default_kind: Kind, default_side:
         None
     };
     match place {
+        Some(p) if p.is_left() && host::has_standalone_left_widgets(cx) => (Kind::Left, Side::Left),
         Some(crate::settings::DockWidgetPlace::LeftStart) => (host::leading_kind(cx), Side::Left),
         Some(crate::settings::DockWidgetPlace::Left) => (host::leading_kind(cx), Side::Right),
         Some(crate::settings::DockWidgetPlace::Right) => (Kind::Right, Side::Left),

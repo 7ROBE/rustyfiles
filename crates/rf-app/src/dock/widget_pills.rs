@@ -5,11 +5,15 @@
 //! (`Right`, `RightEnd`) and open their respective HyperGlass flyouts anchored to whichever
 //! island currently hosts them.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::weather::{self, Observation};
 
-use super::host::MonId;
+use super::backdrop::IslandGlass;
+use super::host::{Kind, MonId};
 use super::look::Palette;
 use super::plan;
 use super::prayer_state;
@@ -105,6 +109,135 @@ pub fn slot_extra_length(
         }
     }
     total
+}
+
+/// Dock-unit length for the standalone HyperGlass Left Widget Island shown at the leading screen
+/// corner when Start/search are merged into the Middle island (`dock_merge_left = true` and not
+/// `dock_unified`). Returns `0.0` when neither Weather nor Prayer Times is placed on the left.
+pub fn standalone_left_width(vertical: bool, cx: &App) -> f32 {
+    let s = cx.try_global::<Settings>();
+    let fah = s.is_some_and(|s| s.dock_weather_fahrenheit);
+    let show_state = s.is_none_or(|s| s.dock_weather_show_state);
+    let w_place = weather_place(cx);
+    let p_place = prayer_place(cx);
+
+    let mut widths: Vec<f32> = Vec::new();
+    for slot in [DockWidgetPlace::LeftStart, DockWidgetPlace::Left] {
+        if w_place == slot {
+            let obs = current_weather(None, cx);
+            let w = if vertical {
+                if obs.is_some() { 38.0 } else { 0.0 }
+            } else {
+                weather_pill_width(obs, fah, show_state, true)
+            };
+            if w > 0.0 {
+                widths.push(w);
+            }
+        }
+        if p_place == slot {
+            let w = if vertical { PRAYER_PILL_VERT_H } else { prayer_pill_width(cx) };
+            if w > 0.0 {
+                widths.push(w);
+            }
+        }
+    }
+    if widths.is_empty() {
+        return 0.0;
+    }
+    let content: f32 = widths.iter().sum::<f32>() + WIDGET_GAP * widths.len().saturating_sub(1) as f32;
+    plan::SIDE_PAD * 2.0 + content
+}
+
+/// Standalone HyperGlass island anchored at the leading screen corner for Weather + Prayer Times
+/// whenever `dock_merge_left` merges Start & Search into the Middle island.
+pub struct WidgetIsland {
+    glass: Rc<RefCell<IslandGlass>>,
+    mon: MonId,
+}
+
+impl WidgetIsland {
+    pub fn new(glass: Rc<RefCell<IslandGlass>>, mon: MonId) -> Self {
+        Self { glass, mon }
+    }
+}
+
+impl Render for WidgetIsland {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.keep_left_to_right(true);
+        let (pal, fallback) = super::host::frame_palette(&self.glass, window);
+        let k = super::host::side_size_on(self.mon, cx);
+        let edge = super::host::dock_edge(cx);
+        let vertical = edge.is_vertical();
+        let line = super::host::bar_line_side(cx);
+        let w_place = weather_place(cx);
+        let p_place = prayer_place(cx);
+        let obs = current_weather(None, cx);
+        let mon = self.mon;
+
+        // Keep host layout width in sync if Weather/Prayer loaded or changed length.
+        let wanted = standalone_left_width(vertical, cx);
+        if (super::host::left_widgets_width_on(self.mon, cx) - wanted).abs() > 0.5 {
+            cx.spawn(async move |_, cx| {
+                let _ = cx.update(super::host::sync_left_widgets);
+            })
+            .detach();
+        }
+
+        let mut pills: Vec<AnyElement> = Vec::new();
+        for slot in [DockWidgetPlace::LeftStart, DockWidgetPlace::Left] {
+            if w_place == slot {
+                if let Some(o) = obs {
+                    pills.push(
+                        weather_pill_el("dock-standalone-weather", mon, o, pal, k, vertical, true, 1.0, cx)
+                            .into_any_element(),
+                    );
+                }
+            }
+            if p_place == slot {
+                if let Some(el) = prayer_pill_el("dock-standalone-prayer", mon, pal, k, vertical, cx) {
+                    pills.push(el.into_any_element());
+                }
+            }
+        }
+
+        let snow = (crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
+            .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
+        let menu_glass = self.glass.clone();
+
+        super::host::island_box(pal, fallback, k, line)
+            .children(snow)
+            .relative()
+            .on_mouse_up(MouseButton::Right, move |_, _, cx| {
+                cx.stop_propagation();
+                if let Some((x, y)) = rf_win::dock::panel::cursor() {
+                    super::island_menu::open(
+                        super::island_menu::MenuRequest {
+                            kind: Kind::Left,
+                            spot: super::island_menu::Spot::Glass,
+                            mon,
+                            offered: Vec::new(),
+                            tray: false,
+                            anchor_x: if super::host::vertical(cx) { y as f32 } else { x as f32 },
+                            glass: menu_glass.clone(),
+                            ime: None,
+                        },
+                        cx,
+                    );
+                }
+            })
+            .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, _, _| {
+                if ev.click_count >= 2 {
+                    crate::shell::keylayer::toggle_show_desktop();
+                }
+            })
+            .child(
+                h_flex()
+                    .size_full()
+                    .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k)).gap(px(WIDGET_GAP * k)).items_center().justify_center())
+                    .when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)).gap(px(WIDGET_GAP * k)).items_center().justify_center())
+                    .children(pills),
+            )
+    }
 }
 
 /// Renders the upgraded Weather Dock pill (Image 2: colorful icon + bold `36°C` + `Mostly sunny` state).

@@ -117,6 +117,7 @@ pub fn has_source(s: &Settings) -> bool {
 
 /// Notifies Dock islands and panels so Dock weather pill width/look and open flyout update immediately.
 fn notify_weather_views(cx: &mut App) {
+    super::host::sync_left_widgets(cx);
     cx.refresh_windows();
 }
 

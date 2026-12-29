@@ -142,6 +142,7 @@ pub fn recompute_now(cx: &mut App) {
     let coords = ensure(cx).coords;
     let next = compute_now(coords, &s);
     ensure(cx).live = Some(next);
+    super::host::sync_left_widgets(cx);
     cx.refresh_windows();
 }
 
@@ -185,6 +186,7 @@ pub fn start_or_reload(cx: &mut App) {
             if let Some(s) = s_now {
                 st.live = Some(compute_now(st.coords, &s));
             }
+            super::host::sync_left_widgets(cx);
             cx.refresh_windows();
             true
         });

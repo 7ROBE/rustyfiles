@@ -98,6 +98,9 @@ fn carry_begins(from: (i32, i32), at: (i32, i32)) -> bool {
 /// own (where another program's window covers the island, that window is what the pointer is on). What an icon dragged out of the
 /// middle island is let go over.
 pub(super) fn at_screen(at: Option<(i32, i32)>, cx: &App) -> bool {
+    if super::host::has_standalone_left_widgets(cx) {
+        return false;
+    }
     island_at_screen(Kind::Left, at, cx)
 }
 
@@ -677,22 +680,31 @@ impl LeftIsland {
         let vertical = super::host::vertical(cx);
         let merged = super::host::leading_is_merged(self.mon, cx);
         let base = plan::left_length(self.mon.is_home(), self.search, vertical, merged, None, None);
-        let start_widgets = super::widget_pills::slot_extra_length(
-            crate::settings::DockWidgetPlace::LeftStart,
-            self.mon.is_home(),
-            vertical,
-            self.weather,
-            self.condition_room,
-            cx,
-        );
-        let end_widgets = super::widget_pills::slot_extra_length(
-            crate::settings::DockWidgetPlace::Left,
-            self.mon.is_home(),
-            vertical,
-            self.weather,
-            self.condition_room,
-            cx,
-        );
+        let standalone_widgets = super::host::uses_standalone_left_widgets(self.mon, cx);
+        let start_widgets = if standalone_widgets {
+            0.0
+        } else {
+            super::widget_pills::slot_extra_length(
+                crate::settings::DockWidgetPlace::LeftStart,
+                self.mon.is_home(),
+                vertical,
+                self.weather,
+                self.condition_room,
+                cx,
+            )
+        };
+        let end_widgets = if standalone_widgets {
+            0.0
+        } else {
+            super::widget_pills::slot_extra_length(
+                crate::settings::DockWidgetPlace::Left,
+                self.mon.is_home(),
+                vertical,
+                self.weather,
+                self.condition_room,
+                cx,
+            )
+        };
         base + start_widgets + end_widgets + pins_extra(self.pins_n)
     }
 
@@ -1231,7 +1243,7 @@ impl Render for LeftIsland {
 
         let mut leading_widgets: Vec<AnyElement> = Vec::new();
         let mut trailing_widgets: Vec<AnyElement> = Vec::new();
-        if home {
+        if home && !super::host::uses_standalone_left_widgets(self.mon, cx) {
             if w_place == crate::settings::DockWidgetPlace::LeftStart {
                 if let Some(el) = make_weather_pill("dock-left-start-weather", true) {
                     leading_widgets.push(el);
