@@ -934,11 +934,12 @@ impl PrayerView {
                             ))
                             .child(toggle_chip(
                                 "prayer-12h",
-                                if s.dock_prayer_12h { "النظام: 12 ساعة" } else { "النظام: 24 ساعة" },
+                                if s.dock_prayer_12h { "النظام: 12 ساعة (ص/م)" } else { "النظام: 24 ساعة" },
                                 s.dock_prayer_12h,
                                 Box::new(|cx| {
                                     crate::settings::update(cx, |st| st.dock_prayer_12h = !st.dock_prayer_12h);
                                     prayer_state::recompute_now(cx);
+                                    super::host::refresh_widget_places(cx);
                                 }),
                             ))
                             .child(toggle_chip(

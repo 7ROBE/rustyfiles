@@ -494,6 +494,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_weather_colors", Some(DockStart), Child),
     p("dock_weather_place", Some(DockStart), Child),
     p("dock_weather_show_state", Some(DockStart), Child),
+    p("dock_weather_12h", Some(DockStart), Child),
     p("weather_saved_cities", Some(DockStart), State),
     p("weather_active_city", Some(DockStart), State),
     // 1.3 dock/apps

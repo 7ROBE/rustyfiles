@@ -208,6 +208,7 @@ impl WeatherView {
 
     fn render_overview(&self, look: &Look, fc: Option<&FullForecast>, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
         let fah = s.dock_weather_fahrenheit;
+        let hour_12 = s.dock_weather_12h;
         let text = look.pal.text().hsla();
         let muted = look.pal.text_secondary().hsla();
         let card_bg = look.pal.field_fill().hsla();
@@ -221,9 +222,9 @@ impl WeatherView {
         };
         let updated_sub = match fc {
             Some(f) if weather_state::active_is_current_position(cx) => {
-                format!("{}, {}", t!("Mevcut konum"), f.updated_time)
+                format!("{}, {}", t!("Mevcut konum"), format_clock_hhmm(&f.updated_time, hour_12))
             }
-            Some(f) if !f.updated_time.is_empty() => format!("Updated {}", f.updated_time),
+            Some(f) if !f.updated_time.is_empty() => format!("Updated {}", format_clock_hhmm(&f.updated_time, hour_12)),
             _ => String::new(),
         };
 
@@ -417,6 +418,7 @@ impl WeatherView {
         let curve_24 = render_temp_curve(
             next_24.clone(),
             fah,
+            hour_12,
             self.hover_24h,
             look.dark,
             look.accent,
@@ -436,7 +438,7 @@ impl WeatherView {
         for slot_i in 0..8usize {
             let idx = (slot_i * 3).min(next_24.len().saturating_sub(1));
             if let Some(hp) = next_24.get(idx) {
-                let lbl = if slot_i == 0 { "Now".to_string() } else { hp.hour_label.clone() };
+                let lbl = if slot_i == 0 { "Now".to_string() } else { format_slot_hour(&hp.hour_label, hour_12) };
                 let hp_pic = plan::weather_picture(hp.code, hp.is_day);
                 slots_24 = slots_24.child(
                     v_flex()
@@ -555,6 +557,7 @@ impl WeatherView {
 
     fn render_day_detail(&self, day_idx: usize, look: &Look, fc: &FullForecast, s: &Settings, cx: &mut Context<Self>) -> AnyElement {
         let fah = s.dock_weather_fahrenheit;
+        let hour_12 = s.dock_weather_12h;
         let text = look.pal.text().hsla();
         let muted = look.pal.text_secondary().hsla();
         let card_bg = look.pal.field_fill().hsla();
@@ -584,7 +587,7 @@ impl WeatherView {
                         v_flex()
                             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(text).child(city_title))
                             .when(!fc.updated_time.is_empty(), |d| {
-                                d.child(div().text_size(px(11.)).text_color(muted).child(format!("Updated {}", fc.updated_time)))
+                                d.child(div().text_size(px(11.)).text_color(muted).child(format!("Updated {}", format_clock_hhmm(&fc.updated_time, hour_12))))
                             }),
                     ),
             )
@@ -680,6 +683,7 @@ impl WeatherView {
         let curve = render_temp_curve(
             day_hours.clone(),
             fah,
+            hour_12,
             self.hover_day_h,
             look.dark,
             look.accent,
@@ -704,7 +708,7 @@ impl WeatherView {
                         .flex_1()
                         .items_center()
                         .gap(px(3.))
-                        .child(div().text_size(px(10.)).text_color(muted).child(hp.hour_label.clone()))
+                        .child(div().text_size(px(10.)).text_color(muted).child(format_slot_hour(&hp.hour_label, hour_12)))
                         .child(weather_badge_icon(hp_pic, 16.0, look.dark))
                         .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(text).child(weather::temp_text_in(hp.temp_c, fah))),
                 );
@@ -749,8 +753,8 @@ impl WeatherView {
                 h_flex()
                     .w_full()
                     .gap(px(8.))
-                    .child(detail_cell(L::Sun, t!("Gün doğumu"), day.sunrise.clone()))
-                    .child(detail_cell(L::Sunset, t!("Gün batımı"), day.sunset.clone()))
+                    .child(detail_cell(L::Sun, t!("Gün doğumu"), format_clock_hhmm(&day.sunrise, hour_12)))
+                    .child(detail_cell(L::Sunset, t!("Gün batımı"), format_clock_hhmm(&day.sunset, hour_12)))
                     .child(detail_cell(L::Sparkles, t!("UV İndeksi"), format!("{:.1}", day.uv_max))),
             )
             .child(
@@ -775,7 +779,7 @@ impl WeatherView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(div().w(px(42.)).text_size(px(11.5)).text_color(muted).child(hp.hour_label.clone()))
+                    .child(div().w(px(if hour_12 { 58. } else { 42. })).text_size(px(11.5)).text_color(muted).child(format_clock_hhmm(&hp.hour_label, hour_12)))
                     .child(weather_badge_icon(hp_pic, 15.0, look.dark))
                     .child(div().flex_1().text_size(px(11.5)).text_color(text).truncate().child(hp_cond))
                     .child(
@@ -1203,6 +1207,14 @@ impl WeatherView {
                 }),
             ))
             .child(toggle_row(
+                "w-set-12h",
+                t!("Hava durumunda 12 saat biçimi (AM/PM)"),
+                s.dock_weather_12h,
+                Box::new(|cx| {
+                    crate::settings::update(cx, |st| st.dock_weather_12h = !st.dock_weather_12h);
+                }),
+            ))
+            .child(toggle_row(
                 "w-set-fah",
                 t!("Fahrenheit kullan"),
                 s.dock_weather_fahrenheit,
@@ -1465,6 +1477,7 @@ fn range_bar(min_c: f32, max_c: f32, g_lo: f32, g_hi: f32, current_c: Option<f32
 fn render_temp_curve(
     points: Vec<HourlyPoint>,
     fahrenheit: bool,
+    hour_12: bool,
     hovered: Option<usize>,
     dark: bool,
     accent: Hsla,
@@ -1478,7 +1491,7 @@ fn render_temp_curve(
     let tip_text = pal.text().hsla();
     let tooltip_el = hovered.and_then(|idx| points.get(idx).map(|hp| (idx, hp))).map(|(idx, hp)| {
         let cond = weather_text::code_label(hp.code).unwrap_or("");
-        let label = format!("{} · {} · {}", hp.hour_label, weather::temp_unit_text_in(hp.temp_c, fahrenheit), cond);
+        let label = format!("{} · {} · {}", format_clock_hhmm(&hp.hour_label, hour_12), weather::temp_unit_text_in(hp.temp_c, fahrenheit), cond);
         let frac: f32 = if n > 1 { idx as f32 / (n - 1) as f32 } else { 0.5 };
         div()
             .absolute()
@@ -1633,4 +1646,68 @@ fn split_dow_day(iso_date: &str) -> (String, String) {
         return (d.format("%a").to_string(), d.format("%-d").to_string());
     }
     (String::new(), iso_date.to_string())
+}
+
+/// Formats an `"HH:MM"` string in 12-hour AM/PM (`"7:16 AM"`, `"4:12 PM"`) when `hour_12` is true.
+fn format_clock_hhmm(hhmm: &str, hour_12: bool) -> String {
+    if !hour_12 {
+        return hhmm.to_string();
+    }
+    let Some((h_str, m_str)) = hhmm.trim().split_once(':') else {
+        return hhmm.to_string();
+    };
+    let (Ok(h24), Ok(min)) = (h_str.parse::<u32>(), m_str.parse::<u32>()) else {
+        return hhmm.to_string();
+    };
+    if h24 >= 24 || min >= 60 {
+        return hhmm.to_string();
+    }
+    let suffix = if h24 < 12 { "AM" } else { "PM" };
+    let h12 = match h24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{h12}:{min:02} {suffix}")
+}
+
+/// Compact hour label for the 8 horizontal 3-hour columns under the curve (`"12 AM"`, `"3 PM"`).
+fn format_slot_hour(hhmm: &str, hour_12: bool) -> String {
+    if !hour_12 {
+        return hhmm.to_string();
+    }
+    let Some((h_str, _)) = hhmm.trim().split_once(':') else {
+        return hhmm.to_string();
+    };
+    let Ok(h24) = h_str.parse::<u32>() else {
+        return hhmm.to_string();
+    };
+    if h24 >= 24 {
+        return hhmm.to_string();
+    }
+    let suffix = if h24 < 12 { "AM" } else { "PM" };
+    let h12 = match h24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{h12} {suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_clock_hhmm, format_slot_hour};
+
+    #[test]
+    fn weather_clock_formats_24h_and_12h_am_pm() {
+        assert_eq!(format_clock_hhmm("07:16", false), "07:16");
+        assert_eq!(format_clock_hhmm("00:00", true), "12:00 AM");
+        assert_eq!(format_clock_hhmm("00:35", true), "12:35 AM");
+        assert_eq!(format_clock_hhmm("07:16", true), "7:16 AM");
+        assert_eq!(format_clock_hhmm("12:00", true), "12:00 PM");
+        assert_eq!(format_clock_hhmm("15:45", true), "3:45 PM");
+        assert_eq!(format_clock_hhmm("23:59", true), "11:59 PM");
+        assert_eq!(format_slot_hour("00:00", true), "12 AM");
+        assert_eq!(format_slot_hour("09:00", true), "9 AM");
+        assert_eq!(format_slot_hour("12:00", true), "12 PM");
+        assert_eq!(format_slot_hour("21:00", true), "9 PM");
+    }
 }

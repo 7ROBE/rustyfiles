@@ -177,6 +177,7 @@ pub struct Prefs {
     /// Movable weather & prayer widget placements and options.
     pub weather_place: crate::settings::DockWidgetPlace,
     pub weather_show_state: bool,
+    pub weather_12h: bool,
     pub prayer_place: crate::settings::DockWidgetPlace,
     pub prayer_city: String,
     pub prayer_method: rf_core::prayer::PrayerMethod,
@@ -254,6 +255,7 @@ impl Prefs {
             weather_colors: s.dock_weather_colors,
             weather_place: s.dock_weather_place,
             weather_show_state: s.dock_weather_show_state,
+            weather_12h: s.dock_weather_12h,
             prayer_place: s.dock_prayer_place,
             prayer_city: s.dock_prayer_city.trim().to_string(),
             prayer_method: s.dock_prayer_method,
@@ -396,7 +398,7 @@ pub fn changes(old: &Prefs, new: &Prefs) -> Changes {
         position: old.position != new.position,
         app_icon: old.app_icon != new.app_icon,
         unified: old.unified != new.unified,
-        widget_layout: old.weather_place != new.weather_place || old.weather_show_state != new.weather_show_state || old.prayer_place != new.prayer_place || old.weather_colors != new.weather_colors,
+        widget_layout: old.weather_place != new.weather_place || old.weather_show_state != new.weather_show_state || old.weather_12h != new.weather_12h || old.prayer_place != new.prayer_place || old.prayer_12h != new.prayer_12h || old.weather_colors != new.weather_colors,
         prayer_source: old.prayer_city != new.prayer_city,
         prayer_calc: old.prayer_method != new.prayer_method || old.prayer_asr_hanafi != new.prayer_asr_hanafi || old.prayer_hijri_offset != new.prayer_hijri_offset || old.prayer_12h != new.prayer_12h,
     }
@@ -4996,7 +4998,7 @@ mod tests {
     }
 
     fn prefs(reserve: bool, city: &str) -> Prefs {
-        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, low: false, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, keep_room: false, shown_on: Vec::new(), opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, weather_place: crate::settings::DockWidgetPlace::Left, weather_show_state: true, prayer_place: crate::settings::DockWidgetPlace::Left, prayer_city: String::new(), prayer_method: rf_core::prayer::PrayerMethod::UmmAlQura, prayer_asr_hanafi: false, prayer_hijri_offset: 0, prayer_12h: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
+        Prefs { desktop_only: false, reserve, maximized_backdrop: Default::default(), backdrop_always: false, hide_maximized: false, position: rf_win::dock::layout::DockEdge::Bottom, city: city.into(), location: false, fahrenheit: false, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, pins_left: false, apps_left: false, left_centre: None, low: false, side_tall: false, side_same: true, side_size: 100, other_same: true, other_size: 100, status: Default::default(), search: Default::default(), start_main_only: false, autohide: false, keep_room: false, shown_on: Vec::new(), opaque: false, window_titles: false, opacity: None, app_theme: false, theme_solid: false, popup_no_glass: false, radius: 24, edge_gap: 4, icon_gap: 10, magnify: crate::settings::DockMagnify::Full, text_color: None, active_accent: false, weather_colors: false, weather_place: crate::settings::DockWidgetPlace::Left, weather_show_state: true, weather_12h: false, prayer_place: crate::settings::DockWidgetPlace::Left, prayer_city: String::new(), prayer_method: rf_core::prayer::PrayerMethod::UmmAlQura, prayer_asr_hanafi: false, prayer_hijri_offset: 0, prayer_12h: false, font: None, pins_main_only: false, app_icon: None, all_desktops: false, unified: false, merge_left: false }
     }
 
     fn monitor(rect: Rect, work: Rect) -> rf_win::dock::MonitorInfo {

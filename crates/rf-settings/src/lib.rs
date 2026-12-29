@@ -2703,6 +2703,9 @@ pub struct Settings {
     /// Show the weather condition state ("Mostly sunny", "Partly cloudy") beside the temperature on the Dock.
     #[serde(default = "default_true_bool")]
     pub dock_weather_show_state: bool,
+    /// Display Weather flyout times (updated time, hourly slots, sunrise/sunset) in 12-hour AM/PM format.
+    #[serde(default)]
+    pub dock_weather_12h: bool,
     /// Saved cities in the rich Weather flyout Locations manager.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weather_saved_cities: Vec<SavedWeatherCity>,
@@ -3928,6 +3931,7 @@ impl Default for Settings {
             dock_weather_colors: false,
             dock_weather_place: DockWidgetPlace::Left,
             dock_weather_show_state: true,
+            dock_weather_12h: false,
             weather_saved_cities: Vec::new(),
             weather_active_city: String::new(),
             dock_prayer_place: DockWidgetPlace::Left,

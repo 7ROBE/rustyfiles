@@ -5378,6 +5378,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Hilal gözlemine göre Hicri tarihi -2 ile +2 gün arasında ileri veya geri kaydırır.", "Shifts the Hijri date by -2 to +2 days to match local moon sighting."),
     ("Namaz vakitlerinde 12 saat biçimi", "12-hour prayer times"),
     ("Vakitleri 24 saat (15:20) yerine 12 saatlik Arapça biçimde (3:20 م) gösterir.", "Displays prayer times in 12-hour Arabic format instead of 24-hour format."),
+    ("Hava durumunda 12 saat biçimi (AM/PM)", "12-hour weather clock (AM/PM)"),
+    ("Saatlik tahmin, gün doğumu, gün batımı ve güncelleme saatlerini 24 saat yerine 12 saatlik AM/PM biçiminde gösterir.", "Shows hourly forecast, sunrise, sunset, and updated times in 12-hour AM/PM format instead of 24-hour format."),
     ("Ezan ve vakit yaklaşırken bildirim", "Prayer time alerts"),
     ("Sonraki namaz vaktine 10 dakika kala ve vakit girdiğinde ekranda Arapça bildirim kartı gösterir.", "Shows an Arabic notification banner 10 minutes before and at Adhan time."),
     ("Konumlar", "Locations"),

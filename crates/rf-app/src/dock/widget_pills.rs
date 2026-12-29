@@ -22,8 +22,10 @@ use super::weather_text;
 use super::weather_view::weather_badge_icon;
 use crate::settings::{DockWidgetPlace, Settings};
 
-/// Width of the 2-column Arabic Prayer Times Dock pill (dock units, horizontal).
+/// Width of the 2-column Arabic Prayer Times Dock pill in 24-hour mode (dock units, horizontal).
 pub const PRAYER_PILL_W: f32 = 96.0;
+/// Wider pill width when 12-hour Arabic AM/PM (`ص` / `م`) is enabled so `12:19 م` fits cleanly.
+pub const PRAYER_PILL_W_12H: f32 = 108.0;
 /// Height of the Prayer Times pill when the dock stands vertically on a side edge.
 pub const PRAYER_PILL_VERT_H: f32 = 44.0;
 /// Horizontal padding inside a standalone Weather pill (dock units, both sides combined).
@@ -67,7 +69,11 @@ pub fn weather_pill_width(obs: Option<Observation>, fahrenheit: bool, show_state
 /// Width (in dock units) of the Prayer Times pill on a horizontal dock (`0.0` when hidden).
 pub fn prayer_pill_width(cx: &App) -> f32 {
     if prayer_state::live(cx).is_some() {
-        PRAYER_PILL_W
+        if cx.try_global::<Settings>().is_some_and(|s| s.dock_prayer_12h) {
+            PRAYER_PILL_W_12H
+        } else {
+            PRAYER_PILL_W
+        }
     } else {
         0.0
     }
@@ -370,9 +376,14 @@ pub fn prayer_pill_el(
             .child(div().text_size(px(10. * k)).line_height(px(12.5 * k)).text_color(secondary).child(countdown))
     } else {
         // 2-column Awqat Salaat pill (Arabic RTL reading: Prayer Name + Time on Right, "بعد" + Countdown on Left)
+        let pill_w = if cx.try_global::<Settings>().is_some_and(|s| s.dock_prayer_12h) {
+            PRAYER_PILL_W_12H
+        } else {
+            PRAYER_PILL_W
+        };
         h_flex()
             .id(id)
-            .w(px(PRAYER_PILL_W * k))
+            .w(px(pill_w * k))
             .h(px(36. * k))
             .px(px(7. * k))
             .gap(px(10. * k))
