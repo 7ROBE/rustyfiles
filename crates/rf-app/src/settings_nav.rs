@@ -74,10 +74,13 @@ pub enum Sub {
     DockMiddle,
     DockRight,
     DockAltTab,
+    WindowTiling,
+    WindowAnimations,
     Desktop,
     WindowsExplorer,
     WindowsStartup,
     WindowsDialogs,
+    WindowsSystemHubs,
     LookWindow,
     LookContent,
     Addons,
@@ -150,11 +153,12 @@ const fn s(sub: Sub, cat: Cat, icon: L, name: &'static str, blurb: &'static str,
 }
 
 /// Every sub-page, in the order its category lists them.
-pub static SUBS: [SubInfo; 60] = [
+pub static SUBS: [SubInfo; 63] = [
     s(Sub::Overview, Cat::Overview, L::Grid2x2, "Genel bakış", "En çok sorulan ayarlar, son değişiklikler ve özellikler", true),
     s(Sub::WindowsExplorer, Cat::Windows, L::FolderOpen, "Dosya Gezgini'nin yerine", "Klasörler, Win+E ve Dosya Gezgini rustyfiles'ta açılsın ya da Explorer kalsın", true),
     s(Sub::WindowsStartup, Cat::Windows, L::Power, "Açılış ve arka plan", "Windows ile başlatma, pencere kapanınca arka planda çalışma", true),
     s(Sub::WindowsDialogs, Cat::Windows, L::AppWindow, "Aç ve Kaydet pencereleri", "Diğer programların Aç, Kaydet ve klasör seçme pencereleri", true),
+    s(Sub::WindowsSystemHubs, Cat::Windows, L::SlidersHorizontal, "Sistem pencereleri ve merkezleri", "Windows Ayarlar Merkezi (Win+I), Sistem Yönetimi, Çalıştır (Win+R), güç, Birlikte aç, sürücü ve winver", true),
     s(Sub::AppearanceTheme, Cat::Appearance, L::Palette, "Tema ve renkler", "Açık ve koyu tema, vurgu rengi, arka plan, simge teması", true),
     // the one home for "glass" (design 1.2.2, M15; FAQ #2: about thirty answers each had to name three or four switches on two
     // categories, the window's material under Theme and the Dock's solid background under the Dock)
@@ -164,7 +168,7 @@ pub static SUBS: [SubInfo; 60] = [
     s(Sub::AppearanceWindow, Cat::Appearance, L::AppWindow, "Pencere", "Animasyonlar, menüler, Dosya Gezgini görünümü, durum çubuğu, Windows simgeleri", true),
     s(Sub::AppearanceBars, Cat::Appearance, L::PanelTop, "Araç ve adres çubuğu", "Araç çubuğunun düğmeleri ve sırası, adres çubuğu", true),
     s(Sub::AppearanceSidebar, Cat::Appearance, L::PanelLeft, "Kenar çubuğu", "Bölümler, sürücüler, klasör ağacı, satır yoğunluğu", true),
-    s(Sub::AppearanceHome, Cat::Appearance, L::House, "Ana Sayfa", "Ana Sayfa'nın bölümleri", true),
+    s(Sub::AppearanceHome, Cat::Appearance, L::House, "Ana Sayfa ve Bu bilgisayar", "Ana Sayfa ve Bu bilgisayar bölümleri, sürücü görünümü", true),
     // (FAQ #16: nobody knew the effect was called "seasonal"; it was the one page General had left, M22)
     s(Sub::GeneralSeasonal, Cat::Appearance, L::Snowflake, "Süsler", "Yılbaşı için kar ve buz", true),
     // (design 1.5.1, M18: what opens where, from General's startup page, Behaviour and the Tabs page; FAQ #13, about fifteen people)
@@ -200,10 +204,12 @@ pub static SUBS: [SubInfo; 60] = [
     // (the 48-row Dock page split in two, design 1.3.2: its look and its behaviour)
     s(Sub::DockLook, Cat::Shell, L::Palette, "Dock'un görünüşü", "Dock tarzı, simgelerin boyutu ve büyümesi, köşeler, yazılar, hareket", true),
     s(Sub::DockLeft, Cat::Shell, L::PanelLeft, "Başlat ve arama", "Başlat menüsü, arama kutusu, Windows tuşu, hava durumu", true),
-    s(Sub::DockMiddle, Cat::Shell, L::LayoutGrid, "Uygulamalar", "Çalışan ve sabitlenmiş uygulamalar, önizlemeler, HyperIsland", true),
+    s(Sub::DockMiddle, Cat::Shell, L::LayoutGrid, "Uygulamalar ve HyperIsland", "Çalışan ve sabitlenmiş uygulamalar, önizlemeler, HyperIsland ve ekran göstergeleri", true),
     s(Sub::DockRight, Cat::Shell, L::PanelRight, "Tepsi, saat ve denetim merkezi", "Tepsi simgeleri, ağ ve ses simgeleri, saat, takvim, bildirimler", true),
     // (FAQ #7: about twenty people looked through every page for the switcher's settings)
-    s(Sub::DockAltTab, Cat::Shell, L::AppWindow, "Alt+Tab", "rustyfiles'ın pencere değiştiricisi ya da Windows'unki", true),
+    s(Sub::DockAltTab, Cat::Shell, L::AppWindow, "Alt+Tab ve sanal masaüstleri", "rustyfiles pencere değiştiricisi, ekran kuralları ve sanal masaüstleri (Win+Tab)", true),
+    s(Sub::WindowTiling, Cat::Shell, L::LayoutGrid, "Pencere döşeme ve kenarlıklar", "Otomatik döşeme (Win+Z), yerleştirme bölgeleri, Tutturma Yardımcısı ve görünmez kenarlıklar", true),
+    s(Sub::WindowAnimations, Cat::Shell, L::Sparkles, "Pencere animasyonları", "GPU küçültme (Genie), açma/kapatma ve masaüstü geçiş efektleri", true),
     s(Sub::Desktop, Cat::Shell, L::Monitor, "Masaüstü", "rustyfiles masaüstü ve simgeleri", true),
     s(Sub::FilesPreview, Cat::Look, L::PanelRight, "Önizleme paneli", "Yeri ve gösterdiği bilgiler", true),
     s(Sub::LookWindow, Cat::Look, L::Eye, "Boşlukla önizleme (DirectLook)", "DirectLook'u açma, penceresi ve davranışı", true),
@@ -224,7 +230,7 @@ pub static SUBS: [SubInfo; 60] = [
     s(Sub::GeneralLanguage, Cat::Advanced, L::Languages, "Dil ve bölge", "Arayüzün dili, tarih ve boyut biçimi", true),
     s(Sub::Updates, Cat::Advanced, L::Download, "Güncellemeler", "Güncelleme denetimi, güncelleme kanalı, yenilikler", true),
     s(Sub::GeneralBackup, Cat::Advanced, L::Archive, "Yedekleme ve sıfırlama", "Ayarları dışa ve içe aktarma, ayar dosyası, tümünü sıfırlama", true),
-    s(Sub::Performance, Cat::Advanced, L::Gauge, "Performans", "Çizim yöntemi, küçük resim önbelleği", true),
+    s(Sub::Performance, Cat::Advanced, L::Gauge, "Performans", "Çizim yöntemi, küçük resim önbelleği ve kabuk belleği", true),
     s(Sub::Admin, Cat::Advanced, L::ShieldCheck, "İzinler", "Yönetici izni gereken özellikler", true),
     s(Sub::Developer, Cat::Advanced, L::Code, "Araçlar", "Terminal, metin düzenleyici, kod düzenleyici, Git", true),
     s(Sub::Diagnostics, Cat::Advanced, L::FileText, "Tanılama", "Günlük dosyası, bu bilgisayarda hız testi", true),
@@ -249,7 +255,7 @@ pub fn on_this_system(sub: Sub) -> bool {
     if crate::addons_page::id_of_page(sub).is_some() {
         return crate::addons_page::has_page(sub);
     }
-    !(cfg!(target_os = "linux") && matches!(sub, Sub::DockGeneral | Sub::DockLook | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::DockAltTab | Sub::Desktop))
+    !(cfg!(target_os = "linux") && matches!(sub, Sub::DockGeneral | Sub::DockLook | Sub::DockLeft | Sub::DockMiddle | Sub::DockRight | Sub::DockAltTab | Sub::WindowTiling | Sub::WindowAnimations | Sub::Desktop))
 }
 
 /// A category's sub-pages that are ready, in order.
@@ -401,6 +407,7 @@ pub fn drawn_on(page: crate::settings_spec::Page) -> Sub {
         P::WindowsExplorer => Sub::WindowsExplorer,
         P::WindowsStartup => Sub::WindowsStartup,
         P::WindowsDialogs => Sub::WindowsDialogs,
+        P::WindowsSystemHubs => Sub::WindowsSystemHubs,
         P::TabsOpening => Sub::TabsOpening,
         P::AppearanceTheme => Sub::AppearanceTheme,
         P::AppearanceText => Sub::AppearanceText,
@@ -413,6 +420,8 @@ pub fn drawn_on(page: crate::settings_spec::Page) -> Sub {
         P::Dock => Sub::DockGeneral,
         P::DockLook => Sub::DockLook,
         P::DockAltTab => Sub::DockAltTab,
+        P::WindowTiling => Sub::WindowTiling,
+        P::WindowAnimations => Sub::WindowAnimations,
         P::DockStart => Sub::DockLeft,
         P::DockApps => Sub::DockMiddle,
         P::DockTray => Sub::DockRight,
@@ -519,6 +528,8 @@ pub fn arg_of(sub: Sub) -> &'static str {
         Sub::DockGeneral => "dock",
         Sub::DockLook => "look",
         Sub::DockAltTab => "alttab",
+        Sub::WindowTiling => "tiling",
+        Sub::WindowAnimations => "animations",
         Sub::DockLeft => "dockleft",
         Sub::DockMiddle => "dockmiddle",
         Sub::DockRight => "dockright",
@@ -526,6 +537,7 @@ pub fn arg_of(sub: Sub) -> &'static str {
         Sub::WindowsExplorer => "explorer",
         Sub::WindowsStartup => "startup",
         Sub::WindowsDialogs => "dialogs",
+        Sub::WindowsSystemHubs => "hubs",
         Sub::LookWindow => "directlook",
         Sub::LookContent => "content",
         Sub::Addons => "addons",
@@ -572,12 +584,12 @@ mod tests {
     #[test]
     fn the_dock_and_desktop_pages_are_left_out_on_linux_only() {
         let shell: Vec<Sub> = subs(Cat::Shell).iter().map(|i| i.sub).collect();
-        for sub in [Sub::DockGeneral, Sub::DockLook, Sub::DockLeft, Sub::DockMiddle, Sub::DockRight, Sub::DockAltTab, Sub::Desktop] {
+        for sub in [Sub::DockGeneral, Sub::DockLook, Sub::DockLeft, Sub::DockMiddle, Sub::DockRight, Sub::DockAltTab, Sub::WindowTiling, Sub::WindowAnimations, Sub::Desktop] {
             assert_eq!(shell.contains(&sub), !cfg!(target_os = "linux"), "{sub:?}");
         }
         // (the Windows pages are a category of their own on every system: setting the default file manager works on Linux too)
         let windows: Vec<Sub> = subs(Cat::Windows).iter().map(|i| i.sub).collect();
-        assert_eq!(windows, [Sub::WindowsExplorer, Sub::WindowsStartup, Sub::WindowsDialogs]);
+        assert_eq!(windows, [Sub::WindowsExplorer, Sub::WindowsStartup, Sub::WindowsDialogs, Sub::WindowsSystemHubs]);
     }
 
     /// Previews (design 1.7, M19): the preview pane from Files and DirectLook's pages, its two last ones as one; DirectLook's own
@@ -651,14 +663,17 @@ mod tests {
 
     /// The sub-pages the redesign made, or moved to a category it renamed (5.1, M14 on): their pair is their new address, no old
     /// argument (the old ones that named the moved pages are in `MOVED`).
-    const NEW_SUBS: [Sub; 28] = [
+    const NEW_SUBS: [Sub; 31] = [
         Sub::Overview,
         Sub::WindowsExplorer,
         Sub::WindowsStartup,
         Sub::WindowsDialogs,
+        Sub::WindowsSystemHubs,
         Sub::AppearanceGlass,
         Sub::DockLook,
         Sub::DockAltTab,
+        Sub::WindowTiling,
+        Sub::WindowAnimations,
         Sub::TabsOpening,
         Sub::FilesPreview,
         Sub::LookWindow,

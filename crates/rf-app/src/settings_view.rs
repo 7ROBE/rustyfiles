@@ -740,7 +740,7 @@ const SOURCES: &[(Page, &[Sub])] = &[
     (Page::Actions, &[Sub::Shortcuts, Sub::ShortcutsGlobal]),
     (Page::Files, &[Sub::FilesView, Sub::FilesBehaviour, Sub::AppearanceBars, Sub::FilesDelete, Sub::FilesArchives, Sub::FilesCopy, Sub::FileSearch, Sub::GeneralLanguage, Sub::FilesSizes, Sub::AppearanceSidebar, Sub::Aliases]),
     (Page::Appearance, &[Sub::AppearanceTheme, Sub::AppearanceGlass, Sub::AppearanceText, Sub::AppearanceWindow, Sub::Tabs, Sub::AppearanceBars, Sub::AppearanceSidebar, Sub::FilesView, Sub::FilesPreview, Sub::AppearanceHome]),
-    (Page::Advanced, &[Sub::FilesArchives, Sub::GeneralBackup, Sub::WindowsStartup, Sub::FilesCopy, Sub::FilesDelete, Sub::Performance, Sub::WindowsExplorer, Sub::Admin, Sub::WindowsDialogs, Sub::Diagnostics, Sub::Developer, Sub::Privacy]),
+    (Page::Advanced, &[Sub::FilesArchives, Sub::GeneralBackup, Sub::WindowsStartup, Sub::FilesCopy, Sub::FilesDelete, Sub::Performance, Sub::WindowsExplorer, Sub::Admin, Sub::WindowsDialogs, Sub::WindowsSystemHubs, Sub::Diagnostics, Sub::Developer, Sub::Privacy]),
     (Page::Look, &[Sub::LookWindow, Sub::LookContent]),
     // (nothing: the speed test's cards come with Diagnostics' other rows from Page::Advanced; from here too they showed twice,
     // Discord, Mystic, 2026-12-25)
@@ -749,7 +749,7 @@ const SOURCES: &[(Page, &[Sub])] = &[
     (Page::About, &[Sub::About, Sub::Updates, Sub::GeneralStartup]),
     // (each installed add-on's settings on a page of its own, after the store: design 1.10, M23)
     (Page::Addons, &[Sub::Addons, Sub::AddonHyperDownload, Sub::AddonHyperTask, Sub::AddonInalterm, Sub::AddonHypersnip, Sub::AddonHyperdrive]),
-    (Page::Dock, &[Sub::DockGeneral, Sub::DockLook, Sub::AppearanceGlass, Sub::DockLeft, Sub::DockMiddle, Sub::DockAltTab, Sub::DockRight]),
+    (Page::Dock, &[Sub::DockGeneral, Sub::DockLook, Sub::AppearanceGlass, Sub::DockLeft, Sub::DockMiddle, Sub::DockAltTab, Sub::WindowTiling, Sub::WindowAnimations, Sub::WindowsSystemHubs, Sub::Performance, Sub::DockRight]),
 ];
 
 /// The subs an old page gives rows to.
@@ -6220,6 +6220,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let this_pc_hidden = s.this_pc_hidden.clone();
     let this_pc_split = s.this_pc_split_drives;
     let this_pc_list = s.this_pc_drives_list;
+    v.push((AppearanceGroup::Home, section(p, t!("Bu bilgisayar"))));
     v.push((AppearanceGroup::Home, card(
         p,
         L::Monitor,
@@ -8018,57 +8019,6 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         cx,
     );
     v.push(while_running(p, "clipboard-history-background", s, clip));
-    const RUN_SIZE_SLIDER_ID: usize = 15;
-    let run_size_focus = hg_focus(cx, RUN_SIZE_SLIDER_ID);
-    let run_size_dragging = slider_dragged(cx, RUN_SIZE_SLIDER_ID);
-    let run_size_pct = rf_core::rundlg::clamp_size_percent(s.shell_run_dialog_size);
-    let run_dlg = toggle_expander(
-        "shell-run-dialog",
-        p,
-        L::Terminal,
-        t!("Win+R ile rustyfiles Çalıştır penceresini aç"),
-        Some(t!("Dosya Gezgini'nin yanında da Windows kabuğundayken de çalışır. Windows'un Çalıştır geçmişini kullanır; Ctrl+Shift+Enter yönetici olarak çalıştırır.")),
-        s.shell_run_dialog,
-        |s, v| s.shell_run_dialog = v,
-        move || {
-            let row = sub(
-                p,
-                t!("Çalıştır penceresinin boyutu"),
-                Some(t!("Pencereyi %70 ile %150 arasında ölçeklendirir (varsayılan %100).")),
-                {
-                    let spec = SliderSpec {
-                        id: RUN_SIZE_SLIDER_ID,
-                        max: rf_core::rundlg::SIZE_SLIDER_MAX,
-                        big: 4,
-                        get: std::rc::Rc::new(|cx| rf_core::rundlg::size_to_position(cx.global::<Settings>().shell_run_dialog_size)),
-                        apply: std::rc::Rc::new(|pos, cx| {
-                            let pct = rf_core::rundlg::size_from_position(pos);
-                            if cx.global::<Settings>().shell_run_dialog_size != pct {
-                                settings::update_live(cx, move |s| s.shell_run_dialog_size = pct);
-                            }
-                        }),
-                        release: Some(std::rc::Rc::new(|cx| settings::update(cx, |_| {}))),
-                    };
-                    let slider = slider_for(spec, p, rf_core::rundlg::size_to_position(run_size_pct), run_size_focus, run_size_dragging);
-                    let pct_label = if crate::i18n::is_tr() { format!("%{run_size_pct}") } else { format!("{run_size_pct}%") };
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .child(slider)
-                        .child(div().w(px(44.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(pct_label))
-                        .child(button("run-dialog-size-reset", p, t!("Sıfırla"), |_, cx| {
-                            if cx.global::<Settings>().shell_run_dialog_size != rf_core::rundlg::DEFAULT_SIZE_PERCENT {
-                                settings::update(cx, |s| s.shell_run_dialog_size = rf_core::rundlg::DEFAULT_SIZE_PERCENT);
-                            }
-                        }))
-                        .into_any_element()
-                },
-            );
-            vec![Kid::of(row)]
-        },
-        cx,
-    );
-    v.push(while_running(p, "shell-run-dialog-background", s, run_dlg));
     let emoji = toggle_expander(
         "emoji-panel",
         p,
@@ -9699,6 +9649,61 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             sw("native-icon-picker", p, s.native_icon_picker, |s, v| s.native_icon_picker = v),
         ));
     }
+    // rustyfiles and Windows › System dialogs and hubs: Run (Win+R) lives here alongside the HyperGlass hubs & dialogs
+    part_at(out.len(), Sub::WindowsSystemHubs);
+    {
+        const RUN_SIZE_SLIDER_ID: usize = 15;
+        let run_size_focus = hg_focus(cx, RUN_SIZE_SLIDER_ID);
+        let run_size_dragging = slider_dragged(cx, RUN_SIZE_SLIDER_ID);
+        let run_size_pct = rf_core::rundlg::clamp_size_percent(s.shell_run_dialog_size);
+        let run_dlg = toggle_expander(
+            "shell-run-dialog",
+            p,
+            L::Terminal,
+            t!("Win+R ile rustyfiles Çalıştır penceresini aç"),
+            Some(t!("Dosya Gezgini'nin yanında da Windows kabuğundayken de çalışır. Windows'un Çalıştır geçmişini kullanır; Ctrl+Shift+Enter yönetici olarak çalıştırır.")),
+            s.shell_run_dialog,
+            |s, v| s.shell_run_dialog = v,
+            move || {
+                let row = sub(
+                    p,
+                    t!("Çalıştır penceresinin boyutu"),
+                    Some(t!("Pencereyi %70 ile %150 arasında ölçeklendirir (varsayılan %100).")),
+                    {
+                        let spec = SliderSpec {
+                            id: RUN_SIZE_SLIDER_ID,
+                            max: rf_core::rundlg::SIZE_SLIDER_MAX,
+                            big: 4,
+                            get: std::rc::Rc::new(|cx| rf_core::rundlg::size_to_position(cx.global::<Settings>().shell_run_dialog_size)),
+                            apply: std::rc::Rc::new(|pos, cx| {
+                                let pct = rf_core::rundlg::size_from_position(pos);
+                                if cx.global::<Settings>().shell_run_dialog_size != pct {
+                                    settings::update_live(cx, move |s| s.shell_run_dialog_size = pct);
+                                }
+                            }),
+                            release: Some(std::rc::Rc::new(|cx| settings::update(cx, |_| {}))),
+                        };
+                        let slider = slider_for(spec, p, rf_core::rundlg::size_to_position(run_size_pct), run_size_focus, run_size_dragging);
+                        let pct_label = if crate::i18n::is_tr() { format!("%{run_size_pct}") } else { format!("{run_size_pct}%") };
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(slider)
+                            .child(div().w(px(44.)).flex_shrink_0().text_right().text_sm().text_color(p.text_secondary).child(pct_label))
+                            .child(button("run-dialog-size-reset", p, t!("Sıfırla"), |_, cx| {
+                                if cx.global::<Settings>().shell_run_dialog_size != rf_core::rundlg::DEFAULT_SIZE_PERCENT {
+                                    settings::update(cx, |s| s.shell_run_dialog_size = rf_core::rundlg::DEFAULT_SIZE_PERCENT);
+                                }
+                            }))
+                            .into_any_element()
+                    },
+                );
+                vec![Kid::of(row)]
+            },
+            cx,
+        );
+        out.push(while_running(p, "shell-run-dialog-background", s, run_dlg));
+    }
     // issue 690: for the user's own scripts and launchers, read-only, off by default
     part_at(out.len(), Sub::Developer);
     out.extend([
@@ -11131,8 +11136,21 @@ mod search_tests {
                             assert!(matching(noted.clone(), word).iter().any(|f| f.title == e.title), "{} is not found by `{word}`", e.field);
                         }
                     }
-                    // (and the Dock's glass rows on the Glass page, design 1.2.2: M15)
-                    assert!(noted.iter().all(|f| matches!(f.sub, Sub::DockGeneral | Sub::DockLook | Sub::AppearanceGlass | Sub::DockLeft | Sub::DockMiddle | Sub::DockAltTab | Sub::DockRight)));
+                    // (and the Dock's glass, tiling, animation, system hubs, and shell performance rows land on their own pages)
+                    assert!(noted.iter().all(|f| matches!(
+                        f.sub,
+                        Sub::DockGeneral
+                            | Sub::DockLook
+                            | Sub::AppearanceGlass
+                            | Sub::DockLeft
+                            | Sub::DockMiddle
+                            | Sub::DockAltTab
+                            | Sub::WindowTiling
+                            | Sub::WindowAnimations
+                            | Sub::WindowsSystemHubs
+                            | Sub::Performance
+                            | Sub::DockRight
+                    )));
                 }
             }
         });
@@ -11711,7 +11729,7 @@ mod placement_tests {
         let on = |func: &str, title: &str| sub_in_source(func, title);
         // (design 1.9, M20: the keys that work everywhere on a page of their own, a key of the file list with the keys)
         assert_eq!(on("actions", "Win+V ile rustyfiles pano geçmişini aç").as_deref(), Some("ShortcutsGlobal"));
-        assert_eq!(on("actions", "Win+R ile rustyfiles Çalıştır penceresini aç").as_deref(), Some("ShortcutsGlobal"));
+        assert_eq!(on("advanced", "Win+R ile rustyfiles Çalıştır penceresini aç").as_deref(), Some("WindowsSystemHubs"));
         assert_eq!(on("actions", "Win+. ile rustyfiles emoji panelini aç").as_deref(), Some("ShortcutsGlobal"));
         assert_eq!(on("actions", "Backspace ile üst klasöre git"), None, "a key of the file list stays on Shortcuts in rustyfiles");
         // Discord, Dugl: the context menu's switches are with the context menu now, not among the tabs

@@ -29,7 +29,15 @@ pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
         // (design 1.2.2: the two other places glass is, whose homes are elsewhere)
         Sub::AppearanceGlass => &[(Sub::DockAltTab, "Değiştiricinin arkasında cam"), (Sub::WindowsDialogs, "Aç / Kaydet penceresinde de HyperGlass")],
         Sub::DockGeneral => &[(Sub::Desktop, "Masaüstü simgelerini göster")],
-        Sub::WindowsExplorer => &[(Sub::WindowsStartup, START_WITH_SYSTEM)],
+        Sub::DockLook => &[
+            (Sub::WindowTiling, "Pencere döşeme yöneticisi (Win+Z, Win+Alt+Oklar)"),
+            (Sub::WindowAnimations, "GPU pencere animasyonları"),
+        ],
+        Sub::DockRight => &[(Sub::WindowsSystemHubs, "HyperGlass Windows Ayarlar Merkezi (Win+I)")],
+        Sub::WindowsExplorer => &[
+            (Sub::WindowsStartup, START_WITH_SYSTEM),
+            (Sub::WindowsSystemHubs, "HyperGlass Windows Ayarlar Merkezi (Win+I)"),
+        ],
         Sub::Tabs => &[(Sub::TwinPane, "Yeni sekmeleri çift bölmeyle aç")],
         Sub::TwinPane => &[(Sub::Tabs, "Yeni sekme şunu açar")],
         // (design 1.13: what a click does is a mouse question too, but its home is Clicking and selecting)
@@ -43,6 +51,7 @@ pub fn related(sub: Sub) -> &'static [(Sub, &'static str)] {
         // (HyperTask's key is on its add-on's page, M23: the link shows only while HyperTask is installed, `related_rows`)
         Sub::ShortcutsGlobal => &[
             (Sub::HyperSearch, "HyperSearch kısayolu"),
+            (Sub::WindowsSystemHubs, "Win+R ile rustyfiles Çalıştır penceresini aç"),
             (Sub::DockLeft, "Windows tuşu rustyfiles Başlat'ını açsın"),
             (Sub::DockAltTab, "Alt+Tab rustyfiles'ın pencere değiştiricisini açsın"),
             (Sub::AddonHyperTask, "Ctrl+Shift+Esc HyperTask'i açsın"),

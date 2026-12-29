@@ -15,6 +15,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS,
+};
 use windows::Win32::Devices::PortableDevices::{
     IEnumPortableDeviceObjectIDs, IPortableDevice, IPortableDeviceContent,
     IPortableDeviceKeyCollection, IPortableDeviceManager, IPortableDevicePropVariantCollection,
@@ -90,6 +93,45 @@ pub fn is_wpd_uri(s: &str) -> bool {
     s.trim().starts_with(WPD_SCHEME)
 }
 
+/// True when a WPD device ID or shell parsing name belongs to Windows' `WpdBusEnum`
+/// File System Volume Driver (`SWD\WPDBUSENUM`). Windows wraps ordinary USB flash drives,
+/// SD card readers, and disk partitions as virtual WPD devices under `swd#wpdbusenum#`;
+/// those belong under Drives when mounted (not under portable MTP/PTP Devices) and often
+/// remain as stale entries that fail `IPortableDevice::Open` with `0x80070002` when unplugged.
+pub(crate) fn is_mass_storage_wpd(id_or_parsing: &str) -> bool {
+    let lower = id_or_parsing.to_ascii_lowercase();
+    lower.contains("swd#wpdbusenum#") || lower.contains(r"swd\wpdbusenum\")
+}
+
+/// Extracts the PnP device instance ID from a WPD device interface path:
+/// `\\?\usb#vid_05ac&pid_12a8&mi_00#6&a243ee8&2&0000#{6ac27878-...}`
+/// -> `usb\vid_05ac&pid_12a8&mi_00\6&a243ee8&2&0000`.
+pub(crate) fn pnp_interface_to_instance_id(pnp_id: &str) -> Option<String> {
+    let rest = pnp_id.trim().strip_prefix(r"\\?\")?;
+    // Strip the trailing `#{GUID}` device interface class suffix if present.
+    let without_iface = match rest.rsplit_once("#{") {
+        Some((prefix, suffix)) if suffix.ends_with('}') && !prefix.is_empty() => prefix,
+        _ => rest,
+    };
+    if !without_iface.contains('#') {
+        return None;
+    }
+    Some(without_iface.replace('#', r"\"))
+}
+
+/// Checks whether a PnP WPD device interface is currently physically present on the system
+/// without opening an MTP session (`CM_Locate_DevNodeW` with `CM_LOCATE_DEVNODE_NORMAL`).
+fn is_device_present(pnp_id: &str) -> bool {
+    let Some(instance_id) = pnp_interface_to_instance_id(pnp_id) else {
+        // Non-PnP-interface IDs (e.g. network/UPnP `uuid:...` WPD devices) pass through.
+        return true;
+    };
+    let mut w_inst = wide(&instance_id);
+    let mut devinst = 0u32;
+    let cr = unsafe { CM_Locate_DevNodeW(&mut devinst, PWSTR(w_inst.as_mut_ptr()), CM_LOCATE_DEVNODE_NORMAL) };
+    cr == CR_SUCCESS
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MtpDevice {
     pub pnp_id: String,
@@ -141,7 +183,15 @@ fn open_device(pnp_id: &str) -> anyhow::Result<IPortableDevice> {
         .context("CoCreateInstance(PortableDevice)")?;
     let info = client_info()?;
     let w_id = wide(pnp_id);
-    unsafe { dev.Open(PCWSTR(w_id.as_ptr()), &info) }.with_context(|| format!("IPortableDevice::Open({pnp_id})"))?;
+    if let Err(e) = unsafe { dev.Open(PCWSTR(w_id.as_ptr()), &info) } {
+        let code = e.code().0 as u32;
+        log::warn!("wpd: IPortableDevice::Open({pnp_id}) failed: {e}");
+        // 0x80070002 (ERROR_FILE_NOT_FOUND), 0x8007001F (ERROR_GEN_FAILURE), 0x80070490 (ERROR_NOT_FOUND)
+        if matches!(code, 0x80070002 | 0x8007001F | 0x80070490) {
+            anyhow::bail!("This device is no longer connected or ready.");
+        }
+        return Err(e).with_context(|| format!("IPortableDevice::Open({pnp_id})"));
+    }
     Ok(dev)
 }
 
@@ -154,6 +204,8 @@ pub fn enumerate_devices() -> Vec<MtpDevice> {
     else {
         return Vec::new();
     };
+    // Refresh Windows' cached WPD list so unplugged devices do not linger across polls.
+    let _ = unsafe { mgr.RefreshDeviceList() };
     let mut count = 0u32;
     if unsafe { mgr.GetDevices(std::ptr::null_mut(), &mut count) }.is_err() || count == 0 {
         return Vec::new();
@@ -165,6 +217,11 @@ pub fn enumerate_devices() -> Vec<MtpDevice> {
     let mut out = Vec::with_capacity(count as usize);
     for pw in raw_ids.into_iter().take(count as usize) {
         let Some(pnp_id) = take_pwstr(pw) else { continue };
+        // Skip WPD mass-storage volume shims (USB flash drives / SD readers live under Drives, not Devices)
+        // and disconnected ghost PnP entries that would fail Open() with 0x80070002.
+        if is_mass_storage_wpd(&pnp_id) || !is_device_present(&pnp_id) {
+            continue;
+        }
         let w_id = wide(&pnp_id);
         let friendly = read_wpd_string(|buf, len| unsafe { mgr.GetDeviceFriendlyName(PCWSTR(w_id.as_ptr()), buf, len) });
         let description = read_wpd_string(|buf, len| unsafe { mgr.GetDeviceDescription(PCWSTR(w_id.as_ptr()), buf, len) }).unwrap_or_default();
@@ -531,5 +588,44 @@ mod tests {
     fn filename_sanitizer_replaces_illegal_windows_chars() {
         assert_eq!(sanitize_filename("IMG:01/02?.jpg"), "IMG_01_02_.jpg");
         assert_eq!(sanitize_filename("   "), "unnamed");
+    }
+
+    #[test]
+    fn mass_storage_wpd_filter_skips_usb_disks_and_keeps_phones() {
+        // USB flash drives and partitions exposed through WpdBusEnum belong under Drives, not portable Devices
+        assert!(is_mass_storage_wpd(
+            r"\\?\swd#wpdbusenum#_??_usbstor#disk&ven_&prod_usb_disk_2.0&rev_pmap#070a9595682b2d07&0#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+        ));
+        assert!(is_mass_storage_wpd(
+            r"\\?\SWD#WPDBUSENUM#{DE148DF2-673C-11F1-992A-90DE80519FE8}#0000000000100000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+        ));
+        assert!(is_mass_storage_wpd(
+            r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\swd#wpdbusenum#_??_usbstor#disk&ven_test"
+        ));
+        // Real MTP/PTP phones and cameras stay visible
+        assert!(!is_mass_storage_wpd(
+            r"\\?\usb#vid_05ac&pid_12a8&mi_00#6&a243ee8&2&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+        ));
+        assert!(!is_mass_storage_wpd(
+            r"\\?\usb#vid_18d1&pid_4ee1#abc123#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+        ));
+    }
+
+    #[test]
+    fn pnp_interface_converts_to_device_instance_id() {
+        assert_eq!(
+            pnp_interface_to_instance_id(
+                r"\\?\usb#vid_05ac&pid_12a8&mi_00#6&a243ee8&2&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+            ),
+            Some(r"usb\vid_05ac&pid_12a8&mi_00\6&a243ee8&2&0000".to_string())
+        );
+        assert_eq!(pnp_interface_to_instance_id("uuid:1234-5678"), None);
+    }
+
+    #[test]
+    fn enumerate_devices_excludes_wpdbusenum_mass_storage() {
+        for dev in enumerate_devices() {
+            assert!(!is_mass_storage_wpd(&dev.pnp_id), "leaked mass-storage WPD: {}", dev.pnp_id);
+        }
     }
 }

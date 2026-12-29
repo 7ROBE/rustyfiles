@@ -39,8 +39,16 @@ pub(crate) enum Section {
     Start,
     /// Running and pinned apps, previews, HyperIsland (was "Dock: middle island").
     Apps,
-    /// rustyfiles' window switcher (design 1.3.6: about twenty people looked through every page for it, FAQ #7).
+    /// rustyfiles' window switcher and virtual desktops (design 1.3.6).
     AltTab,
+    /// Hybrid window tiling manager, Snap Layouts, Snap Assist, and invisible window borders.
+    Tiling,
+    /// Pure-Rust GPU window animations (Genie minimize, open/close shaders, workspace transitions).
+    Animations,
+    /// Native HyperGlass system dialogs, Settings Hub (Win+I), System Admin Suite, and Control Panel routing.
+    SystemHubs,
+    /// Idle shell memory trimming and live memory telemetry (drawn on System › Performance).
+    ShellPerf,
     /// The HyperTask add-on's row of this table, drawn on its add-on page (`rows_of`), not on the Dock's.
     HyperTask,
     /// The two keys left to another program as the Windows shell (issue 4296), drawn on Keyboard and mouse › Shortcuts everywhere
@@ -62,13 +70,31 @@ impl Section {
             Section::Start => Sub::DockLeft,
             Section::Apps => Sub::DockMiddle,
             Section::AltTab => Sub::DockAltTab,
+            Section::Tiling => Sub::WindowTiling,
+            Section::Animations => Sub::WindowAnimations,
+            Section::SystemHubs => Sub::WindowsSystemHubs,
+            Section::ShellPerf => Sub::Performance,
             Section::HyperTask => Sub::AddonHyperTask,
             Section::Keys => Sub::ShortcutsGlobal,
             Section::Tray => Sub::DockRight,
         }
     }
 
-    pub(crate) const ALL: [Section; 9] = [Section::Dock, Section::Look, Section::Glass, Section::Start, Section::Apps, Section::AltTab, Section::HyperTask, Section::Keys, Section::Tray];
+    pub(crate) const ALL: [Section; 13] = [
+        Section::Dock,
+        Section::Look,
+        Section::Glass,
+        Section::Start,
+        Section::Apps,
+        Section::AltTab,
+        Section::Tiling,
+        Section::Animations,
+        Section::SystemHubs,
+        Section::ShellPerf,
+        Section::HyperTask,
+        Section::Keys,
+        Section::Tray,
+    ];
 
     /// The section's heading: the page's own name, which the page's title says already (`settings_view::section` leaves it out), and
     /// on the Glass page the Dock's group there.
@@ -77,8 +103,12 @@ impl Section {
             Section::Dock | Section::Glass => t!("Dock"),
             Section::Look => t!("Dock'un görünüşü"),
             Section::Start => t!("Başlat ve arama"),
-            Section::Apps => t!("Uygulamalar"),
+            Section::Apps => t!("Uygulamalar ve HyperIsland"),
             Section::AltTab => t!("Alt+Tab"),
+            Section::Tiling => t!("Pencere döşeme ve kenarlıklar"),
+            Section::Animations => t!("Pencere animasyonları"),
+            Section::SystemHubs => t!("Sistem pencereleri ve merkezleri"),
+            Section::ShellPerf => t!("Kabuk belleği"),
             Section::HyperTask => t!("HyperTask"),
             Section::Keys => t!("Windows kabuğuyken"),
             Section::Tray => t!("Tepsi, saat ve denetim merkezi"),
@@ -181,13 +211,17 @@ pub(crate) fn intro() -> &'static str {
 pub(crate) fn entries() -> Vec<Entry> {
     let mut all = dock_rows();
     all.extend(look_rows());
+    all.extend(glass_rows());
     all.extend(start_rows());
     all.extend(apps_rows());
-    all.extend(tray_rows());
     all.extend(alt_tab_rows());
-    all.extend(glass_rows());
+    all.extend(tiling_rows());
+    all.extend(animations_rows());
+    all.extend(system_hubs_rows());
+    all.extend(shell_perf_rows());
     all.extend(hypertask_rows());
     all.extend(keys_rows());
+    all.extend(tray_rows());
     all
 }
 
@@ -697,31 +731,19 @@ fn look_rows() -> Vec<Entry> {
             Some(t!("Orta ada her zaman sol ve sağ ada kadar alçak çizilir ve fare üzerine gelince büyümez; Dock'un ayırdığı yer de incelir. Simge büyütme ayarı etkilenmez.")),
             Control::Switch(|s| s.dock_middle_low, |s, v| s.dock_middle_low = v),
         ),
-        e(
-            "shell-invisible-borders",
-            "shell_invisible_borders",
-            Look,
-            dock,
-            L::Square,
-            t!("Görünmez pencere kenarlıkları"),
-            Some(t!("Uygulama pencerelerindeki 1 piksellik DWM kenarlık çizgisini gizler, Windows 11 yuvarlatılmış köşelerini korur. Kapalıyken pencereler Windows'un varsayılan kenarlıklarına döner.")),
-            Control::Switch(|s| s.shell_invisible_borders, |s, v| s.shell_invisible_borders = v),
-        ),
-        e(
-            "shell-invisible-borders-exclude",
-            "shell_invisible_borders_exclude",
-            Look,
-            dock,
-            L::ShieldAlert,
-            t!("Görünmez kenarlık dışında kalan uygulamalar"),
-            None,
-            Control::Apps(|s| &s.shell_invisible_borders_exclude, |s, v| s.shell_invisible_borders_exclude = v),
-        ),
+    ]
+}
+
+/// The rows of the Window tiling and borders page: Hybrid Window Tiling Manager, Snap Layouts, Snap Assist, and invisible borders.
+fn tiling_rows() -> Vec<Entry> {
+    use Section::*;
+    let dock = Needs::DockOn;
+    vec![
         // ---- Hybrid Window Tiling Manager (Drop 5B)
         e(
             "shell-tiling-enabled",
             "shell_tiling_enabled",
-            Look,
+            Tiling,
             dock,
             L::LayoutGrid,
             t!("Pencere döşeme yöneticisi (Win+Z, Win+Alt+Oklar)"),
@@ -731,7 +753,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-tiling-default-mode",
             "shell_tiling_default_mode",
-            Look,
+            Tiling,
             dock,
             L::Columns2,
             t!("Varsayılan döşeme kipi"),
@@ -741,7 +763,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-tiling-gap",
             "shell_tiling_gap",
-            Look,
+            Tiling,
             dock,
             L::MoveHorizontal,
             t!("Döşeme pencere boşluğu"),
@@ -751,7 +773,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-tiling-active-border",
             "shell_tiling_active_border",
-            Look,
+            Tiling,
             dock,
             L::Square,
             t!("Döşemede etkin pencere vurgu kenarlığı"),
@@ -761,7 +783,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-tiling-shift-drag",
             "shell_tiling_shift_drag",
-            Look,
+            Tiling,
             dock,
             L::Layers,
             t!("Shift ile sürüklerken bırakma bölgelerini göster"),
@@ -771,7 +793,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-replace-windows-snap-layouts",
             "shell_replace_windows_snap_layouts",
-            Look,
+            Tiling,
             dock,
             L::LayoutGrid,
             t!("Windows 11 yerleştirme açılır penceresini değiştir"),
@@ -781,7 +803,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-snap-assist",
             "shell_snap_assist",
-            Look,
+            Tiling,
             dock,
             L::AppWindow,
             t!("Tutturma Yardımcısı (Snap Assist)"),
@@ -791,7 +813,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-tiling-vim-keys",
             "shell_tiling_vim_keys",
-            Look,
+            Tiling,
             dock,
             L::Keyboard,
             t!("Döşemede H/J/K/L kısayollarını da kullan"),
@@ -801,7 +823,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "dock-tiling-pill",
             "dock_tiling_pill",
-            Look,
+            Tiling,
             dock,
             L::LayoutGrid,
             t!("Dock'ta döşeme kipi rozeti"),
@@ -811,18 +833,47 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-tiling-exclude",
             "shell_tiling_exclude",
-            Look,
+            Tiling,
             dock,
             L::ShieldAlert,
             t!("Döşeme dışında kalan uygulamalar"),
             None,
             Control::Apps(|s| &s.shell_tiling_exclude, |s, v| s.shell_tiling_exclude = v),
         ),
+        // ---- Window borders
+        e(
+            "shell-invisible-borders",
+            "shell_invisible_borders",
+            Tiling,
+            dock,
+            L::Square,
+            t!("Görünmez pencere kenarlıkları"),
+            Some(t!("Uygulama pencerelerindeki 1 piksellik DWM kenarlık çizgisini gizler, Windows 11 yuvarlatılmış köşelerini korur. Kapalıyken pencereler Windows'un varsayılan kenarlıklarına döner.")),
+            Control::Switch(|s| s.shell_invisible_borders, |s, v| s.shell_invisible_borders = v),
+        ),
+        e(
+            "shell-invisible-borders-exclude",
+            "shell_invisible_borders_exclude",
+            Tiling,
+            dock,
+            L::ShieldAlert,
+            t!("Görünmez kenarlık dışında kalan uygulamalar"),
+            None,
+            Control::Apps(|s| &s.shell_invisible_borders_exclude, |s, v| s.shell_invisible_borders_exclude = v),
+        ),
+    ]
+}
+
+/// The rows of the Window animations page: pure-Rust GPU window effects.
+fn animations_rows() -> Vec<Entry> {
+    use Section::*;
+    let dock = Needs::DockOn;
+    vec![
         // ---- Pure-Rust GPU Window Animations Engine (Drop 5B)
         e(
             "shell-win-anim-enabled",
             "shell_win_anim_enabled",
-            Look,
+            Animations,
             dock,
             L::Sparkles,
             t!("GPU pencere animasyonları"),
@@ -832,7 +883,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-win-anim-minimize",
             "shell_win_anim_minimize",
-            Look,
+            Animations,
             dock,
             L::Minimize2,
             t!("Küçültme ve geri yükleme efekti"),
@@ -842,7 +893,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-win-anim-open-close",
             "shell_win_anim_open_close",
-            Look,
+            Animations,
             dock,
             L::WandSparkles,
             t!("Açma ve kapatma efekti"),
@@ -852,7 +903,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-win-anim-workspace",
             "shell_win_anim_workspace",
-            Look,
+            Animations,
             dock,
             L::Layers,
             t!("Masaüstü geçiş efekti"),
@@ -862,7 +913,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-win-anim-speed",
             "shell_win_anim_speed",
-            Look,
+            Animations,
             dock,
             L::Gauge,
             t!("Pencere animasyonu hızı"),
@@ -872,7 +923,7 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-win-anim-hide-to-tray",
             "shell_win_anim_hide_to_tray",
-            Look,
+            Animations,
             Needs::WinAnimOpenClose,
             L::EyeOff,
             t!("Tepsiye gizlenirken de oynat"),
@@ -882,12 +933,109 @@ fn look_rows() -> Vec<Entry> {
         e(
             "shell-win-anim-pause-fullscreen",
             "shell_win_anim_pause_fullscreen",
-            Look,
+            Animations,
             dock,
             L::Monitor,
             t!("Tam ekran oyunlarda animasyonları duraklat"),
             Some(t!("Tam ekran bir oyun veya uygulama açıkken sıfır gecikme için pencere animasyonlarını kendiliğinden duraklatır.")),
             Control::Switch(|s| s.shell_win_anim_pause_fullscreen, |s, v| s.shell_win_anim_pause_fullscreen = v),
+        ),
+    ]
+}
+
+/// The rows of the System dialogs and hubs page (`windows/hubs`): native HyperGlass Windows Settings Hub,
+/// System Admin Suite, Control Panel routing, Power, Open With, Drive tools, and About Windows (`winver`).
+fn system_hubs_rows() -> Vec<Entry> {
+    use Section::*;
+    let dock = Needs::DockOn;
+    vec![
+        e(
+            "shell-own-sys-settings",
+            "shell_own_sys_settings",
+            SystemHubs,
+            dock,
+            L::Settings,
+            t!("HyperGlass Windows Ayarlar Merkezi (Win+I)"),
+            Some(t!("Win+I, Başlat düğmesi, Win+X ve Denetim Merkezi bağlantılarında Microsoft yerine yerel HyperGlass Windows Ayarlar Merkezi'ni açar.")),
+            Control::Switch(|s| s.shell_own_sys_settings, |s, v| s.shell_own_sys_settings = v),
+        ),
+        e(
+            "shell-own-sys-admin",
+            "shell_own_sys_admin",
+            SystemHubs,
+            dock,
+            L::Server,
+            t!("HyperGlass Sistem Yönetimi (Hizmetler, Diskler, Aygıtlar, Olaylar)"),
+            Some(t!("Win+X ve Çalıştır içinde services.msc, devmgmt.msc, diskmgmt.msc, taskschd.msc ve eventvwr.msc yerine yerel HyperGlass Sistem Yönetimi penceresini açar.")),
+            Control::Switch(|s| s.shell_own_sys_admin, |s, v| s.shell_own_sys_admin = v),
+        ),
+        e(
+            "shell-cpl-mode",
+            "shell_cpl_mode",
+            SystemHubs,
+            dock,
+            L::SlidersHorizontal,
+            t!("Kabuk ve Denetim Masası bağlantıları"),
+            Some(t!("Explorer olmadan shell:::{CLSID} kısayolları ve Win+X menüsü açılırken modern Windows Ayarları sayfalarının mı yoksa klasik Denetim Masası (.cpl) pencerelerinin mi tercih edileceğini seçin.")),
+            Control::Pick(shell_cpl_mode_of, set_shell_cpl_mode, shell_cpl_choices),
+        ),
+        e(
+            "shell-own-power-dialog",
+            "shell_own_power_dialog",
+            SystemHubs,
+            dock,
+            L::Power,
+            t!("Masaüstü Alt+F4 için HyperGlass güç penceresi"),
+            Some(t!("Masaüstünde Alt+F4'e basıldığında Windows'un eski kapatma kutusu yerine son seçimi hatırlayan HyperGlass güç kartını açar.")),
+            Control::Switch(|s| s.shell_own_power_dialog, |s, v| s.shell_own_power_dialog = v),
+        ),
+        e(
+            "shell-own-open-with",
+            "shell_own_open_with",
+            SystemHubs,
+            dock,
+            L::AppWindow,
+            t!("HyperGlass Birlikte Aç penceresi"),
+            Some(t!("Dosya menülerinde ve masaüstünde Birlikte aç seçildiğinde Windows'un eski penceresi yerine aranabilir HyperGlass uygulama seçicisini açar.")),
+            Control::Switch(|s| s.shell_own_open_with, |s, v| s.shell_own_open_with = v),
+        ),
+        e(
+            "shell-own-drive-dialogs",
+            "shell_own_drive_dialogs",
+            SystemHubs,
+            dock,
+            L::HardDrive,
+            t!("HyperGlass sürücü biçimlendirme ve ağ sürücüsü pencereleri"),
+            Some(t!("Sürücü sağ tık menüsünde Biçimlendir ve Ağ sürücüsüne bağlan işlemleri için rustyfiles'ın kendi HyperGlass pencerelerini kullanır.")),
+            Control::Switch(|s| s.shell_own_drive_dialogs, |s, v| s.shell_own_drive_dialogs = v),
+        ),
+        e(
+            "shell-own-winver",
+            "shell_own_winver",
+            SystemHubs,
+            dock,
+            L::Monitor,
+            t!("Win+R içinde HyperGlass Windows Hakkında (winver)"),
+            Some(t!("Çalıştır penceresine winver yazıldığında donanım ve sürüm özeti sunan HyperGlass Windows Hakkında kartını açar.")),
+            Control::Switch(|s| s.shell_own_winver, |s, v| s.shell_own_winver = v),
+        ),
+    ]
+}
+
+/// The rows of shell memory & performance (`system/performance`).
+fn shell_perf_rows() -> Vec<Entry> {
+    use Section::*;
+    let dock = Needs::DockOn;
+    vec![
+        e(
+            "shell-idle-memory-trim",
+            "shell_idle_memory_trim",
+            ShellPerf,
+            dock,
+            L::Activity,
+            t!("Boştayken kabuk belleğini otomatik temizle"),
+            Some(t!("Her 5 dakikada bir eski pencere animasyon önbelleğini temizler ve kullanılmayan RAM sayfalarını Windows'a iade eder.")),
+            Control::Switch(|s| s.shell_idle_memory_trim, |s, v| s.shell_idle_memory_trim = v),
         ),
     ]
 }
@@ -1173,6 +1321,26 @@ fn apps_rows() -> Vec<Entry> {
             t!("Win+Boşluk klavye dilini HyperIsland'da göster"),
             Some(t!("Win+Boşluk ile klavye dili değiştirildiğinde yeni dili HyperIsland kapsülünde de gösterir.")),
             Control::Switch(|s| s.dock_hyperisland_kbd_layout, |s, v| s.dock_hyperisland_kbd_layout = v),
+        ),
+        e(
+            "shell-hw-osd-mode",
+            "shell_hw_osd_mode",
+            Apps,
+            dock,
+            L::Volume2,
+            t!("Ses, parlaklık ve medya tuşları göstergesi"),
+            Some(t!("Klavye ses, parlaklık ve medya tuşlarına basıldığında ekranda gösterilecek HyperGlass hap göstergesinin konumunu veya davranışını seçin.")),
+            Control::Pick(hw_osd_mode_of, set_hw_osd_mode, hw_osd_mode_choices),
+        ),
+        e(
+            "shell-own-kbd-osd",
+            "shell_own_kbd_osd",
+            Apps,
+            dock,
+            L::Keyboard,
+            t!("Win+Boşluk HyperGlass klavye düzeni göstergesi"),
+            Some(t!("Kabuk modunda Win+Boşluk ile klavye düzeni değiştirirken yüklü tüm dilleri ve düzenleri gösteren HyperGlass panelini açar. Kapalıyken düzen sessizce değişir.")),
+            Control::Switch(|s| s.shell_own_kbd_osd, |s, v| s.shell_own_kbd_osd = v),
         ),
         e(
             "dock-hover-previews",
@@ -1675,116 +1843,6 @@ fn tray_rows() -> Vec<Entry> {
             Control::Switch(|s| s.dock_show_desktop, |s, v| s.dock_show_desktop = v),
         ),
         e(
-            "shell-own-kbd-osd",
-            "shell_own_kbd_osd",
-            Tray,
-            dock,
-            L::Keyboard,
-            t!("Win+Boşluk HyperGlass klavye düzeni göstergesi"),
-            Some(t!("Kabuk modunda Win+Boşluk ile klavye düzeni değiştirirken yüklü tüm dilleri ve düzenleri gösteren HyperGlass panelini açar. Kapalıyken düzen sessizce değişir.")),
-            Control::Switch(|s| s.shell_own_kbd_osd, |s, v| s.shell_own_kbd_osd = v),
-        ),
-        e(
-            "shell-cpl-mode",
-            "shell_cpl_mode",
-            Tray,
-            dock,
-            L::SlidersHorizontal,
-            t!("Kabuk ve Denetim Masası bağlantıları"),
-            Some(t!("Explorer olmadan shell:::{CLSID} kısayolları ve Win+X menüsü açılırken modern Windows Ayarları sayfalarının mı yoksa klasik Denetim Masası (.cpl) pencerelerinin mi tercih edileceğini seçin.")),
-            Control::Pick(shell_cpl_mode_of, set_shell_cpl_mode, shell_cpl_choices),
-        ),
-        e(
-            "shell-win10-acrylic",
-            "shell_win10_acrylic",
-            Tray,
-            dock,
-            L::Layers,
-            t!("Windows 10 Acrylic arka plan yedeği"),
-            Some(t!("Windows 10 ve Windows 11 21H2 üzerinde sistem malzemesi olmadığında açılır pencerelerde SetWindowCompositionAttribute ile buzlu Acrylic arka plan kullanır.")),
-            Control::Switch(|s| s.shell_win10_acrylic, |s, v| s.shell_win10_acrylic = v),
-        ),
-        e(
-            "shell-idle-memory-trim",
-            "shell_idle_memory_trim",
-            Tray,
-            dock,
-            L::Activity,
-            t!("Boştayken kabuk belleğini otomatik temizle"),
-            Some(t!("Her 5 dakikada bir eski pencere animasyon önbelleğini temizler ve kullanılmayan RAM sayfalarını Windows'a iade eder.")),
-            Control::Switch(|s| s.shell_idle_memory_trim, |s, v| s.shell_idle_memory_trim = v),
-        ),
-        e(
-            "shell-hw-osd-mode",
-            "shell_hw_osd_mode",
-            Tray,
-            dock,
-            L::Volume2,
-            t!("Ses, parlaklık ve medya tuşları göstergesi"),
-            Some(t!("Klavye ses, parlaklık ve medya tuşlarına basıldığında ekranda gösterilecek HyperGlass hap göstergesinin konumunu veya davranışını seçin.")),
-            Control::Pick(hw_osd_mode_of, set_hw_osd_mode, hw_osd_mode_choices),
-        ),
-        e(
-            "shell-own-power-dialog",
-            "shell_own_power_dialog",
-            Tray,
-            dock,
-            L::Power,
-            t!("Masaüstü Alt+F4 için HyperGlass güç penceresi"),
-            Some(t!("Masaüstünde Alt+F4'e basıldığında Windows'un eski kapatma kutusu yerine son seçimi hatırlayan HyperGlass güç kartını açar.")),
-            Control::Switch(|s| s.shell_own_power_dialog, |s, v| s.shell_own_power_dialog = v),
-        ),
-        e(
-            "shell-own-open-with",
-            "shell_own_open_with",
-            Tray,
-            dock,
-            L::AppWindow,
-            t!("HyperGlass Birlikte Aç penceresi"),
-            Some(t!("Dosya menülerinde ve masaüstünde Birlikte aç seçildiğinde Windows'un eski penceresi yerine aranabilir HyperGlass uygulama seçicisini açar.")),
-            Control::Switch(|s| s.shell_own_open_with, |s, v| s.shell_own_open_with = v),
-        ),
-        e(
-            "shell-own-drive-dialogs",
-            "shell_own_drive_dialogs",
-            Tray,
-            dock,
-            L::HardDrive,
-            t!("HyperGlass sürücü biçimlendirme ve ağ sürücüsü pencereleri"),
-            Some(t!("Sürücü sağ tık menüsünde Biçimlendir ve Ağ sürücüsüne bağlan işlemleri için rustyfiles'ın kendi HyperGlass pencerelerini kullanır.")),
-            Control::Switch(|s| s.shell_own_drive_dialogs, |s, v| s.shell_own_drive_dialogs = v),
-        ),
-        e(
-            "shell-own-winver",
-            "shell_own_winver",
-            Tray,
-            dock,
-            L::Monitor,
-            t!("Win+R içinde HyperGlass Windows Hakkında (winver)"),
-            Some(t!("Çalıştır penceresine winver yazıldığında donanım ve sürüm özeti sunan HyperGlass Windows Hakkında kartını açar.")),
-            Control::Switch(|s| s.shell_own_winver, |s, v| s.shell_own_winver = v),
-        ),
-        e(
-            "shell-own-sys-settings",
-            "shell_own_sys_settings",
-            Tray,
-            dock,
-            L::Settings,
-            t!("HyperGlass Windows Ayarlar Merkezi (Win+I)"),
-            Some(t!("Win+I, Başlat düğmesi, Win+X ve Denetim Merkezi bağlantılarında Microsoft yerine yerel HyperGlass Windows Ayarlar Merkezi'ni açar.")),
-            Control::Switch(|s| s.shell_own_sys_settings, |s, v| s.shell_own_sys_settings = v),
-        ),
-        e(
-            "shell-own-sys-admin",
-            "shell_own_sys_admin",
-            Tray,
-            dock,
-            L::Server,
-            t!("HyperGlass Sistem Yönetimi (Hizmetler, Diskler, Aygıtlar, Olaylar)"),
-            Some(t!("Win+X ve Çalıştır içinde services.msc, devmgmt.msc, diskmgmt.msc, taskschd.msc ve eventvwr.msc yerine yerel HyperGlass Sistem Yönetimi penceresini açar.")),
-            Control::Switch(|s| s.shell_own_sys_admin, |s, v| s.shell_own_sys_admin = v),
-        ),
-        e(
             "dock-language-hint",
             "dock_language_hint",
             Tray,
@@ -1981,6 +2039,16 @@ fn glass_rows() -> Vec<Entry> {
             Some(t!("Dock cam yerine düz zeminle çizilir; simgeler büyümez ve üzerlerine gelindiğinde köşeli bir vurgu gösterilir. Animasyonlar ve ekran kartının yükü azalır.")),
             Control::Switch(|s| s.dock_performance, |s, v| s.dock_performance = v),
         ),
+        e(
+            "shell-win10-acrylic",
+            "shell_win10_acrylic",
+            Glass,
+            dock,
+            L::Layers,
+            t!("Windows 10 Acrylic arka plan yedeği"),
+            Some(t!("Windows 10 ve Windows 11 21H2 üzerinde sistem malzemesi olmadığında açılır pencerelerde SetWindowCompositionAttribute ile buzlu Acrylic arka plan kullanır.")),
+            Control::Switch(|s| s.shell_win10_acrylic, |s, v| s.shell_win10_acrylic = v),
+        ),
     ]
 }
 
@@ -2055,9 +2123,20 @@ pub(crate) fn group_heading(field: &str) -> Option<&'static str> {
         "dock_thin_when_maximized" => t!("Büyütülmüş pencerede"),
         // the apps page
         "dock_hyperisland" => t!("HyperIsland"),
+        "shell_hw_osd_mode" => t!("Ekran göstergeleri (OSD)"),
         "dock_hover_previews" => t!("Önizlemeler"),
         "dock_app_menu" => t!("Uygulamalar ve simgeler"),
         "dock_scroll_volume" => t!("Simge üzerinde tekerlek"),
+        // Alt+Tab & virtual desktops
+        "shell_own_switcher" => t!("Pencere değiştirici (Alt+Tab)"),
+        "dock_switcher_alt_tab_location" => t!("Çoklu ekran kuralları"),
+        "shell_virtual_desktops" => t!("Sanal masaüstleri"),
+        // Window tiling & borders
+        "shell_tiling_enabled" => t!("Pencere döşeme ve yerleştirme"),
+        "shell_invisible_borders" => t!("Pencere kenarlıkları"),
+        // System dialogs & hubs
+        "shell_own_sys_settings" => t!("Merkezler ve yönetim araçları"),
+        "shell_own_power_dialog" => t!("Sistem pencereleri"),
         // the tray page
         "shell_tray_host" => t!("Tepsi"),
         "dock_own_control_centre" => t!("Denetim merkezi ve ses"),
@@ -3420,6 +3499,10 @@ mod tests {
             Section::Start => Page::DockStart,
             Section::Apps => Page::DockApps,
             Section::AltTab => Page::DockAltTab,
+            Section::Tiling => Page::WindowTiling,
+            Section::Animations => Page::WindowAnimations,
+            Section::SystemHubs => Page::WindowsSystemHubs,
+            Section::ShellPerf => Page::Performance,
             Section::HyperTask => Page::AddonHyperTask,
             Section::Keys => Page::ShortcutsGlobal,
             Section::Tray => Page::DockTray,
@@ -3462,14 +3545,18 @@ mod tests {
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
-        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low", "shell_invisible_borders", "shell_invisible_borders_exclude", "shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_replace_windows_snap_layouts", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_win_anim_enabled", "shell_win_anim_minimize", "shell_win_anim_open_close", "shell_win_anim_workspace", "shell_win_anim_speed", "shell_win_anim_hide_to_tray", "shell_win_anim_pause_fullscreen"]);
-        assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance"]);
+        assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
+        assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance", "shell_win10_acrylic"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_colors"]);
-        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hyperisland_position", "dock_hyperisland_kbd_layout", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
+        assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hyperisland_position", "dock_hyperisland_kbd_layout", "shell_hw_osd_mode", "shell_own_kbd_osd", "dock_hover_previews", "dock_preview_size", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave", "dock_switcher_alt_tab_location", "dock_switcher_alt_tab_windows", "dock_switcher_win_alt_tab_location", "dock_switcher_win_alt_tab_windows", "shell_virtual_desktops", "dock_vdesktop_pill"]);
+        assert_eq!(ids(Section::Tiling), ["shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_replace_windows_snap_layouts", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_invisible_borders", "shell_invisible_borders_exclude"]);
+        assert_eq!(ids(Section::Animations), ["shell_win_anim_enabled", "shell_win_anim_minimize", "shell_win_anim_open_close", "shell_win_anim_workspace", "shell_win_anim_speed", "shell_win_anim_hide_to_tray", "shell_win_anim_pause_fullscreen"]);
+        assert_eq!(ids(Section::SystemHubs), ["shell_own_sys_settings", "shell_own_sys_admin", "shell_cpl_mode", "shell_own_power_dialog", "shell_own_open_with", "shell_own_drive_dialogs", "shell_own_winver"]);
+        assert_eq!(ids(Section::ShellPerf), ["shell_idle_memory_trim"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
-        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "shell_own_kbd_osd", "shell_cpl_mode", "shell_win10_acrylic", "shell_idle_memory_trim", "shell_hw_osd_mode", "shell_own_power_dialog", "shell_own_open_with", "shell_own_drive_dialogs", "shell_own_winver", "shell_own_sys_settings", "shell_own_sys_admin", "dock_language_hint"]);
+        assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "dock_language_hint"]);
     }
 
     /// "Reset to defaults" on a page puts back the settings one sees there: a row that moves to another page takes its reset along.
@@ -3481,17 +3568,17 @@ mod tests {
         }
     }
 
-    /// Every group heading stands over a setting of the page, each of the four long pages has its groups, and no heading is used twice.
+    /// Every group heading stands over a setting of the page, each of the long pages has its groups, and no heading is used twice.
     #[test]
     fn the_group_headings_start_groups_of_the_page() {
         let all = entries();
         let headed: Vec<&Entry> = all.iter().filter(|e| group_heading(e.field).is_some()).collect();
-        assert_eq!(headed.len(), 15, "a heading for a field that is not on the page is never drawn");
+        assert_eq!(headed.len(), 23, "a heading for a field that is not on the page is never drawn");
         let mut titles: Vec<&str> = headed.iter().filter_map(|e| group_heading(e.field)).collect();
         titles.sort();
         titles.dedup();
         assert_eq!(titles.len(), headed.len(), "two groups with one heading");
-        for sec in [Section::Look, Section::Apps, Section::Tray] {
+        for sec in [Section::Look, Section::Apps, Section::AltTab, Section::Tiling, Section::SystemHubs, Section::Tray] {
             let rows = &grouped(&all).into_iter().find(|(s, _)| *s == sec).unwrap().1;
             assert!(group_heading(rows[0].field).is_some(), "{sec:?} starts with rows that belong to no group");
         }

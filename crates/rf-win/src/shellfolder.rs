@@ -515,7 +515,10 @@ pub fn devices() -> Vec<ShellChild> {
     let mut out = Vec::new();
     if let Ok(pc) = bind(THIS_PC) {
         let _ = enumerate(&pc, 32, &|| false, &mut |b| {
-            out.extend(b.into_iter().filter(|c| c.fs_path.is_none() && c.is_folder));
+            out.extend(
+                b.into_iter()
+                    .filter(|c| c.fs_path.is_none() && c.is_folder && !crate::mtp::is_mass_storage_wpd(&c.parsing)),
+            );
         });
         out.retain(|c| !is_applet(&c.parsing));
     }
