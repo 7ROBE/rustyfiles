@@ -508,6 +508,40 @@ pub(super) fn inline_utility_items(query: &str) -> Vec<Item> {
             score: 0,
         }];
     }
+    // Typing bare `timer`, `countdown`, or `zamanlayici` suggests ready-to-click HyperIsland presets.
+    let q_low = query.trim().to_ascii_lowercase();
+    if matches!(q_low.as_str(), "timer" | "countdown" | "zamanlayıcı" | "zamanlayici") {
+        return vec![
+            Item {
+                title: "Timer · 5m".into(),
+                detail: t!("HyperIsland zamanlayıcısını başlat").to_string(),
+                target: Target::Timer { secs: 5 * 60, label: "Timer".into() },
+                section: Section::Calc,
+                score: 0,
+            },
+            Item {
+                title: "Timer · 10m".into(),
+                detail: t!("HyperIsland zamanlayıcısını başlat").to_string(),
+                target: Target::Timer { secs: 10 * 60, label: "Timer".into() },
+                section: Section::Calc,
+                score: 0,
+            },
+            Item {
+                title: "Pomodoro · 25m".into(),
+                detail: t!("HyperIsland zamanlayıcısını başlat").to_string(),
+                target: Target::Timer { secs: 25 * 60, label: "Pomodoro".into() },
+                section: Section::Calc,
+                score: 0,
+            },
+            Item {
+                title: t!("Zamanlayıcıyı durdur").to_string(),
+                detail: t!("HyperIsland zamanlayıcısını durdur").to_string(),
+                target: Target::Timer { secs: 0, label: String::new() },
+                section: Section::Calc,
+                score: 0,
+            },
+        ];
+    }
 
     if let Some(scmd) = cmdpal::parse_snippet_command(query) {
         match scmd {

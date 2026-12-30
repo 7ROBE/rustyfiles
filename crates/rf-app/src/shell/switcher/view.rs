@@ -614,7 +614,12 @@ impl SwitcherView {
         self.thumbs = None;
         let cards: Vec<(isize, bool, rf_win::dock::Rect)> =
             self.session.items().iter().enumerate().map(|(i, it)| (it.hwnd, it.no_live_picture(), self.layout.picture(i))).collect();
-        let mut set = ThumbSet::new(Dwm, self.hwnd);
+        // Shift DWM thumbnail destination rects by the window's client-area inset inside its outer
+        // Win32 frame (`client_origin_in_window`): DWM positions thumbnails relative to the window's
+        // outer rect while GPUI draws in client coordinates, so without this offset every live
+        // preview sat shifted ~8 px left/up out of its card box.
+        let origin = geo::client_origin_in_window(self.hwnd);
+        let mut set = ThumbSet::new(Dwm, self.hwnd).with_origin(origin);
         self.pictures = set.show(&cards).into_iter().map(Some).collect();
         self.thumbs = Some(set);
     }
@@ -1491,16 +1496,44 @@ impl Render for SwitcherView {
             let label = self.layout.label(i);
             let is_selected = selected == Some(i);
             let icon = self.icons.get(&item.icon_key(self.icon_px)).cloned();
-            let live = matches!(self.pictures.get(i), Some(Some(Picture::Live(_))));
+            let live_rect = match self.pictures.get(i) {
+                Some(Some(Picture::Live(r))) => Some(*r),
+                _ => None,
+            };
+            let live = live_rect.is_some();
+            // In Mission Control, shrink each card frame tightly around its actual DWM live
+            // thumbnail rectangle (keeping the header bar right above the preview) so every card
+            // hugs its real window aspect ratio with zero empty side/bottom gaps.
+            let (card_rect, pic_rect, label_rect) = if mc
+                && let Some(lr) = live_rect
+            {
+                let inset_px = (pic.left - card.left).max(6);
+                let header_h = (pic.top - card.top).max(inset_px);
+                let tight_card = rf_win::dock::Rect::new(
+                    lr.left - inset_px,
+                    lr.top - header_h,
+                    lr.right + inset_px,
+                    lr.bottom + inset_px,
+                );
+                let tight_label = rf_win::dock::Rect::new(
+                    tight_card.left + inset_px,
+                    tight_card.top + inset_px,
+                    tight_card.right - inset_px,
+                    tight_card.top + inset_px + label.height(),
+                );
+                (tight_card, lr, tight_label)
+            } else {
+                (card, pic, label)
+            };
             let icon_side = self.layout.small_icon();
             let big = self.layout.large_icon();
             let title: SharedString = if item.title.trim().is_empty() { t!("(adsız)").into() } else { item.title.clone().into() };
             let picture_box = div()
                 .absolute()
-                .left(lg(pic.left - card.left))
-                .top(lg(pic.top - card.top))
-                .w(lg(pic.width()))
-                .h(lg(pic.height()))
+                .left(lg(pic_rect.left - card_rect.left))
+                .top(lg(pic_rect.top - card_rect.top))
+                .w(lg(pic_rect.width()))
+                .h(lg(pic_rect.height()))
                 .rounded(px(6.))
                 .bg(letterbox)
                 .flex()
@@ -1511,10 +1544,10 @@ impl Render for SwitcherView {
             let is_pinned_all = self.show_desktop_strip && rf_win::vdesktop::is_pinned(item.hwnd);
             let row = div()
                 .absolute()
-                .left(lg(label.left - card.left))
-                .top(lg(label.top - card.top))
-                .w(lg(label.width()))
-                .h(lg(label.height()))
+                .left(lg(label_rect.left - card_rect.left))
+                .top(lg(label_rect.top - card_rect.top))
+                .w(lg(label_rect.width()))
+                .h(lg(label_rect.height()))
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -1571,10 +1604,10 @@ impl Render for SwitcherView {
                 div()
                     .id(("switcher-card", i))
                     .absolute()
-                    .left(lg(card.left))
-                    .top(lg(card.top))
-                    .w(lg(card.width()))
-                    .h(lg(card.height()))
+                    .left(lg(card_rect.left))
+                    .top(lg(card_rect.top))
+                    .w(lg(card_rect.width()))
+                    .h(lg(card_rect.height()))
                     .rounded(px(CARD_RADIUS))
                     .bg(card_bg)
                     .when(mc, |d| d.border_1().border_color(card_border))

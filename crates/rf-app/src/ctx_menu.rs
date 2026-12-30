@@ -803,14 +803,17 @@ impl FolderView {
                 v.push(row);
             }
         }
+        // Interactive HyperGlass File Locksmith ("Who's using this?"): always available on right-click
+        // for local files & folders without requiring Shift+right-click.
+        if !in_archive && !items.is_empty() && !rf_win::ftp::is_ftp(dir) {
+            let held = items.to_vec();
+            v.push(Item::action(t!("Dosya Kilidi Açıcı"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
+        }
         // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the full menus are long).
         let full = shift_down() || cx.global::<crate::settings::Settings>().menu_show_all;
         if full && !in_archive {
             v.push(Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Alt+D", cx)));
-            // which programs hold these open (the reason a delete or a move says another program uses a file)
-            let held = items.to_vec();
-            v.push(Item::action(t!("Kullanan programlar"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
             // past the Recycle Bin, as Shift+Delete (issue 458: it was only the shortcut)
             v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint(crate::keymap_editor::menu_keys("Shift+Del", cx)).enabled(!crate::status_center::has_root(items)));
         }
