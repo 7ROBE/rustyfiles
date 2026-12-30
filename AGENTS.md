@@ -1,5 +1,10 @@
 # For AI coding agents working on rustyfiles
 
+## Fork rules (7ROBE/rustyfiles — strict, overrides upstream rules below)
+
+- **English only:** Write all new UI strings directly in plain English. Do not add Turkish keys, `t!("...")` wrappers, or `crates/rf-app/src/i18n_en.rs` entries for new text.
+- **No comments in code:** Do not write inline comments, doc comments (`//`, `///`, `//!`), or explanatory prose inside source files. Code is only reviewed by AI models, not humans — keep files compact for maximum token efficiency.
+
 Short rules for a tool that writes code here (and for the person driving it). The human version is
 [CONTRIBUTING.md](CONTRIBUTING.md); where the two differ, this file is the stricter one.
 

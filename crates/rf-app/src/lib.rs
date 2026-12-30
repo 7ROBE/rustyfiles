@@ -1914,6 +1914,9 @@ pub fn main() {
     let open_with_arg = (std::env::args().nth(1).as_deref() == Some(open_with_dialog::LAUNCH_ARG))
         .then(|| std::env::args().nth(2).map(PathBuf::from))
         .flatten();
+    let locksmith_arg = (std::env::args().nth(1).as_deref() == Some(locksmith::LAUNCH_ARG))
+        .then(|| std::env::args().nth(2))
+        .flatten();
     let format_drive_arg = std::env::args()
         .nth(1)
         .and_then(|a| a.strip_prefix(drive_dialogs::FORMAT_ARG_PREFIX).and_then(|s| s.chars().next()));
@@ -1922,7 +1925,7 @@ pub fn main() {
     let env_vars_arg = std::env::args().nth(1).as_deref() == Some(sys_dialogs::ENV_VARS_ARG);
     let sys_settings_arg = sys_settings_hub::parse_launch_arg(std::env::args().nth(1).as_deref());
     let sys_admin_arg = sys_admin_suite::parse_launch_arg_target(std::env::args().nth(1).as_deref());
-    let m8_standalone = power_dialog_arg || open_with_arg.is_some() || format_drive_arg.is_some() || map_drive_arg || winver_arg || env_vars_arg || sys_settings_arg.is_some() || sys_admin_arg.is_some();
+    let m8_standalone = power_dialog_arg || open_with_arg.is_some() || locksmith_arg.is_some() || format_drive_arg.is_some() || map_drive_arg || winver_arg || env_vars_arg || sys_settings_arg.is_some() || sys_admin_arg.is_some();
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
     let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
@@ -2252,7 +2255,7 @@ pub fn main() {
         _ => String::new(),
     };
     // RUSTYFILES_MULTI_INSTANCE=1 skips forwarding (automated tests run several copies).
-    let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || bar_preview || dock || snip_only;
+    let multi = std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() || bar_preview || dock || snip_only || locksmith_arg.is_some();
     // the dock is a single instance of its own group: a second `--dock` greets the first and ends; the guard lives to the end
     let dock_instance = if dock {
         match dock::acquire() {
@@ -2524,6 +2527,16 @@ pub fn main() {
             None if open_with_arg.is_some() => {
                 if let Some(p) = open_with_arg.clone() {
                     open_with_dialog::open(p, cx);
+                }
+            }
+            None if locksmith_arg.is_some() => {
+                if let Some(arg) = locksmith_arg.clone() {
+                    let paths = locksmith::read_paths_from_arg(&arg);
+                    if paths.is_empty() {
+                        cx.quit();
+                    } else {
+                        locksmith::open(paths, cx);
+                    }
                 }
             }
             None if format_drive_arg.is_some() => {

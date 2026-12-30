@@ -803,11 +803,9 @@ impl FolderView {
                 v.push(row);
             }
         }
-        // Interactive HyperGlass File Locksmith ("Who's using this?"): always available on right-click
-        // for local files & folders without requiring Shift+right-click.
         if !in_archive && !items.is_empty() && !rf_win::ftp::is_ftp(dir) {
             let held = items.to_vec();
-            v.push(Item::action(t!("Dosya Kilidi Açıcı"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
+            v.push(Item::action("Unlock with File Locksmith", icon(L::LockOpen), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
         }
         // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
         // with Settings › General › "Always show every command" (the full menus are long).

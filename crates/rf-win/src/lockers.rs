@@ -538,9 +538,264 @@ pub fn running(pid: u32) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessOwnerKind {
+    CurrentUser,
+    OtherUser,
+    System,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcessMeta {
+    pub pid: u32,
+    pub exe: Option<PathBuf>,
+    pub user: String,
+    pub user_sid: String,
+    pub owner_kind: Option<ProcessOwnerKind>,
+}
+
+pub fn is_system_sid(sid: &str) -> bool {
+    let s = sid.trim();
+    s.eq_ignore_ascii_case("S-1-5-18")
+        || s.eq_ignore_ascii_case("S-1-5-19")
+        || s.eq_ignore_ascii_case("S-1-5-20")
+        || s.to_ascii_uppercase().starts_with("S-1-5-80-")
+}
+
+pub fn classify_owner(owner_sid: &str, current_user_sid: Option<&str>) -> ProcessOwnerKind {
+    let sid = owner_sid.trim();
+    if sid.is_empty() {
+        return ProcessOwnerKind::Unknown;
+    }
+    if is_system_sid(sid) {
+        return ProcessOwnerKind::System;
+    }
+    let Some(cur) = current_user_sid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ProcessOwnerKind::Unknown;
+    };
+    if sid.eq_ignore_ascii_case(cur) {
+        ProcessOwnerKind::CurrentUser
+    } else {
+        ProcessOwnerKind::OtherUser
+    }
+}
+
+pub fn is_process_elevated() -> bool {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut e as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        ok.is_ok() && e.TokenIsElevated != 0
+    }
+}
+
+fn process_user_and_sid(pid: u32) -> (String, String) {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (String::new(), String::new());
+        };
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(h, TOKEN_QUERY, &mut token).is_ok();
+        let _ = CloseHandle(h);
+        if !opened {
+            return (String::new(), String::new());
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return (String::new(), String::new());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), needed, &mut needed).is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return (String::new(), String::new());
+        }
+        let user_ptr = buf.as_ptr().cast::<TOKEN_USER>();
+        let sid = (*user_ptr).User.Sid;
+        let mut sid_w = PWSTR::null();
+        let sid_str = if ConvertSidToStringSidW(sid, &mut sid_w).is_ok() && !sid_w.0.is_null() {
+            let mut len = 0usize;
+            while *sid_w.0.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(sid_w.0, len));
+            let _ = LocalFree(Some(HLOCAL(sid_w.0.cast())));
+            s
+        } else {
+            String::new()
+        };
+        let mut name_buf = [0u16; 256];
+        let mut dom_buf = [0u16; 256];
+        let mut nl = name_buf.len() as u32;
+        let mut dl = dom_buf.len() as u32;
+        let mut kind = SID_NAME_USE(0);
+        let user_str = if LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR(name_buf.as_mut_ptr())),
+            &mut nl,
+            Some(PWSTR(dom_buf.as_mut_ptr())),
+            &mut dl,
+            &mut kind,
+        )
+        .is_ok()
+        {
+            let name = String::from_utf16_lossy(&name_buf[..nl as usize]);
+            let dom = String::from_utf16_lossy(&dom_buf[..dl as usize]);
+            if dom.is_empty() { name } else { format!("{dom}\\{name}") }
+        } else {
+            sid_str.clone()
+        };
+        (user_str, sid_str)
+    }
+}
+
+pub fn process_meta(pid: u32) -> ProcessMeta {
+    let exe = crate::tasklist::exe_of(pid);
+    let (user, user_sid) = process_user_and_sid(pid);
+    let current_sid = crate::dock::startuser::current_sid();
+    let owner_kind = classify_owner(&user_sid, current_sid.as_deref());
+    ProcessMeta {
+        pid,
+        exe,
+        user,
+        user_sid,
+        owner_kind: Some(owner_kind),
+    }
+}
+
+pub fn module_holders(paths: &[PathBuf]) -> Vec<(u32, String, PathBuf)> {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::ProcessStatus::{EnumProcessModulesEx, GetModuleFileNameExW, LIST_MODULES_ALL};
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let targets: Vec<(String, bool, PathBuf)> = paths
+        .iter()
+        .map(|p| {
+            let norm = p.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches('\\').to_lowercase();
+            (norm, p.is_dir(), p.clone())
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let mut buf = [0u16; 1024];
+    for (pid, name) in processes() {
+        if pid <= 4 {
+            continue;
+        }
+        unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid) else {
+                continue;
+            };
+            let mut mods = vec![HMODULE::default(); 256];
+            let mut needed = 0u32;
+            let ok = EnumProcessModulesEx(
+                h,
+                mods.as_mut_ptr(),
+                (mods.len() * std::mem::size_of::<HMODULE>()) as u32,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )
+            .is_ok();
+            if ok {
+                let count = ((needed as usize) / std::mem::size_of::<HMODULE>()).min(mods.len());
+                for &m in &mods[..count] {
+                    let n = GetModuleFileNameExW(Some(h), Some(m), &mut buf);
+                    if n == 0 {
+                        continue;
+                    }
+                    let mod_path = String::from_utf16_lossy(&buf[..n as usize]);
+                    let mod_norm = mod_path.trim_start_matches(r"\\?\").trim_end_matches('\\').to_lowercase();
+                    for (t_norm, is_dir, _) in &targets {
+                        let hit = if *is_dir {
+                            mod_norm == *t_norm
+                                || mod_norm.strip_prefix(t_norm.as_str()).is_some_and(|r| r.starts_with('\\'))
+                        } else {
+                            mod_norm == *t_norm
+                        };
+                        if hit {
+                            out.push((pid, name.clone(), PathBuf::from(&mod_path)));
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = CloseHandle(h);
+        }
+    }
+    out
+}
+
+pub fn launch_elevated_locksmith(paths: &[PathBuf]) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let tmp_name = format!(
+        "rf-locksmith-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    );
+    let list_file = std::env::temp_dir().join(tmp_name);
+    let content = paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n");
+    if std::fs::write(&list_file, content).is_err() {
+        return false;
+    }
+    let verb = wide("runas");
+    let file = wide(&exe);
+    let params = wide(&format!("--locksmith \"{}\"", list_file.display()));
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (h.0 as isize) > 32
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+
+    #[test]
+    fn owner_classification_matches_powertoys_rules() {
+        assert!(super::is_system_sid("S-1-5-18"));
+        assert!(super::is_system_sid("S-1-5-19"));
+        assert!(super::is_system_sid("S-1-5-20"));
+        assert!(super::is_system_sid("S-1-5-80-123456"));
+        assert!(!super::is_system_sid("S-1-5-800-123"));
+        assert_eq!(super::classify_owner("S-1-5-18", Some("S-1-5-21-1")), super::ProcessOwnerKind::System);
+        assert_eq!(super::classify_owner("S-1-5-21-1", Some("S-1-5-21-1")), super::ProcessOwnerKind::CurrentUser);
+        assert_eq!(super::classify_owner("S-1-5-21-2", Some("S-1-5-21-1")), super::ProcessOwnerKind::OtherUser);
+        assert_eq!(super::classify_owner("", Some("S-1-5-21-1")), super::ProcessOwnerKind::Unknown);
+        assert_eq!(super::classify_owner("S-1-5-21-1", None), super::ProcessOwnerKind::Unknown);
+    }
 
     #[test]
     fn a_program_that_began_later_is_told_from_the_one_that_was_found() {
