@@ -738,6 +738,13 @@ impl FolderView {
         if paths.is_empty() {
             return;
         }
+        #[cfg(windows)]
+        {
+            let _ = window;
+            crate::locksmith::open(paths, cx);
+            return;
+        }
+        #[cfg(not(windows))]
         cx.spawn_in(window, async move |_, cx| {
             let found = cx.background_spawn(async move { rf_win::lockers::who_holds(&paths) }).await;
             let _ = cx.update(|window, cx| {

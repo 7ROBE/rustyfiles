@@ -4,6 +4,8 @@
 //!
 //! Nothing here touches Win32, the registry, or disk.
 
+use std::collections::HashMap;
+use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 /// One user-editable web search alias (e.g. `gh` -> `https://github.com/search?q={q}`).
@@ -340,16 +342,34 @@ pub struct CalcResult {
     pub label: String,
 }
 
-/// Evaluates an extended calculator expression, unit conversion (`100 km to mi`), or number base
-/// conversion (`255 to hex`, `0xff + 1`, `sqrt(144)`, `20% of 250`).
+/// Evaluates an extended calculator expression, currency conversion (`250 SAR to USD`),
+/// timezone conversion (`3pm EST to Riyadh`), dev utilities (`uuid`, `b64`, `sha256`, `md5`,
+/// `#3b82f6`, `epoch`), unit conversion (`100 km to mi`), or number base conversion (`255 to hex`).
 pub fn eval_calc_ext(raw: &str) -> Vec<CalcResult> {
+    eval_calc_ext_with(raw, None, Utc::now())
+}
+
+/// Same as [`eval_calc_ext`] with optional live USD-base currency rates and explicit UTC clock (for tests).
+pub fn eval_calc_ext_with(raw: &str, custom_rates: Option<&HashMap<String, f64>>, now_utc: DateTime<Utc>) -> Vec<CalcResult> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 200 {
+    if trimmed.is_empty() || trimmed.len() > 240 {
         return Vec::new();
     }
 
-    // 1. Explicit base or unit conversion: `<expr> to <target>` or `<expr> in <target>`
-    if let Some(results) = try_conversion(trimmed) {
+    // 0. Dev utilities & color / timestamp / hash / base64 / uuid
+    let dev = eval_dev_util(trimmed, now_utc);
+    if !dev.is_empty() {
+        return dev;
+    }
+
+    // 0.5. Timezone conversion (`3pm EST to Riyadh`, `now in Tokyo`, `14:30 UTC in London`)
+    let tz = eval_timezone(trimmed, now_utc);
+    if !tz.is_empty() {
+        return tz;
+    }
+
+    // 1. Explicit base, currency, or unit conversion: `<expr> to <target>` or `<expr> in <target>`
+    if let Some(results) = try_conversion(trimmed, custom_rates) {
         return results;
     }
 
@@ -385,6 +405,28 @@ pub fn eval_calc_ext(raw: &str) -> Vec<CalcResult> {
     out
 }
 
+/// Evaluates instant inline utilities for HyperSearch without requiring the `=` prefix:
+/// currency (`250 SAR to USD`), timezone (`3pm EST in Riyadh`), dev utils (`uuid`, `sha256 ...`,
+/// `md5 ...`, `b64 ...`, `#3b82f6`, `rgb(1,2,3)`, `epoch`, `ts 1700000000`).
+pub fn eval_inline_util(raw: &str, custom_rates: Option<&HashMap<String, f64>>, now_utc: DateTime<Utc>) -> Vec<CalcResult> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return Vec::new();
+    }
+    let dev = eval_dev_util(trimmed, now_utc);
+    if !dev.is_empty() {
+        return dev;
+    }
+    let tz = eval_timezone(trimmed, now_utc);
+    if !tz.is_empty() {
+        return tz;
+    }
+    if let Some(conv) = try_currency_conversion(trimmed, custom_rates) {
+        return conv;
+    }
+    Vec::new()
+}
+
 fn try_percent_of(s: &str) -> Option<f64> {
     let low = s.to_ascii_lowercase();
     let (left, right) = low.split_once("% of ")?;
@@ -393,7 +435,7 @@ fn try_percent_of(s: &str) -> Option<f64> {
     Some(base * pct / 100.0)
 }
 
-fn try_conversion(s: &str) -> Option<Vec<CalcResult>> {
+fn try_conversion(s: &str, custom_rates: Option<&HashMap<String, f64>>) -> Option<Vec<CalcResult>> {
     // Split on the LAST ` to ` or ` in ` (case-insensitive).
     let low = s.to_ascii_lowercase();
     let sep = low
@@ -422,7 +464,12 @@ fn try_conversion(s: &str) -> Option<Vec<CalcResult>> {
         }
     }
 
-    // B) Unit conversion: split `lhs` into numeric expression + source unit (`100 km`, `(5+5) mb`, `32f`, `-40 c`)
+    // B) Currency conversion (`250 SAR to USD`, `$49.99 in EUR`, `100 eur to try`)
+    if let Some(res) = try_currency_pair(lhs, rhs, custom_rates) {
+        return Some(res);
+    }
+
+    // C) Unit conversion: split `lhs` into numeric expression + source unit (`100 km`, `(5+5) mb`, `32f`, `-40 c`)
     let (num_str, from_unit) = split_number_and_unit(lhs)?;
     let amount = eval_math(num_str)?;
     let (converted, to_canon) = convert_unit(amount, from_unit, rhs)?;
@@ -431,6 +478,803 @@ fn try_conversion(s: &str) -> Option<Vec<CalcResult>> {
         value: format!("{formatted} {to_canon}"),
         label: format!("{lhs} -> {to_canon}"),
     }])
+}
+
+// ---------------------------------------------------------------- Currency Conversion
+
+/// Baseline approximate exchange rates per 1 USD (used offline or before live rates refresh).
+fn baseline_usd_rate(code: &str) -> Option<f64> {
+    Some(match code {
+        "USD" => 1.0,
+        "EUR" => 0.92,
+        "GBP" => 0.79,
+        "SAR" => 3.75,
+        "AED" => 3.6725,
+        "QAR" => 3.64,
+        "KWD" => 0.307,
+        "BHD" => 0.376,
+        "OMR" => 0.385,
+        "JOD" => 0.709,
+        "EGP" => 49.5,
+        "TRY" => 35.5,
+        "JPY" => 154.0,
+        "CNY" => 7.25,
+        "KRW" => 1430.0,
+        "INR" => 85.0,
+        "PKR" => 278.0,
+        "CAD" => 1.41,
+        "AUD" => 1.56,
+        "NZD" => 1.71,
+        "CHF" => 0.88,
+        "SEK" => 10.9,
+        "NOK" => 11.1,
+        "DKK" => 6.86,
+        "PLN" => 4.05,
+        "BRL" => 6.0,
+        "MXN" => 20.2,
+        "RUB" => 99.0,
+        "SGD" => 1.34,
+        "HKD" => 7.78,
+        "MYR" => 4.45,
+        "IDR" => 16000.0,
+        "ZAR" => 18.2,
+        _ => return None,
+    })
+}
+
+fn currency_code(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "$" | "usd" | "dollar" | "dollars" => Some("USD"),
+        "€" | "eur" | "euro" | "euros" => Some("EUR"),
+        "£" | "gbp" | "pound" | "pounds" | "sterling" => Some("GBP"),
+        "sar" | "riyal" | "riyals" | "sr" => Some("SAR"),
+        "aed" | "dirham" | "dirhams" => Some("AED"),
+        "qar" => Some("QAR"),
+        "kwd" | "dinar" => Some("KWD"),
+        "bhd" => Some("BHD"),
+        "omr" => Some("OMR"),
+        "jod" => Some("JOD"),
+        "egp" => Some("EGP"),
+        "₺" | "try" | "tl" | "lira" => Some("TRY"),
+        "¥" | "jpy" | "yen" => Some("JPY"),
+        "cny" | "rmb" | "yuan" => Some("CNY"),
+        "₩" | "krw" | "won" => Some("KRW"),
+        "₹" | "inr" | "rupee" | "rupees" => Some("INR"),
+        "pkr" => Some("PKR"),
+        "cad" => Some("CAD"),
+        "aud" => Some("AUD"),
+        "nzd" => Some("NZD"),
+        "chf" | "franc" => Some("CHF"),
+        "sek" => Some("SEK"),
+        "nok" => Some("NOK"),
+        "dkk" => Some("DKK"),
+        "pln" => Some("PLN"),
+        "brl" => Some("BRL"),
+        "mxn" => Some("MXN"),
+        "rub" => Some("RUB"),
+        "sgd" => Some("SGD"),
+        "hkd" => Some("HKD"),
+        "myr" => Some("MYR"),
+        "idr" => Some("IDR"),
+        "zar" => Some("ZAR"),
+        _ => None,
+    }
+}
+
+fn rate_for(code: &str, custom: Option<&HashMap<String, f64>>) -> Option<(f64, bool)> {
+    if let Some(map) = custom
+        && let Some(&r) = map.get(code)
+        && r.is_finite()
+        && r > 0.0
+    {
+        return Some((r, true));
+    }
+    baseline_usd_rate(code).map(|r| (r, false))
+}
+
+fn split_currency_lhs(lhs: &str) -> Option<(f64, &'static str)> {
+    let t = lhs.trim();
+    // Prefix currency symbol: `$250`, `€99.5`, `£40`, `₺1000`, `¥5000`, `₹500`
+    for sym in ["$", "€", "£", "₺", "¥", "₩", "₹"] {
+        if let Some(rest) = t.strip_prefix(sym) {
+            let code = currency_code(sym)?;
+            let amt = eval_math(rest.trim())?;
+            return Some((amt, code));
+        }
+    }
+    let (num_str, unit_str) = split_number_and_unit(t)?;
+    let code = currency_code(unit_str)?;
+    let amt = eval_math(num_str)?;
+    Some((amt, code))
+}
+
+fn try_currency_pair(lhs: &str, rhs: &str, custom: Option<&HashMap<String, f64>>) -> Option<Vec<CalcResult>> {
+    let (amount, from_code) = split_currency_lhs(lhs)?;
+    let to_code = currency_code(rhs)?;
+    let (from_r, from_live) = rate_for(from_code, custom)?;
+    let (to_r, to_live) = rate_for(to_code, custom)?;
+    let result = amount * (to_r / from_r);
+    if !result.is_finite() {
+        return None;
+    }
+    let decimals = if matches!(to_code, "JPY" | "KRW" | "IDR") { 0 } else if matches!(to_code, "KWD" | "BHD" | "OMR" | "JOD") { 3 } else { 2 };
+    let val_str = format!("{result:.decimals$} {to_code}");
+    let tag = if from_live && to_live { "live" } else { "offline est." };
+    let amt_fmt = format_num(amount).unwrap_or_else(|| format!("{amount:.2}"));
+    Some(vec![CalcResult {
+        value: val_str,
+        label: format!("{amt_fmt} {from_code} -> {to_code} ({tag})"),
+    }])
+}
+
+fn try_currency_conversion(s: &str, custom: Option<&HashMap<String, f64>>) -> Option<Vec<CalcResult>> {
+    let low = s.to_ascii_lowercase();
+    let sep = low
+        .rfind(" to ")
+        .map(|i| (i, 4usize))
+        .or_else(|| low.rfind(" in ").map(|i| (i, 4usize)))?;
+    try_currency_pair(s[..sep.0].trim(), s[sep.0 + sep.1..].trim(), custom)
+}
+
+// ---------------------------------------------------------------- Timezone Conversion
+
+/// Returns `(offset_minutes_east_of_utc, canonical_label)` for common cities & timezone codes.
+fn tz_offset_min(raw: &str) -> Option<(i32, String)> {
+    let clean = raw.trim().to_ascii_lowercase();
+    // Numeric UTC/GMT offset: `utc+3`, `gmt-5`, `utc+5:30`
+    if let Some(rest) = clean.strip_prefix("utc").or_else(|| clean.strip_prefix("gmt")) {
+        if rest.is_empty() {
+            return Some((0, "UTC".into()));
+        }
+        let sign = if rest.starts_with('+') { 1 } else if rest.starts_with('-') { -1 } else { return None };
+        let body = &rest[1..];
+        let (h, m): (i32, i32) = if let Some((hs, ms)) = body.split_once(':') {
+            (hs.parse().ok()?, ms.parse().ok()?)
+        } else {
+            (body.parse().ok()?, 0)
+        };
+        if h <= 14 && m < 60 {
+            let mins = sign * (h * 60 + m);
+            let label = if m == 0 { format!("UTC{}{h}", if sign > 0 { '+' } else { '-' }) } else { format!("UTC{}{h}:{m:02}", if sign > 0 { '+' } else { '-' }) };
+            return Some((mins, label));
+        }
+        return None;
+    }
+    let (mins, name): (i32, &str) = match clean.as_str() {
+        "utc" | "gmt" | "z" | "london" | "uk" | "dublin" | "lisbon" => (0, "London / UTC"),
+        "bst" | "wet" => (60, "BST (UTC+1)"),
+        "cet" | "paris" | "berlin" | "madrid" | "rome" | "amsterdam" | "zurich" | "vienna" | "stockholm" | "warsaw" | "prague" | "brussels" => (60, "CET (UTC+1)"),
+        "cest" => (120, "CEST (UTC+2)"),
+        "eet" | "cairo" | "athens" | "helsinki" | "bucharest" | "amman" | "beirut" | "jerusalem" => (120, "Cairo / EET (UTC+2)"),
+        "eest" => (180, "EEST (UTC+3)"),
+        "riyadh" | "makkah" | "mecca" | "madinah" | "medina" | "jeddah" | "dammam" | "ksa" | "saudi" | "ast" | "doha" | "qatar" | "kuwait" | "bahrain" | "baghdad" | "nairobi" => (180, "Riyadh (UTC+3)"),
+        "istanbul" | "ankara" | "turkey" | "turkiye" | "trt" | "moscow" | "msk" => (180, "Istanbul (UTC+3)"),
+        "dubai" | "abudhabi" | "abu dhabi" | "uae" | "muscat" | "gst" | "baku" => (240, "Dubai (UTC+4)"),
+        "karachi" | "islamabad" | "pkt" | "tashkent" => (300, "PKT (UTC+5)"),
+        "ist" | "mumbai" | "delhi" | "bangalore" | "bengaluru" | "india" | "kolkata" => (330, "India / IST (UTC+5:30)"),
+        "dhaka" | "almaty" => (360, "UTC+6"),
+        "bangkok" | "jakarta" | "hanoi" | "ict" => (420, "Bangkok (UTC+7)"),
+        "singapore" | "sgt" | "beijing" | "shanghai" | "hong kong" | "hongkong" | "hk" | "taipei" | "kuala lumpur" | "manila" | "perth" => (480, "Singapore / CST (UTC+8)"),
+        "tokyo" | "osaka" | "japan" | "jst" | "seoul" | "korea" | "kst" => (540, "Tokyo / JST (UTC+9)"),
+        "sydney" | "melbourne" | "aest" => (600, "Sydney / AEST (UTC+10)"),
+        "auckland" | "nzst" => (720, "Auckland (UTC+12)"),
+        "est" | "new york" | "nyc" | "ny" | "boston" | "toronto" | "miami" | "washington" | "atlanta" => (-300, "New York / EST (UTC-5)"),
+        "edt" => (-240, "EDT (UTC-4)"),
+        "cst" | "chicago" | "dallas" | "houston" | "austin" | "mexico city" => (-360, "Chicago / CST (UTC-6)"),
+        "cdt" => (-300, "CDT (UTC-5)"),
+        "mst" | "denver" | "phoenix" | "salt lake" => (-420, "Denver / MST (UTC-7)"),
+        "mdt" => (-360, "MDT (UTC-6)"),
+        "pst" | "los angeles" | "la" | "san francisco" | "sf" | "seattle" | "vancouver" | "las vegas" => (-480, "Los Angeles / PST (UTC-8)"),
+        "pdt" => (-420, "PDT (UTC-7)"),
+        "hst" | "honolulu" | "hawaii" => (-600, "Honolulu (UTC-10)"),
+        "sao paulo" | "rio" | "buenos aires" | "brt" => (-180, "BRT (UTC-3)"),
+        _ => return None,
+    };
+    Some((mins, name.to_string()))
+}
+
+fn parse_clock_hm(raw: &str) -> Option<(u32, u32)> {
+    let s = raw.trim().to_ascii_lowercase();
+    let (body, ampm) = if let Some(b) = s.strip_suffix("am") {
+        (b.trim(), Some(false))
+    } else if let Some(b) = s.strip_suffix("pm") {
+        (b.trim(), Some(true))
+    } else {
+        (s.as_str(), None)
+    };
+    let (h, m): (u32, u32) = if let Some((hs, ms)) = body.split_once(':') {
+        (hs.trim().parse().ok()?, ms.trim().parse().ok()?)
+    } else if ampm.is_some() {
+        (body.parse().ok()?, 0)
+    } else {
+        return None;
+    };
+    if m >= 60 {
+        return None;
+    }
+    let h24 = match ampm {
+        Some(false) => {
+            if h == 0 || h > 12 { return None; }
+            if h == 12 { 0 } else { h }
+        }
+        Some(true) => {
+            if h == 0 || h > 12 { return None; }
+            if h == 12 { 12 } else { h + 12 }
+        }
+        None => {
+            if h >= 24 { return None; }
+            h
+        }
+    };
+    Some((h24, m))
+}
+
+fn fmt_12h(h24: u32, m: u32) -> String {
+    let (h12, ap) = match h24 {
+        0 => (12, "AM"),
+        1..=11 => (h24, "AM"),
+        12 => (12, "PM"),
+        _ => (h24 - 12, "PM"),
+    };
+    format!("{h12}:{m:02} {ap}")
+}
+
+/// Evaluates timezone queries: `now in Tokyo`, `time in Riyadh`, `3pm EST to Riyadh`, `14:30 UTC in London`.
+pub fn eval_timezone(raw: &str, now_utc: DateTime<Utc>) -> Vec<CalcResult> {
+    let trimmed = raw.trim();
+    let low = trimmed.to_ascii_lowercase();
+
+    // Form 1: `now in <tz>` / `time in <tz>` / `time <tz>`
+    for prefix in ["now in ", "time in ", "time "] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            if let Some((off_min, label)) = tz_offset_min(rest) {
+                let Some(off) = FixedOffset::east_opt(off_min * 60) else { return Vec::new() };
+                let dt = now_utc.with_timezone(&off);
+                let (h, m) = (dt.hour(), dt.minute());
+                return vec![CalcResult {
+                    value: format!("{} ({h:02}:{m:02})", fmt_12h(h, m)),
+                    label: format!("{label} · {}", dt.format("%a, %d %b %Y")),
+                }];
+            }
+        }
+    }
+
+    // Form 2: `<time> <from_tz> to/in <to_tz>`
+    let sep = low
+        .rfind(" to ")
+        .map(|i| (i, 4usize))
+        .or_else(|| low.rfind(" in ").map(|i| (i, 4usize)));
+    let Some((at, slen)) = sep else { return Vec::new() };
+    let lhs = trimmed[..at].trim();
+    let rhs = trimmed[at + slen..].trim();
+    let Some((to_off, to_label)) = tz_offset_min(rhs) else { return Vec::new() };
+
+    let parts: Vec<&str> = lhs.split_whitespace().collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    // Try `<time> <from_tz...>` or `<time> am/pm <from_tz...>`
+    let (h24, m, from_tz_str) = if parts.len() >= 2 && let Some((h, m)) = parse_clock_hm(parts[0]) {
+        (h, m, parts[1..].join(" "))
+    } else if parts.len() >= 3 && matches!(parts[1].to_ascii_lowercase().as_str(), "am" | "pm") {
+        let joined = format!("{}{}", parts[0], parts[1]);
+        let Some((h, m)) = parse_clock_hm(&joined) else { return Vec::new() };
+        (h, m, parts[2..].join(" "))
+    } else {
+        return Vec::new();
+    };
+
+    let Some((from_off, from_label)) = tz_offset_min(&from_tz_str) else { return Vec::new() };
+    let total_min = (h24 as i32) * 60 + (m as i32) + (to_off - from_off);
+    let day_shift = total_min.div_euclid(1440);
+    let mod_min = total_min.rem_euclid(1440) as u32;
+    let (th, tm) = (mod_min / 60, mod_min % 60);
+    let day_note = match day_shift {
+        1 => " (+1d)",
+        -1 => " (-1d)",
+        _ => "",
+    };
+    vec![CalcResult {
+        value: format!("{} ({th:02}:{tm:02}){day_note}", fmt_12h(th, tm)),
+        label: format!("{} {from_label} -> {to_label}", fmt_12h(h24, m)),
+    }]
+}
+
+// ---------------------------------------------------------------- Developer Utilities
+
+/// Evaluates pure-Rust developer utilities (`uuid`, `epoch`, `ts <n>`, `b64 <txt>`, `b64d <txt>`,
+/// `#rrggbb`, `rgb(r,g,b)`, `sha256 <txt>`, `md5 <txt>`, `url <txt>`, `urld <txt>`, `len <txt>`).
+pub fn eval_dev_util(raw: &str, now_utc: DateTime<Utc>) -> Vec<CalcResult> {
+    let t = raw.trim();
+    let low = t.to_ascii_lowercase();
+
+    // 1. UUID v4
+    if matches!(low.as_str(), "uuid" | "guid" | "uuid4") {
+        let u = generate_uuid_v4(now_utc);
+        return vec![
+            CalcResult { value: u.clone(), label: "UUID v4 (lowercase)".into() },
+            CalcResult { value: u.to_ascii_uppercase(), label: "UUID v4 (UPPERCASE)".into() },
+        ];
+    }
+
+    // 2. Current Unix epoch / ISO-8601
+    if matches!(low.as_str(), "epoch" | "unix" | "timestamp") {
+        let secs = now_utc.timestamp();
+        let ms = now_utc.timestamp_millis();
+        return vec![
+            CalcResult { value: secs.to_string(), label: "Unix timestamp (seconds)".into() },
+            CalcResult { value: ms.to_string(), label: "Unix timestamp (milliseconds)".into() },
+            CalcResult { value: now_utc.to_rfc3339(), label: "ISO-8601 UTC".into() },
+        ];
+    }
+
+    // 3. Timestamp decode: `ts <num>` / `epoch <num>` / `unix <num>`
+    for pfx in ["ts ", "epoch ", "unix "] {
+        if let Some(rest) = low.strip_prefix(pfx) {
+            if let Ok(n) = rest.trim().parse::<i64>() {
+                let dt = if n.abs() >= 100_000_000_000 {
+                    DateTime::<Utc>::from_timestamp_millis(n)
+                } else {
+                    DateTime::<Utc>::from_timestamp(n, 0)
+                };
+                if let Some(dt) = dt {
+                    return vec![
+                        CalcResult { value: dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(), label: "UTC datetime".into() },
+                        CalcResult { value: dt.to_rfc3339(), label: "ISO-8601".into() },
+                    ];
+                }
+            }
+        }
+    }
+
+    // 4. Color conversion: `#RGB`, `#RRGGBB`, `rgb(r, g, b)`
+    if let Some((r, g, b)) = parse_color(t) {
+        let hex = format!("#{r:02X}{g:02X}{b:02X}");
+        let rgb_str = format!("rgb({r}, {g}, {b})");
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        let hsl_str = format!("hsl({h}, {s}%, {l}%)");
+        return vec![
+            CalcResult { value: hex, label: "HEX color".into() },
+            CalcResult { value: rgb_str, label: "RGB color".into() },
+            CalcResult { value: hsl_str, label: "HSL color".into() },
+            CalcResult { value: format!("0x{r:02X}{g:02X}{b:02X}"), label: "Hex literal".into() },
+        ];
+    }
+
+    // 5. Prefix-based text tools (preserve exact case of payload!)
+    if let Some(arg) = strip_prefix_ci(t, "b64 ").or_else(|| strip_prefix_ci(t, "base64 ")) {
+        if !arg.is_empty() {
+            return vec![CalcResult { value: b64_encode(arg.as_bytes()), label: "Base64 encoded".into() }];
+        }
+    }
+    if let Some(arg) = strip_prefix_ci(t, "b64d ").or_else(|| strip_prefix_ci(t, "unbase64 ")) {
+        if let Some(bytes) = b64_decode(arg.trim()) {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            return vec![CalcResult { value: text, label: "Base64 decoded".into() }];
+        }
+    }
+    if let Some(arg) = strip_prefix_ci(t, "sha256 ") {
+        if !arg.is_empty() {
+            return vec![CalcResult { value: sha256_hex(arg.as_bytes()), label: "SHA-256 hex digest".into() }];
+        }
+    }
+    if let Some(arg) = strip_prefix_ci(t, "md5 ") {
+        if !arg.is_empty() {
+            return vec![CalcResult { value: md5_hex(arg.as_bytes()), label: "MD5 hex digest".into() }];
+        }
+    }
+    if let Some(arg) = strip_prefix_ci(t, "url ") {
+        if !arg.is_empty() {
+            let enc: String = arg
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            return vec![CalcResult { value: enc, label: "URL encoded".into() }];
+        }
+    }
+    if let Some(arg) = strip_prefix_ci(t, "urld ") {
+        if !arg.is_empty() {
+            return vec![CalcResult { value: url_decode(arg), label: "URL decoded".into() }];
+        }
+    }
+    if let Some(arg) = strip_prefix_ci(t, "len ") {
+        let chars = arg.chars().count();
+        let bytes = arg.len();
+        let words = arg.split_whitespace().count();
+        return vec![CalcResult {
+            value: format!("{chars} chars · {words} words · {bytes} bytes"),
+            label: "Text length".into(),
+        }];
+    }
+
+    Vec::new()
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, pfx: &str) -> Option<&'a str> {
+    let head = s.get(..pfx.len())?;
+    head.eq_ignore_ascii_case(pfx).then(|| &s[pfx.len()..])
+}
+
+fn generate_uuid_v4(now_utc: DateTime<Utc>) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mix = |mut x: u64| -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    };
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = now_utc.timestamp_nanos_opt().unwrap_or(0) as u64;
+    let pid = std::process::id() as u64;
+    let a = mix(nanos ^ c.rotate_left(17) ^ pid.wrapping_mul(0x517C_C1B7_2722_0A95));
+    let b = mix(a.wrapping_add(c.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (nanos.rotate_right(23)));
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&a.to_be_bytes());
+    bytes[8..].copy_from_slice(&b.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0F) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3F) | 0x80; // variant 1
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some((r, g, b));
+        }
+        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let dup = |i| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| v * 17);
+            return Some((dup(0)?, dup(1)?, dup(2)?));
+        }
+    }
+    let low = t.to_ascii_lowercase();
+    if let Some(inner) = low.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
+        let nums: Vec<u8> = inner.split(',').filter_map(|p| p.trim().parse::<u8>().ok()).collect();
+        if nums.len() == 3 {
+            return Some((nums[0], nums[1], nums[2]));
+        }
+    }
+    None
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let (rf, gf, bf) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d < 1e-9 {
+        return (0, 0, (l * 100.0).round() as u8);
+    }
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if (max - rf).abs() < 1e-9 {
+        ((gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }) * 60.0
+    } else if (max - gf).abs() < 1e-9 {
+        ((bf - rf) / d + 2.0) * 60.0
+    } else {
+        ((rf - gf) / d + 4.0) * 60.0
+    };
+    ((h.round() as u16) % 360, (s * 100.0).round() as u8, (l * 100.0).round() as u8)
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TAB[((n >> 18) & 63) as usize] as char);
+        out.push(TAB[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TAB[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TAB[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((((b & 0xF) << 4) | (c >> 2)) as u8);
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((((c & 3) << 6) | d) as u8);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn url_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3])
+                && let Ok(v) = u8::from_str_radix(hex, 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest.
+pub fn sha256_hex(msg: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut data = msg.to_vec();
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for block in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+/// Pure-Rust RFC 1321 MD5 hex digest.
+pub fn md5_hex(msg: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) = (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    let mut data = msg.to_vec();
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_le_bytes());
+    for block in data.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for w in [a0, b0, c0, d0] {
+        for byte in w.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- HyperIsland Timer & Pomodoro Parser
+
+/// Parsed countdown timer request from HyperSearch (`timer 25m`, `pomodoro`, `timer stop`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimerSpec {
+    /// Countdown length in seconds (`0` means cancel / stop active timer).
+    pub seconds: u64,
+    pub label: String,
+}
+
+/// Parses `timer 25m`, `timer 1h 30m Focus`, `timer 5:00`, `pomodoro`, `pomo 50m`, `timer stop`.
+pub fn parse_timer_command(raw: &str) -> Option<TimerSpec> {
+    let t = raw.trim();
+    let low = t.to_ascii_lowercase();
+    if low == "pomodoro" || low == "pomo" {
+        return Some(TimerSpec { seconds: 25 * 60, label: "Pomodoro".into() });
+    }
+    if let Some(rest) = strip_prefix_ci(t, "pomodoro ").or_else(|| strip_prefix_ci(t, "pomo ")) {
+        let (secs, label) = parse_duration_and_label(rest)?;
+        return Some(TimerSpec {
+            seconds: secs,
+            label: if label.is_empty() { "Pomodoro".into() } else { label },
+        });
+    }
+    let rest = strip_prefix_ci(t, "timer ")
+        .or_else(|| strip_prefix_ci(t, "countdown "))
+        .or_else(|| strip_prefix_ci(t, "zamanlayıcı "))
+        .or_else(|| strip_prefix_ci(t, "zamanlayici "))?;
+    let r = rest.trim();
+    if matches!(r.to_ascii_lowercase().as_str(), "stop" | "cancel" | "off" | "durdur" | "iptal") {
+        return Some(TimerSpec { seconds: 0, label: String::new() });
+    }
+    let (secs, label) = parse_duration_and_label(r)?;
+    Some(TimerSpec {
+        seconds: secs,
+        label: if label.is_empty() { "Timer".into() } else { label },
+    })
+}
+
+fn parse_duration_and_label(s: &str) -> Option<(u64, String)> {
+    let mut total = 0u64;
+    let mut label_parts: Vec<&str> = Vec::new();
+    let mut saw_dur = false;
+    for tok in s.split_whitespace() {
+        if label_parts.is_empty() {
+            if let Some(d) = parse_duration_token(tok) {
+                total = total.saturating_add(d);
+                saw_dur = true;
+                continue;
+            }
+        }
+        label_parts.push(tok);
+    }
+    if !saw_dur || total == 0 {
+        return None;
+    }
+    Some((total.min(24 * 3600), label_parts.join(" ")))
+}
+
+fn parse_duration_token(tok: &str) -> Option<u64> {
+    let t = tok.trim().to_ascii_lowercase();
+    if let Some((a, b)) = t.split_once(':') {
+        let mins: u64 = a.parse().ok()?;
+        let secs: u64 = b.parse().ok()?;
+        return (secs < 60).then_some(mins * 60 + secs);
+    }
+    // Bare number defaults to minutes (e.g. `timer 10`)
+    if let Ok(n) = t.parse::<u64>() {
+        return (n > 0).then_some(n * 60);
+    }
+    let idx = t.find(|c: char| !c.is_ascii_digit())?;
+    let n: u64 = t[..idx].parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    match &t[idx..] {
+        "s" | "sec" | "secs" | "sn" => Some(n),
+        "m" | "min" | "mins" | "dk" => Some(n * 60),
+        "h" | "hr" | "hrs" | "sa" => Some(n * 3600),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- Text Snippets
+
+/// One saved text snippet expanded inside HyperSearch (`;key` or `snip <filter>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snippet {
+    pub key: String,
+    pub body: String,
+}
+
+/// Action parsed from a `snip ...` or `;key` HyperSearch query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnippetCommand {
+    Add { key: String, body: String },
+    Delete { key: String },
+    Search(String),
+}
+
+pub fn parse_snippet_command(raw: &str) -> Option<SnippetCommand> {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix(';') {
+        return Some(SnippetCommand::Search(rest.trim().to_string()));
+    }
+    if t.eq_ignore_ascii_case("snip") {
+        return Some(SnippetCommand::Search(String::new()));
+    }
+    let rest = strip_prefix_ci(t, "snip ")?;
+    let r = rest.trim();
+    if let Some(add_rest) = strip_prefix_ci(r, "add ") {
+        let mut parts = add_rest.trim().splitn(2, char::is_whitespace);
+        let key = parts.next()?.trim().trim_start_matches(';').to_string();
+        let body = parts.next()?.trim().to_string();
+        if !key.is_empty() && !body.is_empty() {
+            return Some(SnippetCommand::Add { key, body });
+        }
+    }
+    if let Some(del_rest) = strip_prefix_ci(r, "del ").or_else(|| strip_prefix_ci(r, "rm ")) {
+        let key = del_rest.trim().trim_start_matches(';').to_string();
+        if !key.is_empty() {
+            return Some(SnippetCommand::Delete { key });
+        }
+    }
+    Some(SnippetCommand::Search(r.to_string()))
 }
 
 fn split_number_and_unit(lhs: &str) -> Option<(&str, &str)> {
@@ -935,5 +1779,54 @@ mod tests {
         assert_eq!(filter_system_actions("kilitle", true), vec![SystemAction::Lock]);
         assert!(!filter_system_actions("", false).contains(&SystemAction::Hibernate));
         assert!(filter_system_actions("", true).contains(&SystemAction::Hibernate));
+    }
+
+    #[test]
+    fn currency_timezone_dev_utils_timer_and_snippets_work() {
+        let now = DateTime::from_timestamp(1_735_689_600, 0).unwrap(); // 2025-01-01 00:00:00 UTC
+
+        // Currency (offline baseline + live custom override)
+        let sar = eval_inline_util("100 USD to SAR", None, now);
+        assert_eq!(sar[0].value, "375.00 SAR");
+        let sym = eval_inline_util("$10 in SAR", None, now);
+        assert_eq!(sym[0].value, "37.50 SAR");
+        let mut live = HashMap::new();
+        live.insert("USD".into(), 1.0);
+        live.insert("EUR".into(), 0.90);
+        let live_eur = eval_inline_util("100 USD to EUR", Some(&live), now);
+        assert_eq!(live_eur[0].value, "90.00 EUR");
+        assert!(live_eur[0].label.contains("live"));
+
+        // Timezone
+        let riyadh = eval_timezone("now in Riyadh", now);
+        assert_eq!(riyadh[0].value, "3:00 AM (03:00)");
+        let conv = eval_timezone("3pm EST to Riyadh", now);
+        assert_eq!(conv[0].value, "11:00 PM (23:00)");
+
+        // Dev utilities: SHA-256 & MD5 against RFC/NIST vectors, Base64, Color, UUID, Epoch
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(eval_dev_util("b64 hello", now)[0].value, "aGVsbG8=");
+        assert_eq!(eval_dev_util("b64d aGVsbG8=", now)[0].value, "hello");
+        let col = eval_dev_util("#3b82f6", now);
+        assert_eq!(col[0].value, "#3B82F6");
+        assert_eq!(col[1].value, "rgb(59, 130, 246)");
+        assert_eq!(col[2].value, "hsl(217, 91%, 60%)");
+        let uuid = eval_dev_util("uuid", now);
+        assert_eq!(uuid[0].value.len(), 36);
+        assert_eq!(&uuid[0].value[14..15], "4");
+        let ts = eval_dev_util("ts 1735689600", now);
+        assert_eq!(ts[0].value, "2025-01-01 00:00:00 UTC");
+
+        // Timer & Pomodoro
+        assert_eq!(parse_timer_command("pomodoro"), Some(TimerSpec { seconds: 1500, label: "Pomodoro".into() }));
+        assert_eq!(parse_timer_command("timer 1h 30m Deep Work"), Some(TimerSpec { seconds: 5400, label: "Deep Work".into() }));
+        assert_eq!(parse_timer_command("timer 5:30"), Some(TimerSpec { seconds: 330, label: "Timer".into() }));
+        assert_eq!(parse_timer_command("timer stop"), Some(TimerSpec { seconds: 0, label: String::new() }));
+
+        // Snippets
+        assert_eq!(parse_snippet_command("snip add email me@example.com"), Some(SnippetCommand::Add { key: "email".into(), body: "me@example.com".into() }));
+        assert_eq!(parse_snippet_command(";em"), Some(SnippetCommand::Search("em".into())));
+        assert_eq!(parse_snippet_command("snip del email"), Some(SnippetCommand::Delete { key: "email".into() }));
     }
 }

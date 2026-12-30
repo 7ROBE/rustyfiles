@@ -951,7 +951,11 @@ impl StartView {
         let query = self.query.clone();
         let s = cx.global::<Settings>();
         let (engine, bookmarks) = (s.web_search, s.quick_search_bookmarks);
-        let work = cx.background_spawn(async move { quick_search::search_local(&query, engine, bookmarks) });
+        let work = cx.background_spawn(async move {
+            let mut items = quick_search::inline_utility_items(&query);
+            items.extend(quick_search::search_local(&query, engine, bookmarks));
+            items
+        });
         self._search = Some(cx.spawn(async move |this, cx| {
             let local = work.await;
             let _ = this.update(cx, |me, cx| {
@@ -1414,6 +1418,22 @@ impl StartView {
                     (Target::RecycleBin, _) => {
                         Self::let_it_come_forward();
                         super::actions::run_rustyfiles(vec!["shell:RecycleBinFolder".to_string()]);
+                        self.finish(cx);
+                    }
+                    (Target::Timer { secs, label }, _) => {
+                        if *secs == 0 {
+                            super::hyperisland::stop_timer(cx);
+                        } else {
+                            super::hyperisland::start_timer(*secs, label.clone(), cx);
+                        }
+                        self.finish(cx);
+                    }
+                    (Target::SnippetAction { key, body }, _) => {
+                        let k = key.clone();
+                        let b = body.clone();
+                        cx.background_executor()
+                            .spawn(async move { crate::quick_search::apply_snippet_action(&k, b.as_deref()) })
+                            .detach();
                         self.finish(cx);
                     }
                     (
@@ -2132,6 +2152,8 @@ impl StartView {
                         Target::Window { .. } => Icon::new(L::AppWindow).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::Process { .. } => Icon::new(L::Activity).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::SystemCmd { .. } => Icon::new(L::Zap).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::Timer { .. } => Icon::new(L::Clock).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::SnippetAction { .. } => Icon::new(L::FileText).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::Info { .. } => Icon::new(L::Info).size(icon::XL).text_color(secondary).into_any_element(),
                     };
                     (title, item.detail.clone(), icon)

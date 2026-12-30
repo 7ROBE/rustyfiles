@@ -62,6 +62,8 @@ struct Hyper {
     closing: bool,
     timer: Option<Task<()>>,
     hide: Option<Task<()>>,
+    /// Live countdown task driving `Activity::Timer` once per second (none when idle).
+    countdown: Option<Task<()>>,
     /// The alerts' sources (dropped with HyperIsland: nothing is watched while it is off).
     _sources: Option<sources::Sources>,
     /// The window's rectangle (screen device px): the box the capsule moves in.
@@ -123,6 +125,7 @@ fn start(cx: &mut App) {
         closing: false,
         timer: None,
         hide: None,
+        countdown: None,
         _sources: None,
         frame: none,
         motion: Motion::instant(none, none),
@@ -247,6 +250,84 @@ pub fn push_recording(elapsed_secs: u64, paused: bool, cx: &mut App) {
 /// Removes the Screen Recording capsule once recording stops.
 pub fn clear_recording(cx: &mut App) {
     apply(Event::Remove(rules::Kind::Recording), cx);
+}
+
+/// Starts (or replaces) a live countdown timer / Pomodoro capsule inside HyperIsland.
+pub fn start_timer(total_secs: u64, label: String, cx: &mut App) {
+    if total_secs == 0 {
+        stop_timer(cx);
+        return;
+    }
+    if !cx.has_global::<Hyper>() {
+        start(cx);
+    }
+    if let Some(h) = hyper_mut(cx) {
+        h.countdown = None;
+    }
+    let initial_label = label.clone();
+    apply(
+        Event::Push(Activity::Timer {
+            label: initial_label,
+            remaining_secs: total_secs,
+            total_secs,
+            done: false,
+        }),
+        cx,
+    );
+    let task = cx.spawn(async move |cx| {
+        let mut remaining = total_secs;
+        while remaining > 0 {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            remaining = remaining.saturating_sub(1);
+            let lbl = label.clone();
+            let alive = cx.update(|cx| {
+                if !cx.has_global::<Hyper>() {
+                    return false;
+                }
+                if remaining == 0 {
+                    apply(
+                        Event::Push(Activity::Timer {
+                            label: lbl,
+                            remaining_secs: 0,
+                            total_secs,
+                            done: true,
+                        }),
+                        cx,
+                    );
+                } else {
+                    apply(
+                        Event::Update(Activity::Timer {
+                            label: lbl,
+                            remaining_secs: remaining,
+                            total_secs,
+                            done: false,
+                        }),
+                        cx,
+                    );
+                }
+                true
+            });
+            if !alive {
+                return;
+            }
+        }
+        cx.background_executor()
+            .spawn(async {
+                rf_win::toasts::mute::play_notification_sound();
+            })
+            .detach();
+    });
+    if let Some(h) = hyper_mut(cx) {
+        h.countdown = Some(task);
+    }
+}
+
+/// Cancels any active HyperIsland countdown timer and removes its capsule immediately.
+pub fn stop_timer(cx: &mut App) {
+    if let Some(h) = hyper_mut(cx) {
+        h.countdown = None;
+    }
+    apply(Event::Remove(rules::Kind::Timer), cx);
 }
 
 /// Announces a `Win+Space` keyboard layout switch in HyperIsland when enabled in Settings.

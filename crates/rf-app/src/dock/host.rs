@@ -4615,6 +4615,10 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     cx.update(|cx| super::start::pin_path(path, cx));
                     continue;
                 }
+                if let Some((secs, label)) = control::timer_start(&line) {
+                    cx.update(|cx| super::hyperisland::start_timer(secs, label, cx));
+                    continue;
+                }
                 match control::parse_command(&line) {
                     Command::Restart => {
                         // The guard counts a host that ends within its first 3 s as a crash, even for a restart (`FAST_CRASH_MS`):
@@ -4652,6 +4656,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     Command::ResumeBloat => {
                         let _ = cx.background_executor().spawn(async { rf_win::shell_bloat::resume_all_suspended() }).await;
                     }
+                    Command::TimerStop => cx.update(super::hyperisland::stop_timer),
                     Command::Size(m) => cx.update(|cx| on_size_message(m, cx)),
                     Command::Nothing => {}
                 }

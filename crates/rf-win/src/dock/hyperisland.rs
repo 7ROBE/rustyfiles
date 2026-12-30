@@ -41,6 +41,8 @@ pub enum Activity {
     Toggle { kind: ToggleKind, on: bool, detail: Option<String> },
     /// Live screen recording status pill (elapsed seconds + paused state).
     Recording { elapsed_secs: u64, paused: bool },
+    /// Live HyperSearch countdown timer / Pomodoro capsule.
+    Timer { label: String, remaining_secs: u64, total_secs: u64, done: bool },
     /// All add-ons share one place, so a burst never fills the island.
     AddOn(notice::Notice),
 }
@@ -109,6 +111,7 @@ pub enum Kind {
     Microphone,
     Toggle,
     Recording,
+    Timer,
     AddOn,
 }
 
@@ -127,6 +130,7 @@ impl Activity {
             Activity::Microphone { .. } => Kind::Microphone,
             Activity::Toggle { .. } => Kind::Toggle,
             Activity::Recording { .. } => Kind::Recording,
+            Activity::Timer { .. } => Kind::Timer,
             Activity::AddOn(_) => Kind::AddOn,
         }
     }
@@ -134,6 +138,7 @@ impl Activity {
     fn lifetime(&self) -> u64 {
         match self {
             Activity::AddOn(n) => n.ms,
+            Activity::Timer { done: true, .. } => 6000,
             _ => duration_ms(self.kind()),
         }
     }
@@ -144,8 +149,8 @@ pub fn duration_ms(kind: Kind) -> u64 {
     match kind {
         Kind::Volume | Kind::Brightness | Kind::LockKey | Kind::Microphone => 1500,
         Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove | Kind::Music | Kind::Toggle => 3000,
-        // (a running operation or live recording is updated once a second, each time refreshing its deadline)
-        Kind::Transfer | Kind::Recording => 3000,
+        // (a running operation, live recording, or ticking timer is updated once a second, refreshing its deadline)
+        Kind::Transfer | Kind::Recording | Kind::Timer => 3000,
         Kind::AddOn => 4000,
     }
 }
@@ -401,7 +406,7 @@ pub fn compact_width(kind: Kind) -> f32 {
         Kind::Transfer | Kind::AddOn => 300.0,
         Kind::LockKey => 180.0,
         Kind::Microphone | Kind::Recording => 188.0,
-        Kind::Toggle => 220.0,
+        Kind::Toggle | Kind::Timer => 220.0,
     }
 }
 
@@ -418,6 +423,7 @@ pub fn content_width(a: &Activity) -> f32 {
     let w = match a {
         Activity::Volume { .. } | Activity::Brightness { .. } | Activity::LockKey { .. } | Activity::Microphone { .. } | Activity::Recording { .. } => compact_width(a.kind()),
         Activity::Toggle { detail, .. } => chrome + 110.0 + detail.as_deref().map_or(0.0, |s| 12.0 + letters(s) * 6.5),
+        Activity::Timer { label, .. } => chrome + letters(label).min(18.0) * 7.5 + 88.0,
         Activity::Language { code } => chrome + letters(code) * 9.0,
         Activity::Headset { name, battery } => chrome + letters(name) * 7.5 + battery.map_or(0.0, |_| 44.0),
         Activity::Power { percent, low, plugged, .. } => chrome + if *plugged || *low { 92.0 } else { 46.0 } + percent.map_or(0.0, |_| 40.0),
@@ -435,7 +441,7 @@ pub fn content_width(a: &Activity) -> f32 {
 /// The expanded form's height for `kind`.
 pub fn expanded_height(kind: Kind) -> f32 {
     match kind {
-        Kind::Volume | Kind::Brightness | Kind::LockKey | Kind::Microphone | Kind::Toggle | Kind::Recording => 96.0,
+        Kind::Volume | Kind::Brightness | Kind::LockKey | Kind::Microphone | Kind::Toggle | Kind::Recording | Kind::Timer => 96.0,
         Kind::Headset | Kind::Power | Kind::Language | Kind::SafeToRemove => 120.0,
         // (the words, the track's bar and the buttons)
         Kind::Music => 160.0,

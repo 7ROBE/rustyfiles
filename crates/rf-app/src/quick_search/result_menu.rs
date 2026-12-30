@@ -62,7 +62,9 @@ fn commands(target: &Target, recent: bool) -> Vec<Command> {
         | Target::RecycleBin
         | Target::Extension { .. }
         | Target::Process { exe: None, .. }
-        | Target::SystemCmd { .. } => {}
+        | Target::SystemCmd { .. }
+        | Target::Timer { .. }
+        | Target::SnippetAction { .. } => {}
     }
     if recent {
         rows.push(Forget);
@@ -78,6 +80,8 @@ fn face(action: Command, target: &Target) -> (&'static str, L, &'static str) {
             Target::Web { .. } => (t!("Webde ara"), L::Search, "Enter"),
             Target::Url { .. } => (t!("Tarayıcıda aç"), L::Globe, "Enter"),
             Target::ShellCmd { .. } | Target::SystemCmd { .. } => (t!("Çalıştır"), L::Terminal, "Enter"),
+            Target::Timer { .. } => (t!("Başlat"), L::Clock, "Enter"),
+            Target::SnippetAction { .. } => (t!("Kaydet"), L::Check, "Enter"),
             Target::Window { .. } => (t!("Pencereye geç"), L::AppWindow, "Enter"),
             Target::Process { .. } => (t!("İşlemi sonlandır"), L::X, "Enter"),
             _ => (t!("Aç"), L::SquareArrowOutUpRight, "Enter"),

@@ -124,6 +124,8 @@ pub(super) fn kind_of(entry: &Entry) -> Kind {
             | Target::Window { .. }
             | Target::Process { .. }
             | Target::SystemCmd { .. }
+            | Target::Timer { .. }
+            | Target::SnippetAction { .. }
             | Target::Info { .. } => Kind::Answer,
         },
     }
@@ -441,6 +443,8 @@ impl StartView {
                 | Target::Window { .. }
                 | Target::Process { .. }
                 | Target::SystemCmd { .. }
+                | Target::Timer { .. }
+                | Target::SnippetAction { .. }
                 | Target::Info { .. } => (item.title.clone().into(), glyph(L::Terminal), (!item.detail.is_empty()).then(|| item.detail.clone())),
             },
         }

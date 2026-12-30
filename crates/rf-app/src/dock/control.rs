@@ -46,6 +46,8 @@ pub enum Command {
     OptimizeMemory,
     /// Resume any Windows shell hosts suspended by the opt-in shell bloat trimmer (Settings "Resume all").
     ResumeBloat,
+    /// Stop any active HyperIsland countdown timer.
+    TimerStop,
     /// "ping", the hello of a second `--dock` launch, or anything unknown: nothing to do.
     Nothing,
 }
@@ -57,6 +59,7 @@ pub fn parse_command(line: &str) -> Command {
         "reload" => Command::Reload,
         "optimize-memory" => Command::OptimizeMemory,
         "resume-bloat" => Command::ResumeBloat,
+        "timer-stop" => Command::TimerStop,
         crate::snip::ARG => Command::Snip,
         "notifications" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleNotifications,
         "calendar" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleCalendar,
@@ -73,6 +76,31 @@ pub fn send_optimize_memory() -> bool {
 /// Asks the running Dock shell process to resume any suspended Windows shell hosts. Call off the UI thread.
 pub fn send_resume_bloat() -> bool {
     rf_win::single_instance::send_to(APP, "resume-bloat")
+}
+
+const TIMER_START: &str = "timer-start ";
+
+/// Starts a live HyperIsland countdown timer in the running Dock process. Call off the UI thread.
+pub fn send_timer_start(secs: u64, label: &str) -> bool {
+    let clean = label.replace(['\r', '\n'], " ");
+    rf_win::single_instance::send_to(APP, &format!("{TIMER_START}{secs} {clean}"))
+}
+
+/// Stops any active HyperIsland countdown timer in the running Dock process. Call off the UI thread.
+pub fn send_timer_stop() -> bool {
+    rf_win::single_instance::send_to(APP, "timer-stop")
+}
+
+/// Parses a `timer-start <secs> [label]` pipe message.
+pub fn timer_start(line: &str) -> Option<(u64, String)> {
+    let rest = line.trim().strip_prefix(TIMER_START)?;
+    let mut parts = rest.splitn(2, ' ');
+    let secs = parts.next()?.trim().parse::<u64>().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    let label = parts.next().unwrap_or("Timer").trim();
+    Some((secs, if label.is_empty() { "Timer".to_string() } else { label.to_string() }))
 }
 
 const PIN_PATH: &str = "pin-path ";

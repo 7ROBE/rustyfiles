@@ -275,6 +275,8 @@ fn icon_of(a: &Activity) -> L {
         Activity::Toggle { kind: rules::ToggleKind::Scratchpad, .. } => L::Layers,
         Activity::Recording { paused: true, .. } => L::Pause,
         Activity::Recording { paused: false, .. } => L::Video,
+        Activity::Timer { done: true, .. } => L::CircleCheck,
+        Activity::Timer { done: false, .. } => L::Clock,
         Activity::AddOn(n) => match n.icon {
             NoticeIcon::Check => L::CircleCheck,
             NoticeIcon::Copy => L::Copy,
@@ -337,6 +339,17 @@ fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
             let ss = elapsed_secs % 60;
             let label = if *paused { t!("Duraklatıldı").to_string() } else { "REC".to_string() };
             (label, Some(format!("{mm:02}:{ss:02}")), None)
+        }
+        Activity::Timer { label, remaining_secs, done, .. } => {
+            if *done {
+                (label.clone(), Some(t!("Süre doldu!").to_string()), None)
+            } else {
+                let hh = remaining_secs / 3600;
+                let mm = (remaining_secs % 3600) / 60;
+                let ss = remaining_secs % 60;
+                let clock = if hh > 0 { format!("{hh}:{mm:02}:{ss:02}") } else { format!("{mm:02}:{ss:02}") };
+                (label.clone(), Some(clock), None)
+            }
         }
         Activity::AddOn(n) => (n.title.clone(), n.subtitle.clone(), None),
     }
@@ -557,6 +570,8 @@ fn capsule(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, minimal: Op
         Activity::Microphone { muted: true } => Hsla::from(rgb(0xEF4444)),
         Activity::Toggle { kind: rules::ToggleKind::NightLight, on: true, .. } => Hsla::from(rgb(0xF59E0B)),
         Activity::Toggle { kind: rules::ToggleKind::GameMode, on: true, .. } => Hsla::from(rgb(0x10B981)),
+        Activity::Timer { done: true, .. } => Hsla::from(rgb(0x10B981)),
+        Activity::Timer { done: false, .. } => Hsla::from(rgb(0xF59E0B)),
         _ => ink.accent,
     };
     let plate = match cover {
@@ -759,6 +774,25 @@ fn expanded(
                 .child(button("hi-prev", L::SkipBack, Transport::Previous, false, can.can_previous))
                 .child(button("hi-toggle", if *playing { L::Pause } else { L::Play }, Transport::PlayPause, true, can.can_toggle))
                 .child(button("hi-next", L::SkipForward, Transport::Next, false, can.can_next)),
+        );
+    }
+    if let Activity::Timer { done: false, .. } = a {
+        col = col.child(
+            div()
+                .id("hi-timer-stop")
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .bg(Hsla::from(rgb(0xEF4444)).opacity(0.22))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink.text)
+                .cursor_pointer()
+                .child(t!("Zamanlayıcıyı durdur"))
+                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.defer(|cx| super::stop_timer(cx));
+                })),
         );
     }
     if let Some(l) = level {

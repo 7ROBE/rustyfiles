@@ -5,9 +5,13 @@
 //!
 //! All provider searches run off the UI thread inside `quick_search::search`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rf_core::cmdpal::{self, ActiveAlias, ActiveKind, ExtensionAliases, SystemAction};
+use rf_core::cmdpal::{self, ActiveAlias, ActiveKind, ExtensionAliases, Snippet, SnippetCommand, SystemAction};
 use rf_ui::IconName as L;
 
 use super::{Found, Item, Section, Target, file_name};
@@ -333,10 +337,226 @@ fn search_calculator(query: &str) -> Vec<Item> {
             t!("Örnek: sqrt(144), 100 km to mi, 32 f to c, 255 to hex, 20% of 250"),
         )];
     }
-    let results = cmdpal::eval_calc_ext(query);
+    let rates = cached_fx_rates();
+    let results = cmdpal::eval_calc_ext_with(query, rates.as_ref(), chrono::Utc::now());
     if results.is_empty() {
         return vec![info_item(Section::Calc, t!("İfade çözümlenemedi"), query)];
     }
+    results
+        .into_iter()
+        .map(|r| Item {
+            title: r.value.clone(),
+            detail: format!("{} · {}", r.label, t!("Panoya kopyala")),
+            target: Target::Calc { result: r.value },
+            section: Section::Calc,
+            score: 0,
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- Live FX Rates (Disk + Background Refresh)
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FxCacheFile {
+    fetched_at: u64,
+    rates: HashMap<String, f64>,
+}
+
+const FX_TTL_SECS: u64 = 12 * 3600;
+
+fn fx_cache_path() -> Option<PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("fx-rates.json"))
+}
+
+/// Returns cached USD-base currency rates immediately without blocking on network; spawns a single
+/// background refresh when stale (>12 h).
+fn cached_fx_rates() -> Option<HashMap<String, f64>> {
+    static CACHE: OnceLock<Mutex<Option<(u64, HashMap<String, f64>)>>> = OnceLock::new();
+    static FETCHING: AtomicBool = AtomicBool::new(false);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let lock = CACHE.get_or_init(|| {
+        let from_disk = fx_cache_path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<FxCacheFile>(&b).ok())
+            .map(|c| (c.fetched_at, c.rates));
+        Mutex::new(from_disk)
+    });
+    let (stale, existing) = {
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some((ts, rates)) => (now.saturating_sub(*ts) > FX_TTL_SECS, Some(rates.clone())),
+            None => (true, None),
+        }
+    };
+    if stale && FETCHING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        std::thread::Builder::new()
+            .name("rf-fx-refresh".into())
+            .spawn(move || {
+                let res = (|| -> Option<HashMap<String, f64>> {
+                    let agent = ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_secs(6)))
+                        .build()
+                        .new_agent();
+                    let bytes = agent
+                        .get("https://open.er-api.com/v6/latest/USD")
+                        .call()
+                        .ok()?
+                        .body_mut()
+                        .read_to_vec()
+                        .ok()?;
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+                    let obj = body.get("rates")?.as_object()?;
+                    let mut map = HashMap::with_capacity(obj.len());
+                    for (k, v) in obj {
+                        if let Some(f) = v.as_f64() && f.is_finite() && f > 0.0 {
+                            map.insert(k.to_ascii_uppercase(), f);
+                        }
+                    }
+                    (!map.is_empty()).then_some(map)
+                })();
+                if let Some(rates) = res {
+                    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    if let Some(path) = fx_cache_path()
+                        && let Ok(bytes) = serde_json::to_vec(&FxCacheFile { fetched_at: ts, rates: rates.clone() })
+                    {
+                        let tmp = path.with_extension("json.tmp");
+                        if std::fs::write(&tmp, bytes).is_ok() {
+                            let _ = std::fs::rename(&tmp, &path);
+                        }
+                    }
+                    if let Some(c) = CACHE.get() {
+                        *c.lock().unwrap_or_else(|e| e.into_inner()) = Some((ts, rates));
+                    }
+                }
+                FETCHING.store(false, Ordering::Release);
+            })
+            .ok();
+    }
+    existing
+}
+
+// ---------------------------------------------------------------- Text Snippets Store
+
+fn snippets_path() -> Option<PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("snippets.json"))
+}
+
+fn load_snippets() -> Vec<Snippet> {
+    snippets_path()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<Vec<Snippet>>(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_snippets(list: &[Snippet]) {
+    let Some(path) = snippets_path() else { return };
+    if let Ok(bytes) = serde_json::to_vec_pretty(list) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Adds/updates (`body: Some`) or removes (`body: None`) a HyperSearch text snippet on disk.
+pub(crate) fn apply_snippet_action(key: &str, body: Option<&str>) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = load_snippets();
+    list.retain(|s| !s.key.eq_ignore_ascii_case(key));
+    if let Some(b) = body {
+        list.push(Snippet { key: key.to_string(), body: b.to_string() });
+        list.sort_by(|a, b| a.key.to_lowercase().cmp(&b.key.to_lowercase()));
+    }
+    save_snippets(&list);
+}
+
+// ---------------------------------------------------------------- Inline Utilities (Timers, Snippets, Currency, TZ, Dev)
+
+fn fmt_timer_span(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    match (h, m, s) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, 0) => format!("{m}m"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, 0, 0) => format!("{h}h"),
+        (h, m, 0) => format!("{h}h {m}m"),
+        (h, m, s) => format!("{h}h {m}m {s}s"),
+    }
+}
+
+/// Evaluates instant inline utilities (HyperIsland Timer/Pomodoro, Snippets, Currency, Timezone,
+/// and Dev utils like `uuid`, `sha256`, `md5`, `b64`, `#hex`, `epoch`) without needing any prefix.
+pub(super) fn inline_utility_items(query: &str) -> Vec<Item> {
+    if let Some(spec) = cmdpal::parse_timer_command(query) {
+        if spec.seconds == 0 {
+            return vec![Item {
+                title: t!("Zamanlayıcıyı durdur").to_string(),
+                detail: t!("HyperIsland zamanlayıcısını durdur").to_string(),
+                target: Target::Timer { secs: 0, label: String::new() },
+                section: Section::Calc,
+                score: 0,
+            }];
+        }
+        return vec![Item {
+            title: format!("{} · {}", spec.label, fmt_timer_span(spec.seconds)),
+            detail: t!("HyperIsland zamanlayıcısını başlat").to_string(),
+            target: Target::Timer { secs: spec.seconds, label: spec.label },
+            section: Section::Calc,
+            score: 0,
+        }];
+    }
+
+    if let Some(scmd) = cmdpal::parse_snippet_command(query) {
+        match scmd {
+            SnippetCommand::Add { key, body } => {
+                return vec![Item {
+                    title: format!("{}: ;{key}", t!("Kısaltma ekle")),
+                    detail: body.clone(),
+                    target: Target::SnippetAction { key, body: Some(body) },
+                    section: Section::Calc,
+                    score: 0,
+                }];
+            }
+            SnippetCommand::Delete { key } => {
+                return vec![Item {
+                    title: format!("{}: ;{key}", t!("Kısaltmayı sil")),
+                    detail: t!("Metin kısaltması").to_string(),
+                    target: Target::SnippetAction { key, body: None },
+                    section: Section::Calc,
+                    score: 0,
+                }];
+            }
+            SnippetCommand::Search(filter) => {
+                let f = filter.to_lowercase();
+                let mut rows: Vec<Item> = load_snippets()
+                    .into_iter()
+                    .filter(|s| f.is_empty() || s.key.to_lowercase().contains(&f) || s.body.to_lowercase().contains(&f))
+                    .take(12)
+                    .map(|s| Item {
+                        title: s.body.clone(),
+                        detail: format!(";{} · {}", s.key, t!("Panoya kopyala")),
+                        target: Target::Calc { result: s.body },
+                        section: Section::Calc,
+                        score: 0,
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    rows.push(info_item(
+                        Section::Calc,
+                        t!("Metin kısaltması"),
+                        t!("Kısaltma bulunamadı — snip add <ad> <metin> ile ekleyin"),
+                    ));
+                }
+                return rows;
+            }
+        }
+    }
+
+    let rates = cached_fx_rates();
+    let results = cmdpal::eval_inline_util(query, rates.as_ref(), chrono::Utc::now());
     results
         .into_iter()
         .map(|r| Item {

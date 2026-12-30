@@ -57,6 +57,8 @@ pub mod tiling;
 pub mod pip_window;
 #[cfg(windows)]
 pub mod floating_shelf;
+#[cfg(windows)]
+pub mod locksmith;
 mod convert_documents;
 mod aliases;
 mod app_icon;

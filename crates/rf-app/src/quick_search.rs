@@ -643,6 +643,8 @@ pub(crate) fn remember(item: &Item) {
             | Target::Window { .. }
             | Target::Process { .. }
             | Target::SystemCmd { .. }
+            | Target::Timer { .. }
+            | Target::SnippetAction { .. }
             | Target::Info { .. }
     ) {
         return;
@@ -816,6 +818,8 @@ pub(crate) fn remember_pick(query: &str, target: &Target) {
             | Target::Window { .. }
             | Target::Process { .. }
             | Target::SystemCmd { .. }
+            | Target::Timer { .. }
+            | Target::SnippetAction { .. }
             | Target::Info { .. }
     ) {
         return;
@@ -994,6 +998,10 @@ pub enum Target {
     Process { pid: u32, name: String, exe: Option<PathBuf>, memory_mb: u32 },
     /// System / power command (`sys `): Lock, Sleep, Restart, Shut down, Empty Recycle Bin, Dark/Light mode.
     SystemCmd { action: rf_core::cmdpal::SystemAction },
+    /// Live HyperIsland countdown timer (`timer 25m`, `pomodoro`, `timer stop` when `secs == 0`).
+    Timer { secs: u64, label: String },
+    /// Add/update (`body: Some`) or delete (`body: None`) a HyperSearch text snippet (`snip add/del`).
+    SnippetAction { key: String, body: Option<String> },
     /// Non-actionable informational / empty-state row inside an extension.
     Info { message: String },
 }
@@ -1013,6 +1021,8 @@ impl Target {
             Target::Window { hwnd, .. } => format!("win:{hwnd}"),
             Target::Process { pid, .. } => format!("proc:{pid}"),
             Target::SystemCmd { action } => format!("sys:{action:?}"),
+            Target::Timer { secs, label } => format!("timer:{secs}:{label}"),
+            Target::SnippetAction { key, .. } => format!("snip-act:{key}"),
             Target::Info { message } => format!("info:{message}"),
         }
     }
@@ -1289,6 +1299,11 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
     let mut items = merge(query, local, files.items);
     if let Some(result) = answer {
         items.insert(0, calc_item(result));
+    } else {
+        let utils = cmdpal::inline_utility_items(query);
+        if !utils.is_empty() {
+            items.splice(0..0, utils);
+        }
     }
     Found { items, index_building: files.index_building, index_off: files.index_off }
 }
@@ -1296,6 +1311,18 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
 /// The row of a typed calculation's answer.
 pub(crate) fn calc_item(result: String) -> Item {
     Item { title: result.clone(), detail: t!("Panoya kopyala").to_string(), target: Target::Calc { result }, section: Section::Calc, score: 0 }
+}
+
+/// Instant inline utility rows (timers, snippets, currency, timezone, dev tools) shared with Start search.
+#[cfg(windows)]
+pub(crate) fn inline_utility_items(query: &str) -> Vec<Item> {
+    cmdpal::inline_utility_items(query)
+}
+
+/// Saves or deletes a HyperSearch text snippet on disk (shared with Start search).
+#[cfg(windows)]
+pub(crate) fn apply_snippet_action(key: &str, body: Option<&str>) {
+    cmdpal::apply_snippet_action(key, body);
 }
 
 /// Whether the app `id` is among the installed apps. An empty list (not read yet, or the read failed) keeps everything: nothing is
@@ -2171,9 +2198,28 @@ impl QuickSearch {
             (Target::SystemCmd { action }, _) => {
                 cmdpal::run_system_action(*action, cx);
             }
+            (Target::Timer { secs, label }, _) => {
+                let s = *secs;
+                let l = label.clone();
+                #[cfg(windows)]
+                launch(move || {
+                    if s == 0 {
+                        let _ = crate::dock::control::send_timer_stop();
+                    } else {
+                        let _ = crate::dock::control::send_timer_start(s, &l);
+                    }
+                });
+            }
+            (Target::SnippetAction { key, body }, _) => {
+                let k = key.clone();
+                let b = body.clone();
+                cx.background_executor()
+                    .spawn(async move { cmdpal::apply_snippet_action(&k, b.as_deref()) })
+                    .detach();
+            }
         }
         // (an answer has nothing to preview: every way of choosing it copies and closes)
-        if !matches!(how, How::Preview) || matches!(item.target, Target::Calc { .. }) {
+        if !matches!(how, How::Preview) || matches!(item.target, Target::Calc { .. } | Target::Timer { .. } | Target::SnippetAction { .. }) {
             let query = self.input.read(cx).value().to_string();
             remember_for(&query, &item);
             close_later(cx);
@@ -2473,6 +2519,8 @@ impl QuickSearch {
             Target::ShellCmd { .. } => L::Terminal,
             Target::Process { .. } => L::Activity,
             Target::SystemCmd { action } => cmdpal::system_action_icon(*action),
+            Target::Timer { .. } => L::Clock,
+            Target::SnippetAction { .. } => L::FileText,
             Target::Info { .. } => L::Info,
         };
         let bar = self.bar;
