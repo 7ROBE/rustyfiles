@@ -609,6 +609,10 @@ pub struct Host {
     remote_plain: bool,
     /// Polls for incoming remote-desktop host sessions; runs only while the Dock uses HyperGlass.
     remote_watch: Option<Task<()>>,
+    /// Polls 4-corner macOS Hot Corners; runs only while `Settings::shell_hot_corners` is on.
+    hot_corners_watch: Option<Task<()>>,
+    /// Polls Smart Focus / Game Mode; runs only while `Settings::shell_game_mode` is on.
+    game_mode_watch: Option<Task<()>>,
 }
 
 impl Global for Host {}
@@ -3894,6 +3898,8 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::backdrop::set_adaptive(cx.global::<Settings>().dock_adaptive_tone);
     sync_tone_watch(cx);
     sync_remote_watch(cx);
+    sync_hot_corners(cx);
+    sync_game_mode(cx);
     // the published calendar's events follow its address (fetched again only when it changed)
     super::cal_feed::sync(&cx.global::<Settings>().dock_calendar_url);
     // (the previews' size is read when one opens)
@@ -4224,6 +4230,11 @@ pub fn shutdown(cx: &mut App) {
     super::parts_status::stop();
     // Always resume any Windows shell hosts that the opt-in bloat trimmer suspended before tearing down the shell.
     let _ = rf_win::shell_bloat::resume_all_suspended();
+    // Restore any hidden scratchpad window and Game Mode glass/power state before exiting.
+    rf_win::scratchpad::shutdown();
+    rf_win::game_mode::shutdown();
+    crate::pip_window::close(cx);
+    crate::floating_shelf::close(cx);
     // the keyboard hook goes first of all: from here on Windows' own Start and Alt+Tab are back
     crate::shell::keylayer::stop(cx);
     // Explorer's taskbar comes back before anything else is torn down
@@ -4240,6 +4251,8 @@ pub fn shutdown(cx: &mut App) {
     rf_win::dock::system::watch_all_monitors(false);
     host.secondary_watch = None;
     host.tone_watch = None;
+    host.hot_corners_watch = None;
+    host.game_mode_watch = None;
     for dock in &mut host.docks {
         close_windows(dock, cx);
     }
@@ -4439,6 +4452,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         tone_watch: None,
         remote_plain: false,
         remote_watch: None,
+        hot_corners_watch: None,
+        game_mode_watch: None,
     };
     // the first styling, placing, region and glass, from the message loop (the windows exist now but are still being set up). Each glass
     // is told where it is in its window now, before it starts: it never covers the whole window, not even for a frame.
@@ -4497,6 +4512,15 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     // adaptive tone's watch (nothing runs while the setting is off)
     sync_tone_watch(cx);
     sync_remote_watch(cx);
+    // Scratchpad crash-recovery journal (recovers any hidden window off the UI thread)
+    if let Some(dir) = crate::settings::local_data_dir() {
+        let journal = dir.join("scratchpad-hidden.txt");
+        cx.background_executor()
+            .spawn(async move { rf_win::scratchpad::init(journal); })
+            .detach();
+    }
+    sync_hot_corners(cx);
+    sync_game_mode(cx);
     // the screen's bottom corners: Start and Show desktop
     super::corners::start(cx);
     // the room between the islands as a right-click target (nothing runs while the setting is off)
@@ -4742,6 +4766,166 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Starts or stops the lightweight 1 s Smart Focus / Game Mode controller (zero threads when off).
+fn sync_game_mode(cx: &mut App) {
+    let want = cx.try_global::<Settings>().is_some_and(|s| s.shell_game_mode && !s.desktop_only);
+    let running = cx.try_global::<Host>().is_some_and(|h| h.game_mode_watch.is_some());
+    if !want {
+        if let Some(h) = host_mut(cx) {
+            h.game_mode_watch = None;
+        }
+        cx.background_executor().spawn(async { rf_win::game_mode::shutdown(); }).detach();
+        return;
+    }
+    if running {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            if rf_win::power_gate::is_sleeping() {
+                continue;
+            }
+            let cfg = cx.update(|cx| {
+                if cx.try_global::<Host>().is_none() {
+                    return None;
+                }
+                let s = cx.try_global::<Settings>()?;
+                Some(rf_win::game_mode::GameModeConfig {
+                    enabled: s.shell_game_mode && !s.desktop_only,
+                    pause_glass: s.shell_game_mode_pause_glass,
+                    dnd: s.shell_game_mode_dnd,
+                    switch_power_plan: s.shell_game_mode_power_plan,
+                    extra_apps: String::new(),
+                })
+            });
+            let Some(cfg) = cfg else { break };
+            let transition = cx.background_executor().spawn(async move { rf_win::game_mode::sync(&cfg) }).await;
+            if let Some(entered) = transition {
+                let _ = cx.update(|cx| {
+                    super::hyperisland::push_toggle(rf_win::dock::hyperisland::ToggleKind::GameMode, entered, None, cx);
+                });
+            }
+        }
+    });
+    if let Some(h) = host_mut(cx) {
+        h.game_mode_watch = Some(task);
+    }
+}
+
+/// Dispatches a triggered macOS-style Hot Corner action on the UI thread.
+fn run_hot_corner_action(action: crate::settings::HotCornerActionPref, cx: &mut App) {
+    use crate::settings::HotCornerActionPref as A;
+    match action {
+        A::None => {}
+        A::MissionControl => {
+            let _ = crate::shell::switcher::open_task_view(cx);
+        }
+        A::ShowDesktop => crate::shell::keylayer::toggle_show_desktop(),
+        A::HyperSearch => super::actions::run_rustyfiles(vec![crate::quick_search::LAUNCH_ARG.to_string()]),
+        A::ScreenSnip => crate::snip::start(cx),
+        A::StartMenu => {
+            let _ = crate::dock::toggle_start(cx);
+        }
+        A::ControlCentre => {
+            let _ = crate::dock::toggle_control_centre(cx);
+        }
+        A::Notifications => {
+            let _ = crate::dock::toggle_notifications(cx);
+        }
+        A::Scratchpad => {
+            cx.background_executor()
+                .spawn(async {
+                    let _ = rf_win::scratchpad::toggle();
+                })
+                .detach();
+        }
+        A::FloatingShelf => crate::floating_shelf::toggle(cx),
+        A::LockScreen => {
+            cx.background_executor()
+                .spawn(async { rf_win::hot_corners::lock_workstation(); })
+                .detach();
+        }
+        A::DisplaySleep => {
+            cx.background_executor()
+                .spawn(async { rf_win::hot_corners::sleep_displays(); })
+                .detach();
+        }
+    }
+}
+
+/// Starts or stops the lightweight 80 ms 4-corner Hot Corners watcher (zero threads/CPU when off).
+fn sync_hot_corners(cx: &mut App) {
+    let want = cx.try_global::<Settings>().is_some_and(|s| s.shell_hot_corners && !s.desktop_only);
+    let running = cx.try_global::<Host>().is_some_and(|h| h.hot_corners_watch.is_some());
+    if !want {
+        if let Some(h) = host_mut(cx) {
+            h.hot_corners_watch = None;
+        }
+        return;
+    }
+    if running {
+        return;
+    }
+    let task = cx.spawn(async move |cx| {
+        let mut tracker = rf_win::hot_corners::HotCornerTracker::default();
+        let mut cached_mons: Vec<rf_win::hot_corners::MonitorCornerBox> = Vec::new();
+        let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
+        loop {
+            cx.background_executor().timer(Duration::from_millis(80)).await;
+            if rf_win::power_gate::is_sleeping() {
+                tracker.reset();
+                continue;
+            }
+            let opts = cx.update(|cx| {
+                if cx.try_global::<Host>().is_none() {
+                    return None;
+                }
+                let s = cx.try_global::<Settings>()?;
+                if !s.shell_hot_corners || s.desktop_only {
+                    return None;
+                }
+                Some((
+                    s.shell_hot_corner_tl,
+                    s.shell_hot_corner_tr,
+                    s.shell_hot_corner_bl,
+                    s.shell_hot_corner_br,
+                    s.shell_hot_corner_delay_ms,
+                ))
+            });
+            let Some((tl, tr, bl, br, delay_ms)) = opts else { break };
+            let need_mons = cached_mons.is_empty() || last_mon_refresh.elapsed() >= Duration::from_secs(3);
+            let sample = cx
+                .background_executor()
+                .spawn(async move {
+                    let mons = need_mons.then(rf_win::hot_corners::current_monitors);
+                    let ptr = rf_win::dock::zoomwatch::pointer();
+                    let fs = rf_win::dock::fullscreen::foreground_is_fullscreen();
+                    (mons, ptr, fs)
+                })
+                .await;
+            if let Some(m) = sample.0 {
+                cached_mons = m;
+                last_mon_refresh = Instant::now();
+            }
+            let Some((px, py, button_down)) = sample.1 else { continue };
+            let dwell = Duration::from_millis(u64::from(delay_ms.clamp(100, 1000)));
+            if let Some(corner) = tracker.poll(px, py, &cached_mons, dwell, button_down || sample.2, Instant::now()) {
+                let action = match corner {
+                    rf_win::hot_corners::ScreenCorner::TopLeft => tl,
+                    rf_win::hot_corners::ScreenCorner::TopRight => tr,
+                    rf_win::hot_corners::ScreenCorner::BottomLeft => bl,
+                    rf_win::hot_corners::ScreenCorner::BottomRight => br,
+                };
+                let _ = cx.update(|cx| run_hot_corner_action(action, cx));
+            }
+        }
+    });
+    if let Some(h) = host_mut(cx) {
+        h.hot_corners_watch = Some(task);
+    }
 }
 
 #[cfg(test)]

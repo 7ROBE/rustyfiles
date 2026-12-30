@@ -110,7 +110,23 @@ pub enum Combo {
     TileToggleFloat,
     /// Win+Alt+M: toggle Monocle focus-zoom mode on the active monitor.
     TileToggleMonocle,
+    /// Win+~ (`VK_OEM_3`): toggle Hyprland-style global Scratchpad floating window.
+    ScratchpadToggle,
+    /// Win+Shift+~: assign (or unassign) the foreground window as the global Scratchpad.
+    ScratchpadAssign,
+    /// Win+Ctrl+T: toggle Always-On-Top on the foreground window.
+    PinToggle,
+    /// Win+Ctrl+Up: increase foreground window opacity (+10%).
+    OpacityUp,
+    /// Win+Ctrl+Down: decrease foreground window opacity (-10%).
+    OpacityDown,
+    /// Win+Ctrl+P: toggle Live Region Picture-in-Picture for the foreground window.
+    PipToggle,
+    /// Win+Ctrl+S: toggle the Global Floating File Shelf (macOS Yoink / Dropover style).
+    ShelfToggle,
 }
+
+pub const VK_OEM_3: u32 = 0xC0;
 
 pub const VK_E: u32 = 0x45;
 pub const VK_D: u32 = 0x44;
@@ -195,6 +211,7 @@ const fn combo_of(vk: u32, input_panels: bool) -> Option<Combo> {
         VK_A => Some(Combo::ControlCentre),
         VK_N => Some(Combo::Notifications),
         VK_Z => Some(Combo::SnapLayouts),
+        VK_OEM_3 => Some(Combo::ScratchpadToggle),
         0x31..=0x39 => Some(Combo::App((vk - 0x31) as u8)),
         // (Win+0: the tenth app, as on Windows' taskbar; issue 2701)
         0x30 => Some(Combo::App(9)),
@@ -409,6 +426,7 @@ impl WinMachine {
                     if shift_only {
                         let shifted = match vk {
                             VK_S => Some(Combo::Snip),
+                            VK_OEM_3 => Some(Combo::ScratchpadAssign),
                             VK_LEFT if input_panels => Some(Combo::MoveMonitorLeft),
                             VK_RIGHT if input_panels => Some(Combo::MoveMonitorRight),
                             VK_M if input_panels => Some(Combo::RestoreMinimized),
@@ -435,6 +453,11 @@ impl WinMachine {
                             VK_LEFT => Some(Combo::DesktopPrev),
                             VK_RIGHT => Some(Combo::DesktopNext),
                             VK_F4 => Some(Combo::DesktopClose),
+                            VK_T => Some(Combo::PinToggle),
+                            VK_UP => Some(Combo::OpacityUp),
+                            VK_DOWN => Some(Combo::OpacityDown),
+                            VK_P => Some(Combo::PipToggle),
+                            VK_S => Some(Combo::ShelfToggle),
                             _ => None,
                         };
                         if let Some(c) = ctrled {

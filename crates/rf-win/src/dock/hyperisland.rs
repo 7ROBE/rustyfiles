@@ -50,6 +50,10 @@ pub enum Activity {
 pub enum ToggleKind {
     NightLight,
     DoNotDisturb,
+    GameMode,
+    Pin,
+    Opacity,
+    Scratchpad,
 }
 
 /// The keys that lock something. (Insert has none: Windows keeps no overwrite state of its own, each program has its own.)

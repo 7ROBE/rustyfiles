@@ -3249,6 +3249,32 @@ pub struct Settings {
     pub shell_glass_capture_fps: GlassFpsPref,
     /// Launch DirectLook lazily on first Spacebar preview and auto-exit after 90 s idle instead of keeping it prewarmed in background (off by default).
     pub shell_directlook_on_demand: bool,
+    /// Smart Focus / Game Mode: auto-detect fullscreen games to pause glass capture, silence toasts, and optionally switch power plan (off by default).
+    pub shell_game_mode: bool,
+    /// Pause live HyperGlass capture while Smart Focus / Game Mode is active.
+    pub shell_game_mode_pause_glass: bool,
+    /// Silence RustyFiles toast banners (Do Not Disturb) while Smart Focus / Game Mode is active.
+    pub shell_game_mode_dnd: bool,
+    /// Switch to High Performance Windows power plan while Game Mode is active and restore on exit (off by default).
+    pub shell_game_mode_power_plan: bool,
+    /// Enable macOS-style 4-corner Hot Corners (off by default).
+    pub shell_hot_corners: bool,
+    /// Action triggered by dwelling in the top-left screen corner.
+    pub shell_hot_corner_tl: HotCornerActionPref,
+    /// Action triggered by dwelling in the top-right screen corner.
+    pub shell_hot_corner_tr: HotCornerActionPref,
+    /// Action triggered by dwelling in the bottom-left screen corner.
+    pub shell_hot_corner_bl: HotCornerActionPref,
+    /// Action triggered by dwelling in the bottom-right screen corner.
+    pub shell_hot_corner_br: HotCornerActionPref,
+    /// Dwell time in milliseconds before a Hot Corner triggers (`100..=1000`, default 250).
+    pub shell_hot_corner_delay_ms: u16,
+    /// Enable Hyprland-style global Scratchpad floating window (`Win+~` toggle, `Win+Shift+~` assign; off by default).
+    pub shell_scratchpad: bool,
+    /// Enable Always-On-Top pin (`Win+Ctrl+T`), window opacity step (`Win+Ctrl+Up/Down`), and Live Region PiP (`Win+Ctrl+P`; off by default).
+    pub shell_window_pin_pip: bool,
+    /// Enable global OS-wide HyperGlass Floating File Shelf (`Win+Ctrl+S`, macOS Yoink / Dropover style; off by default).
+    pub shell_floating_shelf: bool,
     /// Native HyperGlass Desktop `Alt+F4` Power Dialog instead of Windows' legacy Shut Down box (Milestone 8).
     pub shell_own_power_dialog: bool,
     /// Last action selected inside the HyperGlass `Alt+F4` Power Dialog (0=Shutdown, 1=Restart, 2=Sleep, ...).
@@ -3300,6 +3326,25 @@ pub struct Settings {
     /// The address of the Settings page shown last (`dock/look`); empty: Settings opens on the Overview.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+}
+
+/// Action triggered by dwelling in one of the 4 macOS-style Hot Corners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotCornerActionPref {
+    #[default]
+    None,
+    MissionControl,
+    ShowDesktop,
+    HyperSearch,
+    ScreenSnip,
+    StartMenu,
+    ControlCentre,
+    Notifications,
+    Scratchpad,
+    FloatingShelf,
+    LockScreen,
+    DisplaySleep,
 }
 
 /// Settings -> Dock -> Shell performance: maximum HyperGlass frosted-backdrop recapture rate.
@@ -4180,6 +4225,19 @@ impl Default for Settings {
             shell_bloat_trim: ShellBloatTrimPref::Off,
             shell_glass_capture_fps: GlassFpsPref::Balanced60,
             shell_directlook_on_demand: false,
+            shell_game_mode: false,
+            shell_game_mode_pause_glass: true,
+            shell_game_mode_dnd: true,
+            shell_game_mode_power_plan: false,
+            shell_hot_corners: false,
+            shell_hot_corner_tl: HotCornerActionPref::MissionControl,
+            shell_hot_corner_tr: HotCornerActionPref::Notifications,
+            shell_hot_corner_bl: HotCornerActionPref::None,
+            shell_hot_corner_br: HotCornerActionPref::ShowDesktop,
+            shell_hot_corner_delay_ms: 250,
+            shell_scratchpad: false,
+            shell_window_pin_pip: false,
+            shell_floating_shelf: false,
             shell_own_power_dialog: true,
             power_dialog_last_action: 0,
             shell_hw_osd_mode: HwOsdMode::HyperIsland,

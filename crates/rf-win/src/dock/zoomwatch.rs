@@ -26,7 +26,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
@@ -516,6 +515,7 @@ fn facts_of(h: HWND, walk: &Walk) -> Option<WinFacts> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use super::*;
 
     /// Read-only: the walk finishes and gives a yes or a no (whatever is on this machine's desktop), and a monitor that does not exist

@@ -53,6 +53,10 @@ pub mod sys_settings_hub;
 pub mod sys_admin_suite;
 #[cfg(windows)]
 pub mod tiling;
+#[cfg(windows)]
+pub mod pip_window;
+#[cfg(windows)]
+pub mod floating_shelf;
 mod convert_documents;
 mod aliases;
 mod app_icon;

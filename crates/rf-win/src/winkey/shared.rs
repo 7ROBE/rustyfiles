@@ -126,6 +126,12 @@ pub struct Shared {
     tiling_on: AtomicBool,
     /// Optional Win+Alt+H/J/K/L and Win+Alt+Shift+H/J/K/L Vim-style tiling keys.
     tiling_vim_on: AtomicBool,
+    /// Win+~ / Win+Shift+~ Hyprland-style global Scratchpad shortcuts.
+    scratchpad_on: AtomicBool,
+    /// Win+Ctrl+T (Always-On-Top), Win+Ctrl+Up/Down (opacity), Win+Ctrl+P (Live Region PiP).
+    pin_pip_on: AtomicBool,
+    /// Win+Ctrl+S global Floating File Shelf shortcut.
+    shelf_on: AtomicBool,
     /// The low 48 bits hold the panel deadline in ms (zero when closed). The high 16 bits
     /// distinguish an emoji session from the clipboard list, whose lease the heartbeat renews.
     clip_until: AtomicU64,
@@ -190,6 +196,9 @@ impl Shared {
             vdesktop_on: AtomicBool::new(false),
             tiling_on: AtomicBool::new(false),
             tiling_vim_on: AtomicBool::new(false),
+            scratchpad_on: AtomicBool::new(false),
+            pin_pip_on: AtomicBool::new(false),
+            shelf_on: AtomicBool::new(false),
             task_manager_on: AtomicBool::new(false),
             volume_on: AtomicBool::new(false),
             grave_left: AtomicBool::new(false),
@@ -391,6 +400,30 @@ impl Shared {
 
     pub fn set_tiling_vim(&self, on: bool) {
         self.tiling_vim_on.store(on, Ordering::Relaxed);
+    }
+
+    pub fn scratchpad_on(&self) -> bool {
+        self.scratchpad_on.load(Ordering::Relaxed)
+    }
+
+    pub fn set_scratchpad(&self, on: bool) {
+        self.scratchpad_on.store(on, Ordering::Relaxed);
+    }
+
+    pub fn pin_pip_on(&self) -> bool {
+        self.pin_pip_on.load(Ordering::Relaxed)
+    }
+
+    pub fn set_pin_pip(&self, on: bool) {
+        self.pin_pip_on.store(on, Ordering::Relaxed);
+    }
+
+    pub fn shelf_on(&self) -> bool {
+        self.shelf_on.load(Ordering::Relaxed)
+    }
+
+    pub fn set_shelf(&self, on: bool) {
+        self.shelf_on.store(on, Ordering::Relaxed);
     }
 
     pub fn task_manager_on(&self) -> bool {

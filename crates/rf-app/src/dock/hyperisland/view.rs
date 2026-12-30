@@ -268,6 +268,11 @@ fn icon_of(a: &Activity) -> L {
         Activity::Toggle { kind: rules::ToggleKind::NightLight, .. } => L::Moon,
         Activity::Toggle { kind: rules::ToggleKind::DoNotDisturb, on: true, .. } => L::BellOff,
         Activity::Toggle { kind: rules::ToggleKind::DoNotDisturb, on: false, .. } => L::Bell,
+        Activity::Toggle { kind: rules::ToggleKind::GameMode, .. } => L::Zap,
+        Activity::Toggle { kind: rules::ToggleKind::Pin, on: true, .. } => L::Pin,
+        Activity::Toggle { kind: rules::ToggleKind::Pin, on: false, .. } => L::PinOff,
+        Activity::Toggle { kind: rules::ToggleKind::Opacity, .. } => L::Eye,
+        Activity::Toggle { kind: rules::ToggleKind::Scratchpad, .. } => L::Layers,
         Activity::Recording { paused: true, .. } => L::Pause,
         Activity::Recording { paused: false, .. } => L::Video,
         Activity::AddOn(n) => match n.icon {
@@ -313,11 +318,17 @@ fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
             let title = match kind {
                 rules::ToggleKind::NightLight => t!("Gece ışığı"),
                 rules::ToggleKind::DoNotDisturb => t!("Rahatsız etmeyin"),
+                rules::ToggleKind::GameMode => t!("Oyun kipi"),
+                rules::ToggleKind::Pin => t!("Üstte sabitle"),
+                rules::ToggleKind::Opacity => t!("Pencere opaklığı"),
+                rules::ToggleKind::Scratchpad => t!("Hızlı pencere"),
             };
-            let state = match (on, detail) {
-                (true, Some(d)) if !d.is_empty() => format!("{} · {d}", t!("Açık")),
-                (true, _) => t!("Açık").to_string(),
-                (false, _) => t!("Kapalı").to_string(),
+            let state = match (kind, on, detail) {
+                (rules::ToggleKind::Opacity, _, Some(d)) if !d.is_empty() => d.clone(),
+                (_, true, Some(d)) if !d.is_empty() => format!("{} · {d}", t!("Açık")),
+                (_, true, _) => t!("Açık").to_string(),
+                (_, false, Some(d)) if !d.is_empty() => d.clone(),
+                (_, false, _) => t!("Kapalı").to_string(),
             };
             (title.to_string(), Some(state), None)
         }
@@ -545,6 +556,7 @@ fn capsule(a: &Activity, cover: Option<std::sync::Arc<RenderImage>>, minimal: Op
         Activity::Recording { paused: false, .. } => Hsla::from(rgb(0xEF4444)),
         Activity::Microphone { muted: true } => Hsla::from(rgb(0xEF4444)),
         Activity::Toggle { kind: rules::ToggleKind::NightLight, on: true, .. } => Hsla::from(rgb(0xF59E0B)),
+        Activity::Toggle { kind: rules::ToggleKind::GameMode, on: true, .. } => Hsla::from(rgb(0x10B981)),
         _ => ink.accent,
     };
     let plate = match cover {

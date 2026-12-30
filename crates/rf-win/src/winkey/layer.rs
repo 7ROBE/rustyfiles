@@ -518,6 +518,13 @@ impl KeyLayer {
                                         | super::machine::Combo::TileCycleMode
                                         | super::machine::Combo::TileToggleFloat
                                         | super::machine::Combo::TileToggleMonocle
+                                        | super::machine::Combo::ScratchpadToggle
+                                        | super::machine::Combo::ScratchpadAssign
+                                        | super::machine::Combo::PinToggle
+                                        | super::machine::Combo::OpacityUp
+                                        | super::machine::Combo::OpacityDown
+                                        | super::machine::Combo::PipToggle
+                                        | super::machine::Combo::ShelfToggle
                                 ))
                             || (c == super::machine::Combo::Explorer && self.shared.win_e_on())
                             || (c == super::machine::Combo::Run && self.shared.win_r_on())
@@ -548,6 +555,18 @@ impl KeyLayer {
                                     | super::machine::Combo::TileToggleFloat
                                     | super::machine::Combo::TileToggleMonocle
                             ) && self.shared.tiling_on())
+                            || (matches!(
+                                c,
+                                super::machine::Combo::ScratchpadToggle | super::machine::Combo::ScratchpadAssign
+                            ) && self.shared.scratchpad_on())
+                            || (matches!(
+                                c,
+                                super::machine::Combo::PinToggle
+                                    | super::machine::Combo::OpacityUp
+                                    | super::machine::Combo::OpacityDown
+                                    | super::machine::Combo::PipToggle
+                            ) && self.shared.pin_pip_on())
+                            || (c == super::machine::Combo::ShelfToggle && self.shared.shelf_on())
                             || (c == super::machine::Combo::WinAltTab && self.shared.alt_on()) =>
                     {
                         // A failed post must leave both halves of the shortcut to Windows.
@@ -936,6 +955,7 @@ fn combo_slot(vk: u32) -> Option<usize> {
         super::machine::VK_OEM_MINUS => Some(39),
         super::machine::VK_ADD => Some(40),
         super::machine::VK_SUBTRACT => Some(41),
+        super::machine::VK_OEM_3 => Some(42),
         _ => None,
     }
 }

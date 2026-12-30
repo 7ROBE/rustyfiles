@@ -247,6 +247,18 @@ pub trait Actions {
     fn tile_toggle_float(&mut self);
     /// Win+Alt+M: toggle Monocle focus-zoom mode.
     fn tile_toggle_monocle(&mut self);
+    /// Win+~: toggle global floating Scratchpad window.
+    fn scratchpad_toggle(&mut self);
+    /// Win+Shift+~: assign or unassign foreground window as global Scratchpad.
+    fn scratchpad_assign(&mut self);
+    /// Win+Ctrl+T: toggle Always-On-Top on foreground window.
+    fn pin_toggle(&mut self);
+    /// Win+Ctrl+Up / Down: step foreground window opacity (`+10` / `-10`).
+    fn opacity_step(&mut self, delta: i32);
+    /// Win+Ctrl+P: toggle Live Region Picture-in-Picture on foreground window.
+    fn pip_toggle(&mut self);
+    /// Win+Ctrl+S: toggle global OS-wide Floating File Shelf.
+    fn shelf_toggle(&mut self);
     /// Win+Shift+S: our screen snip.
     fn start_snip(&mut self);
     /// Win+Arrows / Win+Shift+Left/Right: Aero Snap & cross-monitor window movement.
@@ -548,6 +560,62 @@ pub fn handle(p: Posted, log_only: bool, shared: &Shared, a: &mut dyn Actions) {
         Posted::WinCombo(Combo::TileToggleMonocle) => {
             if !log_only { a.tile_toggle_monocle(); }
             a.log("win+alt+m: toggled monocle mode");
+        }
+        Posted::WinCombo(Combo::ScratchpadToggle) => {
+            if log_only {
+                a.log("win+~: would toggle scratchpad window (log only)");
+            } else {
+                a.scratchpad_toggle();
+                a.log("win+~: toggled scratchpad window");
+            }
+        }
+        Posted::WinCombo(Combo::ScratchpadAssign) => {
+            if log_only {
+                a.log("win+shift+~: would assign scratchpad window (log only)");
+            } else {
+                a.scratchpad_assign();
+                a.log("win+shift+~: assigned scratchpad window");
+            }
+        }
+        Posted::WinCombo(Combo::PinToggle) => {
+            if log_only {
+                a.log("win+ctrl+t: would toggle always-on-top pin (log only)");
+            } else {
+                a.pin_toggle();
+                a.log("win+ctrl+t: toggled always-on-top pin");
+            }
+        }
+        Posted::WinCombo(Combo::OpacityUp) => {
+            if log_only {
+                a.log("win+ctrl+up: would increase window opacity (log only)");
+            } else {
+                a.opacity_step(rf_win::win_pin::OPACITY_STEP_PCT);
+                a.log("win+ctrl+up: increased window opacity");
+            }
+        }
+        Posted::WinCombo(Combo::OpacityDown) => {
+            if log_only {
+                a.log("win+ctrl+down: would decrease window opacity (log only)");
+            } else {
+                a.opacity_step(-rf_win::win_pin::OPACITY_STEP_PCT);
+                a.log("win+ctrl+down: decreased window opacity");
+            }
+        }
+        Posted::WinCombo(Combo::PipToggle) => {
+            if log_only {
+                a.log("win+ctrl+p: would toggle live picture-in-picture (log only)");
+            } else {
+                a.pip_toggle();
+                a.log("win+ctrl+p: toggled live picture-in-picture");
+            }
+        }
+        Posted::WinCombo(Combo::ShelfToggle) => {
+            if log_only {
+                a.log("win+ctrl+s: would toggle floating file shelf (log only)");
+            } else {
+                a.shelf_toggle();
+                a.log("win+ctrl+s: toggled floating file shelf");
+            }
         }
         Posted::WinCombo(Combo::Snip) => {
             if log_only {
@@ -916,6 +984,84 @@ impl Actions for GpuiActions<'_> {
                 cx.update(|cx| cx.refresh_windows());
             })
             .detach();
+    }
+
+    fn scratchpad_toggle(&mut self) {
+        self.cx
+            .spawn(async move |cx| {
+                let outcome = cx.background_executor().spawn(async move { rf_win::scratchpad::toggle() }).await;
+                let _ = cx.update(|cx| {
+                    use rf_win::dock::hyperisland::ToggleKind;
+                    use rf_win::scratchpad::ToggleOutcome;
+                    match outcome {
+                        ToggleOutcome::Shown(title) => crate::dock::hyperisland::push_toggle(ToggleKind::Scratchpad, true, (!title.is_empty()).then_some(title), cx),
+                        ToggleOutcome::Hidden(title) => crate::dock::hyperisland::push_toggle(ToggleKind::Scratchpad, false, (!title.is_empty()).then_some(title), cx),
+                        ToggleOutcome::Unassigned => crate::dock::hyperisland::push_toggle(ToggleKind::Scratchpad, false, Some(crate::t!("Win+Shift+~ ile pencere ata").to_string()), cx),
+                    }
+                });
+            })
+            .detach();
+    }
+
+    fn scratchpad_assign(&mut self) {
+        self.cx
+            .spawn(async move |cx| {
+                let outcome = cx.background_executor().spawn(async move { rf_win::scratchpad::assign_foreground() }).await;
+                let _ = cx.update(|cx| {
+                    use rf_win::dock::hyperisland::ToggleKind;
+                    use rf_win::scratchpad::AssignOutcome;
+                    match outcome {
+                        AssignOutcome::Assigned(title) => crate::dock::hyperisland::push_toggle(ToggleKind::Scratchpad, true, (!title.is_empty()).then_some(title), cx),
+                        AssignOutcome::Cleared(title) => crate::dock::hyperisland::push_toggle(ToggleKind::Scratchpad, false, (!title.is_empty()).then_some(title), cx),
+                        AssignOutcome::Rejected => {}
+                    }
+                });
+            })
+            .detach();
+    }
+
+    fn pin_toggle(&mut self) {
+        self.cx
+            .spawn(async move |cx| {
+                let res = cx.background_executor().spawn(async move { rf_win::win_pin::toggle_topmost_foreground() }).await;
+                if let Some((_, title, pinned)) = res {
+                    let _ = cx.update(|cx| {
+                        crate::dock::hyperisland::push_toggle(
+                            rf_win::dock::hyperisland::ToggleKind::Pin,
+                            pinned,
+                            (!title.is_empty()).then_some(title),
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
+    }
+
+    fn opacity_step(&mut self, delta: i32) {
+        self.cx
+            .spawn(async move |cx| {
+                let res = cx.background_executor().spawn(async move { rf_win::win_pin::step_opacity_foreground(delta) }).await;
+                if let Some((_, _, pct)) = res {
+                    let _ = cx.update(|cx| {
+                        crate::dock::hyperisland::push_toggle(
+                            rf_win::dock::hyperisland::ToggleKind::Opacity,
+                            pct < 100,
+                            Some(format!("{pct}%")),
+                            cx,
+                        );
+                    });
+                }
+            })
+            .detach();
+    }
+
+    fn pip_toggle(&mut self) {
+        crate::pip_window::toggle_for_foreground(self.cx);
+    }
+
+    fn shelf_toggle(&mut self) {
+        crate::floating_shelf::toggle(self.cx);
     }
 
     fn open_windows_settings(&mut self) {
@@ -1360,13 +1506,19 @@ fn apply(cx: &mut App, role: Role) {
     let combos = role == Role::Dock && combos_wanted(win, mode);
     let emoji = s.emoji_panel;
     let history = clip_panel_takes(View::Clipboard, s.shell_clip_panel, win, mode);
+    let scratchpad_on = role == Role::Dock && dock_enabled && s.shell_scratchpad;
+    let pin_pip_on = role == Role::Dock && dock_enabled && s.shell_window_pin_pip;
+    let shelf_on = role == Role::Dock && dock_enabled && s.shell_floating_shelf;
     if !eligible(role, dock_enabled, mode) || !(emoji || history) {
         release_panel(cx);
     } else if !cx.has_global::<PanelOwner>() && let Some(claim) = input_panel::try_claim() {
         cx.set_global(PanelOwner { _claim: claim });
     }
+    if role == Role::Dock && !scratchpad_on {
+        cx.background_executor().spawn(async { rf_win::scratchpad::shutdown(); }).detach();
+    }
     let owner = cx.has_global::<PanelOwner>();
-    if !win && !alt && !win_e && !win_r && !task_manager && !search_tap && !volume && !owner {
+    if !win && !alt && !win_e && !win_r && !task_manager && !search_tap && !volume && !owner && !scratchpad_on && !pin_pip_on && !shelf_on {
         stop_because(cx, "no shortcuts wanted");
         if role == Role::Dock { note_hook(win, alt, true); }
         return;
@@ -1528,6 +1680,9 @@ fn apply(cx: &mut App, role: Role) {
     shared.set_vdesktop(role == Role::Dock && vdesktop_on && host.installed);
     shared.set_tiling(role == Role::Dock && tiling_on && host.installed);
     shared.set_tiling_vim(tiling_vim);
+    shared.set_scratchpad(scratchpad_on && host.installed);
+    shared.set_pin_pip(pin_pip_on && host.installed);
+    shared.set_shelf(shelf_on && host.installed);
     // (the chords above each have a switch of their own: only the tap comes with `search_tap`)
     shared.set_wanted((win || search_tap) && host.installed, alt && host.installed);
     if host.installed {
@@ -1631,6 +1786,9 @@ fn stop_because(cx: &mut App, why: &str) {
         shared.set_win_r(false);
         shared.set_task_manager(false);
         shared.set_volume(false);
+        shared.set_scratchpad(false);
+        shared.set_pin_pip(false);
+        shared.set_shelf(false);
     }
     VOLUME_KEYS.store(false, std::sync::atomic::Ordering::Relaxed);
     drop(host);
@@ -1818,6 +1976,12 @@ mod tests {
         vdesk_next: u32,
         vdesk_close: u32,
         tiling_actions: u32,
+        scratch_toggles: u32,
+        scratch_assigns: u32,
+        pins: u32,
+        opacity_deltas: Vec<i32>,
+        pips: u32,
+        shelves: u32,
         snips: u32,
         snaps: Vec<rf_core::winsnap::SnapCommand>,
         minimize_alls: u32,
@@ -1905,6 +2069,24 @@ mod tests {
         }
         fn tile_toggle_monocle(&mut self) {
             self.tiling_actions += 1;
+        }
+        fn scratchpad_toggle(&mut self) {
+            self.scratch_toggles += 1;
+        }
+        fn scratchpad_assign(&mut self) {
+            self.scratch_assigns += 1;
+        }
+        fn pin_toggle(&mut self) {
+            self.pins += 1;
+        }
+        fn opacity_step(&mut self, delta: i32) {
+            self.opacity_deltas.push(delta);
+        }
+        fn pip_toggle(&mut self) {
+            self.pips += 1;
+        }
+        fn shelf_toggle(&mut self) {
+            self.shelves += 1;
         }
 
         fn open_windows_settings(&mut self) {
@@ -2350,17 +2532,28 @@ mod tests {
         handle(Posted::WinCombo(Combo::DesktopPrev), false, &s, &mut f);
         handle(Posted::WinCombo(Combo::DesktopNext), false, &s, &mut f);
         handle(Posted::WinCombo(Combo::DesktopClose), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::ScratchpadToggle), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::ScratchpadAssign), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::PinToggle), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::OpacityUp), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::OpacityDown), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::PipToggle), false, &s, &mut f);
+        handle(Posted::WinCombo(Combo::ShelfToggle), false, &s, &mut f);
         assert_eq!((f.minimize_alls, f.restore_mins, f.projects, f.screenshots, f.mixers, f.calendars, f.casts), (1, 1, 1, 1, 1, 1, 1));
         assert_eq!((f.win_alt_tabs, f.vdesk_new, f.vdesk_prev, f.vdesk_next, f.vdesk_close), (1, 1, 1, 1, 1));
+        assert_eq!((f.scratch_toggles, f.scratch_assigns, f.pins, f.pips, f.shelves), (1, 1, 1, 1, 1));
+        assert_eq!(f.opacity_deltas, vec![10, -10]);
 
         // Log-only must dispatch nothing.
         let mut lo = Fake::default();
-        for combo in [Combo::SnapLeft, Combo::MoveMonitorRight, Combo::MinimizeAll, Combo::RestoreMinimized, Combo::Project, Combo::Screenshot, Combo::VolumeMixer, Combo::Calendar, Combo::Cast, Combo::WinAltTab, Combo::DesktopNew, Combo::DesktopPrev, Combo::DesktopNext, Combo::DesktopClose] {
+        for combo in [Combo::SnapLeft, Combo::MoveMonitorRight, Combo::MinimizeAll, Combo::RestoreMinimized, Combo::Project, Combo::Screenshot, Combo::VolumeMixer, Combo::Calendar, Combo::Cast, Combo::WinAltTab, Combo::DesktopNew, Combo::DesktopPrev, Combo::DesktopNext, Combo::DesktopClose, Combo::ScratchpadToggle, Combo::ScratchpadAssign, Combo::PinToggle, Combo::OpacityUp, Combo::OpacityDown, Combo::PipToggle, Combo::ShelfToggle] {
             handle(Posted::WinCombo(combo), true, &s, &mut lo);
         }
         assert!(lo.snaps.is_empty());
         assert_eq!((lo.minimize_alls, lo.restore_mins, lo.projects, lo.screenshots, lo.mixers, lo.calendars, lo.casts), (0, 0, 0, 0, 0, 0, 0));
         assert_eq!((lo.win_alt_tabs, lo.vdesk_new, lo.vdesk_prev, lo.vdesk_next, lo.vdesk_close), (0, 0, 0, 0, 0));
+        assert_eq!((lo.scratch_toggles, lo.scratch_assigns, lo.pins, lo.pips, lo.shelves), (0, 0, 0, 0, 0));
+        assert!(lo.opacity_deltas.is_empty());
         assert!(lo.lines.iter().all(|l| l.contains("would")));
     }
 

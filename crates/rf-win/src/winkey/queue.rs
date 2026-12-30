@@ -260,6 +260,13 @@ const CODE_COMBO_TILE_SHRINK: u32 = 0x8C;
 const CODE_COMBO_TILE_CYCLE_MODE: u32 = 0x8D;
 const CODE_COMBO_TILE_TOGGLE_FLOAT: u32 = 0x8E;
 const CODE_COMBO_TILE_TOGGLE_MONOCLE: u32 = 0x8F;
+const CODE_COMBO_SCRATCHPAD_TOGGLE: u32 = 0x90;
+const CODE_COMBO_SCRATCHPAD_ASSIGN: u32 = 0x91;
+const CODE_COMBO_PIN_TOGGLE: u32 = 0x92;
+const CODE_COMBO_OPACITY_UP: u32 = 0x93;
+const CODE_COMBO_OPACITY_DOWN: u32 = 0x94;
+const CODE_COMBO_PIP_TOGGLE: u32 = 0x95;
+const CODE_COMBO_SHELF_TOGGLE: u32 = 0x96;
 
 fn effect_code(e: Effect) -> u32 {
     match e {
@@ -343,6 +350,13 @@ impl Posted {
             Posted::WinCombo(Combo::TileCycleMode) => CODE_COMBO_TILE_CYCLE_MODE,
             Posted::WinCombo(Combo::TileToggleFloat) => CODE_COMBO_TILE_TOGGLE_FLOAT,
             Posted::WinCombo(Combo::TileToggleMonocle) => CODE_COMBO_TILE_TOGGLE_MONOCLE,
+            Posted::WinCombo(Combo::ScratchpadToggle) => CODE_COMBO_SCRATCHPAD_TOGGLE,
+            Posted::WinCombo(Combo::ScratchpadAssign) => CODE_COMBO_SCRATCHPAD_ASSIGN,
+            Posted::WinCombo(Combo::PinToggle) => CODE_COMBO_PIN_TOGGLE,
+            Posted::WinCombo(Combo::OpacityUp) => CODE_COMBO_OPACITY_UP,
+            Posted::WinCombo(Combo::OpacityDown) => CODE_COMBO_OPACITY_DOWN,
+            Posted::WinCombo(Combo::PipToggle) => CODE_COMBO_PIP_TOGGLE,
+            Posted::WinCombo(Combo::ShelfToggle) => CODE_COMBO_SHELF_TOGGLE,
             Posted::ClipKey(k) => CODE_CLIP + k.index() as u32,
             Posted::EmojiKey { key, session } => {
                 let tag = u64::from(session) << 16;
@@ -419,6 +433,13 @@ impl Posted {
             CODE_COMBO_TILE_CYCLE_MODE => Some(Posted::WinCombo(Combo::TileCycleMode)),
             CODE_COMBO_TILE_TOGGLE_FLOAT => Some(Posted::WinCombo(Combo::TileToggleFloat)),
             CODE_COMBO_TILE_TOGGLE_MONOCLE => Some(Posted::WinCombo(Combo::TileToggleMonocle)),
+            CODE_COMBO_SCRATCHPAD_TOGGLE => Some(Posted::WinCombo(Combo::ScratchpadToggle)),
+            CODE_COMBO_SCRATCHPAD_ASSIGN => Some(Posted::WinCombo(Combo::ScratchpadAssign)),
+            CODE_COMBO_PIN_TOGGLE => Some(Posted::WinCombo(Combo::PinToggle)),
+            CODE_COMBO_OPACITY_UP => Some(Posted::WinCombo(Combo::OpacityUp)),
+            CODE_COMBO_OPACITY_DOWN => Some(Posted::WinCombo(Combo::OpacityDown)),
+            CODE_COMBO_PIP_TOGGLE => Some(Posted::WinCombo(Combo::PipToggle)),
+            CODE_COMBO_SHELF_TOGGLE => Some(Posted::WinCombo(Combo::ShelfToggle)),
             CODE_TASK_MANAGER => Some(Posted::TaskManager),
             CODE_VOLUME_MUTE => Some(Posted::Volume(VolumeAction::ToggleMute)),
             CODE_VOLUME_DOWN => Some(Posted::Volume(VolumeAction::Down)),

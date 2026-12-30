@@ -251,7 +251,7 @@ mod win {
     /// Pushes newly arrived rich WinRT notifications onto the native HyperGlass banner stack (Shell mode only,
     /// respecting rustyfiles Do Not Disturb, open Notification panel, and fullscreen games).
     pub fn push_winrt(toasts: Vec<RichToast>, cx: &mut App) {
-        if toasts.is_empty() || !in_shell_mode() || crate::dock::notif_state::is_panel_open(cx) {
+        if toasts.is_empty() || !in_shell_mode() || rf_win::game_mode::is_dnd_active() || crate::dock::notif_state::is_panel_open(cx) {
             return;
         }
         cx.spawn(async move |cx| {
@@ -323,7 +323,7 @@ mod win {
 
     /// Pushes a legacy System Tray `NIF_INFO` balloon onto the native HyperGlass banner stack (Shell mode only).
     pub fn push_tray_balloon(balloon: TrayBalloon, cx: &mut App) {
-        if !in_shell_mode() || crate::dock::notif_state::is_panel_open(cx) {
+        if !in_shell_mode() || rf_win::game_mode::is_dnd_active() || crate::dock::notif_state::is_panel_open(cx) {
             return;
         }
         let respect_quiet = balloon.respect_quiet_time;

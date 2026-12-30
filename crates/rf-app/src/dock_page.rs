@@ -511,6 +511,66 @@ fn dock_rows() -> Vec<Entry> {
             Some(t!("İki simge arasındaki boşluğa tıklamak yakındaki uygulamayı hemen açar. Kapalıyken Dock kısa bir an ikinci tıklamayı bekler, çünkü boşluğa çift tıklamak masaüstünü gösterir.")),
             Control::Switch(|s| s.dock_gap_click_at_once, |s, v| s.dock_gap_click_at_once = v),
         ),
+        e(
+            "shell-hot-corners",
+            "shell_hot_corners",
+            Dock,
+            dock,
+            L::Sparkles,
+            t!("Etkin ekran köşeleri (Hot Corners)"),
+            Some(t!("İmleci ekranın dört köşesinden birine yasladığınızda Görev Görünümü, Masaüstünü Göster, HyperSearch veya seçtiğiniz eylemi tetikler; tam ekran oyunlarda kendiliğinden durur.")),
+            Control::Switch(|s| s.shell_hot_corners, |s, v| s.shell_hot_corners = v),
+        ),
+        e(
+            "shell-hot-corner-tl",
+            "shell_hot_corner_tl",
+            Dock,
+            dock,
+            L::AppWindow,
+            t!("Sol üst köşe eylemi"),
+            Some(t!("İmleç sol üst köşede beklediğinde çalışacak eylem.")),
+            Control::Pick(hot_corner_tl_of, set_hot_corner_tl, hot_corner_action_choices),
+        ),
+        e(
+            "shell-hot-corner-tr",
+            "shell_hot_corner_tr",
+            Dock,
+            dock,
+            L::AppWindow,
+            t!("Sağ üst köşe eylemi"),
+            Some(t!("İmleç sağ üst köşede beklediğinde çalışacak eylem.")),
+            Control::Pick(hot_corner_tr_of, set_hot_corner_tr, hot_corner_action_choices),
+        ),
+        e(
+            "shell-hot-corner-bl",
+            "shell_hot_corner_bl",
+            Dock,
+            dock,
+            L::AppWindow,
+            t!("Sol alt köşe eylemi"),
+            Some(t!("İmleç sol alt köşede beklediğinde çalışacak eylem.")),
+            Control::Pick(hot_corner_bl_of, set_hot_corner_bl, hot_corner_action_choices),
+        ),
+        e(
+            "shell-hot-corner-br",
+            "shell_hot_corner_br",
+            Dock,
+            dock,
+            L::AppWindow,
+            t!("Sağ alt köşe eylemi"),
+            Some(t!("İmleç sağ alt köşede beklediğinde çalışacak eylem.")),
+            Control::Pick(hot_corner_br_of, set_hot_corner_br, hot_corner_action_choices),
+        ),
+        e(
+            "shell-hot-corner-delay-ms",
+            "shell_hot_corner_delay_ms",
+            Dock,
+            dock,
+            L::Gauge,
+            t!("Köşe bekleme gecikmesi"),
+            Some(t!("Yanlışlıkla tetiklenmeyi önlemek için imlecin köşede beklemesi gereken süre.")),
+            Control::PickU16(|s| s.shell_hot_corner_delay_ms, |s, v| s.shell_hot_corner_delay_ms = v, hot_corner_delay_choices),
+        ),
     ]
 }
 
@@ -873,6 +933,36 @@ fn tiling_rows() -> Vec<Entry> {
             None,
             Control::Apps(|s| &s.shell_invisible_borders_exclude, |s, v| s.shell_invisible_borders_exclude = v),
         ),
+        e(
+            "shell-scratchpad",
+            "shell_scratchpad",
+            Tiling,
+            dock,
+            L::Layers,
+            t!("Hızlı pencere katmanı (Win+~ / Win+Shift+~)"),
+            Some(t!("Seçtiğiniz herhangi bir pencereyi Win+Shift+~ ile atayın ve Win+~ ile tüm sanal masaüstlerinin üzerinde ortalanmış olarak çağırıp gizleyin.")),
+            Control::Switch(|s| s.shell_scratchpad, |s, v| s.shell_scratchpad = v),
+        ),
+        e(
+            "shell-window-pin-pip",
+            "shell_window_pin_pip",
+            Tiling,
+            dock,
+            L::Pin,
+            t!("Üstte sabitle, opaklık ve canlı PiP (Win+Ctrl+T/P)"),
+            Some(t!("Öndeki pencereyi Win+Ctrl+T ile üstte sabitleyin, Win+Ctrl+Yukarı/Aşağı ile saydamlaştırın veya Win+Ctrl+P ile kırpılabilir canlı PiP mini penceresi açın.")),
+            Control::Switch(|s| s.shell_window_pin_pip, |s, v| s.shell_window_pin_pip = v),
+        ),
+        e(
+            "shell-floating-shelf",
+            "shell_floating_shelf",
+            Tiling,
+            dock,
+            L::FolderInput,
+            t!("Genel Yüzer Dosya Rafı (Win+Ctrl+S)"),
+            Some(t!("Herhangi bir uygulamadan dosya sürükleyip toplayabileceğiniz ve klasör değiştirdikten sonra hedefe bırakabileceğiniz her zaman üstte HyperGlass dosya rafı.")),
+            Control::Switch(|s| s.shell_floating_shelf, |s, v| s.shell_floating_shelf = v),
+        ),
     ]
 }
 
@@ -1088,6 +1178,46 @@ fn shell_perf_rows() -> Vec<Entry> {
             t!("DirectLook'u yalnızca gerektiğinde başlat"),
             Some(t!("DirectLook'u arka planda sürekli açık tutmak yerine ilk Boşluk önizlemesinde başlatır ve kapatıldıktan 90 saniye sonra bellekten çıkarır.")),
             Control::Switch(|s| s.shell_directlook_on_demand, |s, v| s.shell_directlook_on_demand = v),
+        ),
+        e(
+            "shell-game-mode",
+            "shell_game_mode",
+            ShellPerf,
+            dock,
+            L::Zap,
+            t!("Akıllı Odak / Oyun Kipi"),
+            Some(t!("Tam ekran bir oyun algılandığında sıfır yük için HyperGlass yakalamasını duraklatır, bildirim şeritlerini susturur ve isteğe bağlı güç planını değiştirir.")),
+            Control::Switch(|s| s.shell_game_mode, |s, v| s.shell_game_mode = v),
+        ),
+        e(
+            "shell-game-mode-pause-glass",
+            "shell_game_mode_pause_glass",
+            ShellPerf,
+            dock,
+            L::Monitor,
+            t!("Oyun kipinde HyperGlass yakalamasını duraklat"),
+            Some(t!("Oyun Kipi etkinleştiğinde ekran arkası bulanıklaştırma yakalamasını sıfır GPU yükü için tamamen duraklatır.")),
+            Control::Switch(|s| s.shell_game_mode_pause_glass, |s, v| s.shell_game_mode_pause_glass = v),
+        ),
+        e(
+            "shell-game-mode-dnd",
+            "shell_game_mode_dnd",
+            ShellPerf,
+            dock,
+            L::BellOff,
+            t!("Oyun kipinde bildirim şeritlerini sustur"),
+            Some(t!("Tam ekran oyun oynarken rustyfiles bildirim şeritlerini ve tepsi balonlarını sessizce bastırır.")),
+            Control::Switch(|s| s.shell_game_mode_dnd, |s, v| s.shell_game_mode_dnd = v),
+        ),
+        e(
+            "shell-game-mode-power-plan",
+            "shell_game_mode_power_plan",
+            ShellPerf,
+            dock,
+            L::Gauge,
+            t!("Oyun kipinde Yüksek Performans güç planına geç"),
+            Some(t!("Oyun Kipi açıldığında Windows Yüksek Performans güç planını etkinleştirir ve oyundan çıkınca önceki planı otomatik geri yükler.")),
+            Control::Switch(|s| s.shell_game_mode_power_plan, |s, v| s.shell_game_mode_power_plan = v),
         ),
     ]
 }
@@ -3088,6 +3218,75 @@ fn glass_capture_fps_choices() -> Vec<(u8, String)> {
     ]
 }
 
+fn hot_corner_to_u8(a: crate::settings::HotCornerActionPref) -> u8 {
+    use crate::settings::HotCornerActionPref as A;
+    match a {
+        A::None => 0,
+        A::MissionControl => 1,
+        A::ShowDesktop => 2,
+        A::HyperSearch => 3,
+        A::ScreenSnip => 4,
+        A::StartMenu => 5,
+        A::ControlCentre => 6,
+        A::Notifications => 7,
+        A::Scratchpad => 8,
+        A::FloatingShelf => 9,
+        A::LockScreen => 10,
+        A::DisplaySleep => 11,
+    }
+}
+
+fn hot_corner_from_u8(v: u8) -> crate::settings::HotCornerActionPref {
+    use crate::settings::HotCornerActionPref as A;
+    match v {
+        1 => A::MissionControl,
+        2 => A::ShowDesktop,
+        3 => A::HyperSearch,
+        4 => A::ScreenSnip,
+        5 => A::StartMenu,
+        6 => A::ControlCentre,
+        7 => A::Notifications,
+        8 => A::Scratchpad,
+        9 => A::FloatingShelf,
+        10 => A::LockScreen,
+        11 => A::DisplaySleep,
+        _ => A::None,
+    }
+}
+
+fn hot_corner_tl_of(s: &Settings) -> u8 { hot_corner_to_u8(s.shell_hot_corner_tl) }
+fn set_hot_corner_tl(s: &mut Settings, v: u8) { s.shell_hot_corner_tl = hot_corner_from_u8(v); }
+fn hot_corner_tr_of(s: &Settings) -> u8 { hot_corner_to_u8(s.shell_hot_corner_tr) }
+fn set_hot_corner_tr(s: &mut Settings, v: u8) { s.shell_hot_corner_tr = hot_corner_from_u8(v); }
+fn hot_corner_bl_of(s: &Settings) -> u8 { hot_corner_to_u8(s.shell_hot_corner_bl) }
+fn set_hot_corner_bl(s: &mut Settings, v: u8) { s.shell_hot_corner_bl = hot_corner_from_u8(v); }
+fn hot_corner_br_of(s: &Settings) -> u8 { hot_corner_to_u8(s.shell_hot_corner_br) }
+fn set_hot_corner_br(s: &mut Settings, v: u8) { s.shell_hot_corner_br = hot_corner_from_u8(v); }
+
+fn hot_corner_action_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, t!("Yok").into()),
+        (1, t!("Görev Görünümü (Mission Control)").into()),
+        (2, t!("Masaüstünü göster").into()),
+        (3, t!("HyperSearch").into()),
+        (4, t!("Ekran alıntısı").into()),
+        (5, t!("Başlat menüsü").into()),
+        (6, t!("Denetim merkezi").into()),
+        (7, t!("Bildirimler").into()),
+        (8, t!("Hızlı pencere").into()),
+        (9, t!("Yüzer Dosya Rafı").into()),
+        (10, t!("Ekranı kilitle").into()),
+        (11, t!("Ekranı uykuya al").into()),
+    ]
+}
+
+fn hot_corner_delay_choices() -> Vec<(u16, String)> {
+    [100u16, 200, 250, 350, 500, 750]
+        .into_iter()
+        .map(|ms| (ms, format!("{ms} ms")))
+        .collect()
+}
+
 /// Converts RustyFiles' Settings into the `rf-win` shell-bloat policy, gating SearchHost / StartMenu
 /// strictly on whether RustyFiles currently owns those roles.
 pub(crate) fn bloat_policy_of(s: &Settings) -> rf_win::shell_bloat::BloatPolicy {
@@ -4133,16 +4332,16 @@ mod tests {
         assert_eq!(secs, Section::ALL.to_vec(), "an empty section would be a heading with nothing under it");
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
-        assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_keep_room", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once"]);
+        assert_eq!(ids(Section::Dock), ["dock_enabled", "dock_size", "dock_merge_left", "dock_side_tall", "dock_position", "dock_edge_gap", "dock_all_monitors", "dock_apps_where", "dock_pins_main_only", "dock_places_main_only", "dock_open_on_clicked_monitor", "dock_start_main_only", "dock_autohide", "dock_autohide_keep_room", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_autohide_search", "dock_reserve", "dock_fullscreen_ignored_apps", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_gap_menu", "dock_gap_click_at_once", "shell_hot_corners", "shell_hot_corner_tl", "shell_hot_corner_tr", "shell_hot_corner_bl", "shell_hot_corner_br", "shell_hot_corner_delay_ms"]);
         assert_eq!(ids(Section::Look), ["dock_backdrop_always", "dock_maximized_backdrop", "dock_bar_app_theme", "dock_window_titles", "dock_window_title_size", "dock_backdrop_hide_maximized", "dock_corner_radius", "dock_icon_gap", "dock_labels", "dock_text_color", "dock_windows_font", "dock_active_accent", "dock_magnify", "dock_lively", "dock_animation_speed", "dock_start_grow", "dock_lock_icons", "dock_thin_when_maximized", "dock_keep_thin_on_hover", "dock_thin_when_idle", "dock_compact_when_thin", "dock_middle_low"]);
         assert_eq!(ids(Section::Glass), ["dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance", "shell_win10_acrylic"]);
         assert_eq!(ids(Section::Start), ["dock_apps_left", "dock_left_centre_space", "dock_left_width", "dock_own_start", "dock_start_icon", "dock_start_logo_round", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "shell_win_key", "dock_win_search", "dock_leave_digits", "dock_search", "dock_search_hypersearch", "dock_weather_city", "dock_weather_place", "dock_weather_show_state", "dock_weather_12h", "dock_weather_colors"]);
         assert_eq!(ids(Section::Apps), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hyperisland_hide_music_fullscreen", "dock_hyperisland_position", "dock_hyperisland_kbd_layout", "shell_hw_osd_mode", "shell_own_kbd_osd", "dock_hover_previews", "dock_preview_size", "dock_preview_open_ms", "dock_preview_switch_ms", "dock_preview_close_ms", "dock_preview_near", "dock_preview_controls", "dock_preview_middle_close", "dock_middle_click_end_task", "dock_app_menu", "dock_middle_click_close", "dock_attention_bounce", "dock_ignore_attention", "dock_app_badges", "dock_pins_left", "dock_running_divider", "dock_all_desktops", "dock_recent_apps", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_task_manager_program", "dock_ignored_apps", "dock_scroll_volume", "dock_scroll_volume_step"]);
         assert_eq!(ids(Section::AltTab), ["shell_own_switcher", "dock_switcher_hover_selects", "dock_switcher_glass", "dock_switcher_leave_grave", "dock_switcher_alt_tab_location", "dock_switcher_alt_tab_windows", "dock_switcher_win_alt_tab_location", "dock_switcher_win_alt_tab_windows", "shell_virtual_desktops", "dock_vdesktop_pill"]);
-        assert_eq!(ids(Section::Tiling), ["shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_replace_windows_snap_layouts", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_invisible_borders", "shell_invisible_borders_exclude"]);
+        assert_eq!(ids(Section::Tiling), ["shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_replace_windows_snap_layouts", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_invisible_borders", "shell_invisible_borders_exclude", "shell_scratchpad", "shell_window_pin_pip", "shell_floating_shelf"]);
         assert_eq!(ids(Section::Animations), ["shell_win_anim_enabled", "shell_win_anim_minimize", "shell_win_anim_open_close", "shell_win_anim_workspace", "shell_win_anim_speed", "shell_win_anim_hide_to_tray", "shell_win_anim_pause_fullscreen"]);
         assert_eq!(ids(Section::SystemHubs), ["shell_own_sys_settings", "shell_own_sys_admin", "shell_cpl_mode", "shell_own_power_dialog", "shell_own_open_with", "shell_own_drive_dialogs", "shell_own_winver"]);
-        assert_eq!(ids(Section::ShellPerf), ["shell_idle_memory_trim", "shell_reclaim_idle_panels", "shell_bloat_trim", "shell_glass_capture_fps", "shell_directlook_on_demand"]);
+        assert_eq!(ids(Section::ShellPerf), ["shell_idle_memory_trim", "shell_reclaim_idle_panels", "shell_bloat_trim", "shell_glass_capture_fps", "shell_directlook_on_demand", "shell_game_mode", "shell_game_mode_pause_glass", "shell_game_mode_dnd", "shell_game_mode_power_plan"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
         assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "dock_language_hint", "dock_prayer_place", "dock_prayer_city", "dock_prayer_method", "dock_prayer_asr_hanafi", "dock_prayer_hijri_offset", "dock_prayer_12h", "dock_prayer_alerts"]);
