@@ -364,10 +364,11 @@ fn walk(dir: &Path, depth: usize, max_files: usize, max_depth: usize, out: &mut 
     }
 }
 
-// (from ntdll: the documented way to find a process's PEB, where its working folder is kept)
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+    fn NtQuerySystemInformation(class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+    fn NtQueryObject(handle: HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
 }
 
 /// The programs whose working folder is one of `dirs` or inside one (a terminal or an editor opened there): Windows won't rename,
@@ -747,6 +748,349 @@ pub fn module_holders(paths: &[PathBuf]) -> Vec<(u32, String, PathBuf)> {
     out
 }
 
+pub fn nt_handle_holders(paths: &[PathBuf]) -> Vec<(u32, String, PathBuf)> {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GETFINALPATHNAMEBYHANDLE_FLAGS,
+        GetFileType, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_NT,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE};
+
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820;
+    const SYSTEM_EXTENDED_HANDLE_INFORMATION: u32 = 64;
+    const OBJECT_NAME_INFORMATION: u32 = 1;
+    const OBJECT_TYPE_INFORMATION: u32 = 2;
+    const NAME_BUF_LEN: usize = 16 * 1024;
+    const MAX_SYS_BUF: usize = 128 * 1024 * 1024;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    #[repr(C)]
+    struct SystemHandleEntryEx {
+        object: *mut core::ffi::c_void,
+        unique_process_id: usize,
+        handle_value: usize,
+        granted_access: u32,
+        creator_back_trace_index: u16,
+        object_type_index: u16,
+        handle_attributes: u32,
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    struct SystemHandleInfoEx {
+        number_of_handles: usize,
+        reserved: usize,
+        handles: [SystemHandleEntryEx; 1],
+    }
+
+    unsafe fn unicode_to_string(us: &UnicodeString) -> String {
+        if us.buffer.is_null() || us.length == 0 {
+            return String::new();
+        }
+        let chars = (us.length as usize) / 2;
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(us.buffer, chars) })
+    }
+
+    fn final_nt_name(h: HANDLE) -> Option<String> {
+        let mut wbuf = [0u16; 1024];
+        let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_NT.0);
+        let n = unsafe { GetFinalPathNameByHandleW(h, &mut wbuf, flags) };
+        if n == 0 || n as usize >= wbuf.len() {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&wbuf[..n as usize]))
+    }
+
+    fn query_handle_name_direct(h: HANDLE, buf: &mut [u8]) -> Option<String> {
+        unsafe {
+            if GetFileType(h) != FILE_TYPE_DISK {
+                return None;
+            }
+            let mut ret = 0u32;
+            let st = NtQueryObject(h, OBJECT_NAME_INFORMATION, buf.as_mut_ptr().cast(), buf.len() as u32, &mut ret);
+            if st < 0 {
+                return None;
+            }
+            let us = &*(buf.as_ptr().cast::<UnicodeString>());
+            let s = unicode_to_string(us);
+            if s.is_empty() {
+                return None;
+            }
+            if s.contains('~') {
+                return final_nt_name(h).or(Some(s));
+            }
+            Some(s)
+        }
+    }
+
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scratch = vec![0u8; NAME_BUF_LEN];
+    let target_handles: Vec<HANDLE> = paths
+        .iter()
+        .filter_map(|p| {
+            let w = wide(p);
+            let h = unsafe {
+                CreateFileW(
+                    PCWSTR(w.as_ptr()),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    None,
+                )
+            }
+            .ok()?;
+            (h != INVALID_HANDLE_VALUE).then_some(h)
+        })
+        .collect();
+    let mut target_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut target_dirs: Vec<(String, String, PathBuf)> = Vec::new();
+    for (p, &h) in paths.iter().zip(target_handles.iter()) {
+        let mut names = Vec::new();
+        if let Some(n) = final_nt_name(h) {
+            names.push(n);
+        }
+        if let Some(n) = query_handle_name_direct(h, &mut scratch)
+            && !names.iter().any(|x| x.eq_ignore_ascii_case(&n))
+        {
+            names.push(n);
+        }
+        for kname in names {
+            let klow = kname.trim_end_matches('\\').to_lowercase();
+            if p.is_dir() {
+                let prefix = format!("{klow}\\");
+                if !target_dirs.iter().any(|(dk, _, _)| dk == &klow) {
+                    target_dirs.push((klow, prefix, p.clone()));
+                }
+            } else {
+                target_files.entry(klow).or_insert_with(|| p.clone());
+            }
+        }
+    }
+    if target_files.is_empty() && target_dirs.is_empty() {
+        for h in target_handles {
+            let _ = unsafe { CloseHandle(h) };
+        }
+        return Vec::new();
+    }
+
+    let match_kernel = |kname: &str| -> Option<PathBuf> {
+        let trimmed = kname.trim_end_matches('\\');
+        let klow = trimmed.to_lowercase();
+        if let Some(p) = target_files.get(&klow) {
+            return Some(p.clone());
+        }
+        for (dk, prefix, orig) in &target_dirs {
+            if klow == *dk {
+                return Some(orig.clone());
+            }
+            if klow.starts_with(prefix) {
+                let tail = &trimmed[dk.len()..];
+                let joined = format!("{}{}", orig.to_string_lossy().trim_end_matches('\\'), tail);
+                return Some(PathBuf::from(joined));
+            }
+        }
+        None
+    };
+
+    let probe_val = target_handles.first().map(|h| h.0 as usize).unwrap_or(0);
+
+    let mut sys_buf = vec![0u8; 4 * 1024 * 1024];
+    let mut ok_sys = false;
+    while sys_buf.len() <= MAX_SYS_BUF {
+        let mut ret = 0u32;
+        let st = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_EXTENDED_HANDLE_INFORMATION,
+                sys_buf.as_mut_ptr().cast(),
+                sys_buf.len() as u32,
+                &mut ret,
+            )
+        };
+        if st == STATUS_INFO_LENGTH_MISMATCH {
+            let next = (ret as usize).max(sys_buf.len() * 2).min(MAX_SYS_BUF);
+            if next <= sys_buf.len() {
+                break;
+            }
+            sys_buf.resize(next, 0);
+            continue;
+        }
+        ok_sys = st >= 0;
+        break;
+    }
+
+    let my_pid = std::process::id() as usize;
+    for h in target_handles {
+        let _ = unsafe { CloseHandle(h) };
+    }
+    if !ok_sys {
+        return Vec::new();
+    }
+
+    let entries = unsafe {
+        let info = &*(sys_buf.as_ptr().cast::<SystemHandleInfoEx>());
+        let max_fit = (sys_buf.len().saturating_sub(16)) / std::mem::size_of::<SystemHandleEntryEx>();
+        let count = info.number_of_handles.min(max_fit);
+        std::slice::from_raw_parts(info.handles.as_ptr(), count)
+    };
+
+    let file_type_index: Option<u16> = if probe_val != 0 {
+        entries
+            .iter()
+            .find(|e| e.unique_process_id == my_pid && e.handle_value == probe_val)
+            .map(|e| e.object_type_index)
+    } else {
+        None
+    };
+
+    struct QueryState {
+        handle_raw: AtomicUsize,
+        state: AtomicI32,
+    }
+
+    struct QueryWorker {
+        shared: Arc<QueryState>,
+        req_tx: std::sync::mpsc::Sender<()>,
+        done_rx: std::sync::mpsc::Receiver<Option<String>>,
+    }
+
+    fn spawn_query_worker() -> Option<QueryWorker> {
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Option<String>>();
+        let shared = Arc::new(QueryState {
+            handle_raw: AtomicUsize::new(0),
+            state: AtomicI32::new(0),
+        });
+        let worker_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("rf-nt-objname".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; NAME_BUF_LEN];
+                while req_rx.recv().is_ok() {
+                    let raw = worker_shared.handle_raw.load(Ordering::Acquire);
+                    if raw == 0 {
+                        break;
+                    }
+                    let h = HANDLE(raw as *mut _);
+                    let res = query_handle_name_direct(h, &mut buf);
+                    if worker_shared.state.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                        let _ = unsafe { CloseHandle(h) };
+                        break;
+                    }
+                    if done_tx.send(res).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(QueryWorker { shared, req_tx, done_rx })
+    }
+
+    let mut worker = spawn_query_worker();
+    let mut query_with_timeout = |dup: HANDLE| -> Option<String> {
+        if worker.is_none() {
+            worker = spawn_query_worker();
+        }
+        let w = worker.as_ref()?;
+        w.shared.handle_raw.store(dup.0 as usize, Ordering::Release);
+        w.shared.state.store(1, Ordering::Release);
+        if w.req_tx.send(()).is_err() {
+            let _ = unsafe { CloseHandle(dup) };
+            worker = None;
+            return None;
+        }
+        match w.done_rx.recv_timeout(std::time::Duration::from_millis(15)) {
+            Ok(res) => {
+                let _ = unsafe { CloseHandle(dup) };
+                res
+            }
+            Err(_) => {
+                if w.shared.state.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    worker = None;
+                    None
+                } else {
+                    let res = w.done_rx.recv().ok().flatten();
+                    let _ = unsafe { CloseHandle(dup) };
+                    res
+                }
+            }
+        }
+    };
+
+    let proc_names: HashMap<u32, String> = processes().into_iter().collect();
+    let mut proc_handles: HashMap<u32, Option<HANDLE>> = HashMap::new();
+    let cur_proc = unsafe { GetCurrentProcess() };
+    let mut type_buf = vec![0u8; 4096];
+    let mut seen: HashSet<(u32, PathBuf)> = HashSet::new();
+    let mut out = Vec::new();
+
+    for e in entries {
+        let pid = e.unique_process_id as u32;
+        if pid <= 4 || pid as usize == my_pid {
+            continue;
+        }
+        if let Some(ft) = file_type_index
+            && e.object_type_index != ft
+        {
+            continue;
+        }
+        let ph = *proc_handles
+            .entry(pid)
+            .or_insert_with(|| unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid).ok() });
+        let Some(ph) = ph else { continue };
+
+        let mut dup = HANDLE::default();
+        if unsafe {
+            DuplicateHandle(ph, HANDLE(e.handle_value as *mut _), cur_proc, &mut dup, 0, false, DUPLICATE_SAME_ACCESS)
+        }
+        .is_err()
+        {
+            continue;
+        }
+
+        if file_type_index.is_none() {
+            let mut ret = 0u32;
+            let st = unsafe { NtQueryObject(dup, OBJECT_TYPE_INFORMATION, type_buf.as_mut_ptr().cast(), type_buf.len() as u32, &mut ret) };
+            let is_file = st >= 0 && unsafe { unicode_to_string(&*(type_buf.as_ptr().cast::<UnicodeString>())) } == "File";
+            if !is_file {
+                let _ = unsafe { CloseHandle(dup) };
+                continue;
+            }
+        }
+
+        if let Some(kname) = query_with_timeout(dup)
+            && let Some(matched) = match_kernel(&kname)
+            && seen.insert((pid, matched.clone()))
+        {
+            let name = proc_names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}"));
+            out.push((pid, name, matched));
+        }
+    }
+
+    if let Some(w) = worker.take() {
+        w.shared.handle_raw.store(0, Ordering::Release);
+        let _ = w.req_tx.send(());
+    }
+    for ph in proc_handles.into_values().flatten() {
+        let _ = unsafe { CloseHandle(ph) };
+    }
+    out
+}
+
 pub fn launch_elevated_locksmith(paths: &[PathBuf]) -> bool {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -782,6 +1126,40 @@ pub fn launch_elevated_locksmith(paths: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+
+    #[test]
+    fn nt_handle_holders_finds_shared_read_only_handles() {
+        use std::os::windows::process::CommandExt;
+        let dir = std::env::temp_dir().join(format!("rf-lockers-nt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("shared.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let ready = dir.join("ready.txt");
+        let _ = std::fs::remove_file(&ready);
+        let script = format!(
+            "$fs = [IO.File]::Open('{}', [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); [IO.File]::WriteAllText('{}','ok'); Start-Sleep -Seconds 20; $fs.Close()",
+            path.display().to_string().replace('\'', "''"),
+            ready.display().to_string().replace('\'', "''")
+        );
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        for _ in 0..80 {
+            if ready.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ready.exists(), "helper did not open file in time");
+        let hits = super::nt_handle_holders(std::slice::from_ref(&path));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(hits.iter().any(|(p, _, _)| *p == pid), "nt_handle_holders missed child PID {pid}; got {hits:?}");
+    }
 
     #[test]
     fn owner_classification_matches_powertoys_rules() {

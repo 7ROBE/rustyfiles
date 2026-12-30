@@ -232,9 +232,10 @@ impl LocksmithView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let h = rf_win::lockers::holdings(&targets)?;
-                    let mods = rf_win::lockers::module_holders(&targets);
-                    let groups = enrich_groups(group_holdings(&h, &mods));
+                    let h = rf_win::lockers::holdings(&targets).unwrap_or_default();
+                    let mut extra = rf_win::lockers::nt_handle_holders(&targets);
+                    extra.extend(rf_win::lockers::module_holders(&targets));
+                    let groups = enrich_groups(group_holdings(&h, &extra));
                     Ok::<(Vec<LockerGroup>, bool), anyhow::Error>((groups, h.partial))
                 })
                 .await;
