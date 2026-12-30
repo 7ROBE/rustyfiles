@@ -128,6 +128,28 @@ impl DesktopManager {
         Some(self.desktops.len() - 1)
     }
 
+    /// Reorders desktop `from` to index `to`, keeping `self.active` pointing to the same workspace.
+    pub fn reorder_desktop(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.desktops.len() || to >= self.desktops.len() || from == to {
+            return false;
+        }
+        let item = self.desktops.remove(from);
+        self.desktops.insert(to, item);
+        if self.active == from {
+            self.active = to;
+        } else if from < self.active && to >= self.active {
+            self.active -= 1;
+        } else if from > self.active && to <= self.active {
+            self.active += 1;
+        }
+        true
+    }
+
+    /// Returns the parked window HWNDs stored on desktop `index`.
+    pub fn desktop_windows(&self, index: usize) -> Vec<isize> {
+        self.desktops.get(index).map(|d| d.windows.clone()).unwrap_or_default()
+    }
+
     /// Renames desktop `index`. Rejects empty names and clamps to 40 chars.
     pub fn rename_desktop(&mut self, index: usize, name: &str) -> bool {
         let Some(d) = self.desktops.get_mut(index) else { return false };
@@ -482,5 +504,27 @@ mod tests {
         mgr.prune_dead(|h| h == 10);
         assert_eq!(mgr.all_hidden_windows(), vec![10]);
         assert_eq!(mgr.desktop(0).unwrap().last_focused, None);
+    }
+
+    #[test]
+    fn reordering_desktops_preserves_active_and_windows() {
+        let mut mgr = DesktopManager::new("Desktop");
+        mgr.create_desktop("Desktop").unwrap();
+        mgr.create_desktop("Desktop").unwrap();
+        mgr.rename_desktop(0, "One");
+        mgr.rename_desktop(1, "Two");
+        mgr.rename_desktop(2, "Three");
+        mgr.plan_switch(1, &[100], Some(100)).unwrap(); // active is "Two" (idx 1)
+
+        assert!(mgr.reorder_desktop(1, 2)); // move active "Two" to end
+        assert_eq!(mgr.active_index(), 2);
+        assert_eq!(mgr.active_desktop().name, "Two");
+        assert_eq!(mgr.names(), vec!["One", "Three", "Two"]);
+
+        assert!(mgr.reorder_desktop(0, 2)); // move "One" after "Two" -> active shifts 2 -> 1
+        assert_eq!(mgr.active_index(), 1);
+        assert_eq!(mgr.active_desktop().name, "Two");
+        assert_eq!(mgr.names(), vec!["Three", "Two", "One"]);
+        assert!(!mgr.reorder_desktop(1, 1));
     }
 }

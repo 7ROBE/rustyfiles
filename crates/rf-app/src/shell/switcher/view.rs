@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rf_ui::IconName as L;
+use rf_ui::input::{InputEvent, InputState};
 use gpui::*;
 use rf_ui::FluentBuilder as _;
 use rf_win::dock::icons::icon_bgra_chain;
@@ -95,16 +96,48 @@ impl Render for DragCardBadge {
     }
 }
 
-/// Logical height reserved below the cards for the Task View Virtual Desktops strip.
-pub(super) const DESKTOP_STRIP_H: f32 = 58.0;
-const DESKTOP_STRIP_MIN_W: f32 = 420.0;
+/// Drag payload when dragging a Mission Control workspace card horizontally to reorder desktops.
+#[derive(Clone)]
+struct DragDesktop {
+    index: usize,
+    name: SharedString,
+    dark: bool,
+}
 
-/// Extends `plan.window` vertically (and widens if needed for the desktop pills) to host the
-/// Task View Desktop Strip while keeping single-card grids dead-centered horizontally. Pure.
+struct DragDesktopBadge {
+    name: SharedString,
+    dark: bool,
+}
+
+impl Render for DragDesktopBadge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded(px(8.))
+            .bg(with_alpha(theme.accent, 0.90))
+            .border_1()
+            .border_color(gpui::white())
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(gpui::white())
+            .max_w(px(160.))
+            .truncate()
+            .child(self.name.clone())
+    }
+}
+
+/// Logical height reserved below the cards for the Mission Control Virtual Desktops preview strip.
+pub(super) const DESKTOP_STRIP_H: f32 = 116.0;
+const DESKTOP_STRIP_MIN_W: f32 = 480.0;
+
+/// Extends `plan.window` vertically (and widens if needed for the visual workspace cards) to host
+/// the Mission Control Desktop Strip while keeping single-card grids centered horizontally. Pure.
 pub(super) fn extend_window_for_strip(plan: &mut Layout, work: rf_win::dock::Rect, desktop_count: usize) {
     let strip_px = (DESKTOP_STRIP_H * plan.scale).round() as i32;
-    let pills_w = desktop_count.max(1) as f32 * 124.0 + 150.0;
-    let min_w = (pills_w.max(DESKTOP_STRIP_MIN_W) * plan.scale).round() as i32;
+    let cards_w = desktop_count.max(1) as f32 * 162.0 + 132.0;
+    let min_w = (cards_w.max(DESKTOP_STRIP_MIN_W) * plan.scale).round() as i32;
     plan.extend_for_strip(min_w, strip_px, work);
 }
 
@@ -166,8 +199,12 @@ pub struct SwitcherView {
     show_desktop_strip: bool,
     /// True when per-monitor filtering hid windows on other monitors.
     filtered_monitor: bool,
-    /// Snapshot of virtual desktops for the Task View strip.
+    /// Snapshot of virtual desktops for the Mission Control strip.
     desktops: Vec<rf_core::vdesktop::DesktopSummary>,
+    /// Miniature proportional window layout previews per virtual desktop.
+    desktop_previews: Vec<Vec<rf_win::vdesktop::DesktopPreviewTile>>,
+    /// Active inline rename editor for a desktop card: `(desktop_index, input_state, sub)`.
+    renaming_desktop: Option<(usize, Entity<InputState>, gpui::Subscription)>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -251,6 +288,12 @@ impl SwitcherView {
             false
         });
         let count = session.items().len();
+        let desktop_previews = if show_desktop_strip {
+            let live: Vec<(isize, String)> = session.items().iter().map(|it| (it.hwnd, it.title.clone())).collect();
+            rf_win::vdesktop::desktop_preview_tiles(&live)
+        } else {
+            Vec::new()
+        };
         let icon_px = layout.large_icon().max(32) as u32;
         let window_handle = window.window_handle();
         SwitcherView {
@@ -287,8 +330,81 @@ impl SwitcherView {
             show_desktop_strip,
             filtered_monitor,
             desktops: if show_desktop_strip { rf_win::vdesktop::summaries(count) } else { Vec::new() },
+            desktop_previews,
+            renaming_desktop: None,
             _subs: vec![sub],
         }
+    }
+
+    fn refresh_desktop_strip(&mut self) {
+        if self.show_desktop_strip {
+            self.desktops = rf_win::vdesktop::summaries(self.session.items().len());
+            let live: Vec<(isize, String)> = self.session.items().iter().map(|it| (it.hwnd, it.title.clone())).collect();
+            self.desktop_previews = rf_win::vdesktop::desktop_preview_tiles(&live);
+        }
+    }
+
+    fn begin_rename_desktop(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current_name) = self.desktops.get(index).map(|d| d.name.clone()) else { return };
+        let input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx);
+            st.set_value(&current_name, window, cx);
+            st
+        });
+        let sub = cx.subscribe(&input, move |this, entity, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let val = entity.read(cx).value().to_string();
+                this.commit_rename_desktop(index, &val, cx);
+            }
+        });
+        input.update(cx, |st, cx| st.focus(window, cx));
+        self.renaming_desktop = Some((index, input, sub));
+        cx.notify();
+    }
+
+    fn commit_rename_desktop(&mut self, index: usize, new_name: &str, cx: &mut Context<Self>) {
+        self.renaming_desktop = None;
+        if rf_win::vdesktop::rename_desktop(index, new_name) {
+            self.refresh_desktop_strip();
+        }
+        cx.notify();
+    }
+
+    fn cancel_rename_desktop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_desktop.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    fn reorder_desktop(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if self.closing || from == to {
+            return;
+        }
+        if rf_win::vdesktop::reorder_desktop(from, to) {
+            self.refresh_desktop_strip();
+            cx.notify();
+        }
+    }
+
+    fn move_window_to_new_desktop(&mut self, hwnd: isize, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.moving_until = Some(Instant::now() + Duration::from_millis(800));
+        let prefix = t!("Masaüstü").to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let moved = cx
+                .background_executor()
+                .spawn(async move { rf_win::vdesktop::create_and_move_window(hwnd, &prefix).is_some() })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if moved {
+                    v.reload_after_desktop_change(cx);
+                }
+            });
+        });
+        self._tasks.push(task);
     }
 
     /// Reloads the window list and desktop strip after switching, creating, closing a desktop,
@@ -308,6 +424,8 @@ impl SwitcherView {
         session.fit(&plan);
         if self.show_desktop_strip {
             self.desktops = rf_win::vdesktop::summaries(session.items().len());
+            let live: Vec<(isize, String)> = session.items().iter().map(|it| (it.hwnd, it.title.clone())).collect();
+            self.desktop_previews = rf_win::vdesktop::desktop_preview_tiles(&live);
             extend_window_for_strip(&mut plan, self.work, self.desktops.len());
         }
         self.session = session;
@@ -428,7 +546,9 @@ impl SwitcherView {
     }
 
     fn hold_open(&self, cx: &App) -> bool {
-        fluent_menu::is_open_for(self.wid, cx) || self.moving_until.is_some_and(|t| Instant::now() < t)
+        self.renaming_desktop.is_some()
+            || fluent_menu::is_open_for(self.wid, cx)
+            || self.moving_until.is_some_and(|t| Instant::now() < t)
     }
 
     pub fn hwnd(&self) -> isize {
@@ -805,12 +925,25 @@ impl SwitcherView {
         cx.defer(move |cx| super::close(how, cx));
     }
 
-    fn key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
         let k = ev.keystroke.key.as_str();
-        // Inside Win+Tab Task View, allow switching/creating/closing virtual desktops directly from the keyboard:
-        // Ctrl+Left/Right (or PageUp/PageDown / [ / ]), Ctrl+D or Ctrl+N (new desktop), Ctrl+F4 (close), and digits 1..9.
+        if self.renaming_desktop.is_some() {
+            if k == "escape" {
+                self.cancel_rename_desktop(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        // Inside Win+Tab Mission Control, allow renaming (`F2`), switching, creating, and closing virtual desktops:
         if self.show_desktop_strip && !self.closing {
+            if !m.control && !m.alt && !m.shift && k == "f2" {
+                if let Some(active) = self.desktops.iter().find(|d| d.active).map(|d| d.index) {
+                    self.begin_rename_desktop(active, window, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
             if m.control && !m.alt && !m.shift {
                 match k {
                     "left" => {
@@ -947,11 +1080,16 @@ impl Render for SwitcherView {
             .text_size(px(13.))
             .track_focus(&self.focus)
             .key_context("Switcher")
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_down(ev, cx)));
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)));
 
         let desktop_strip: Option<AnyElement> = self.show_desktop_strip.then(|| {
             let can_close = self.desktops.len() > 1;
             let border = if self.dark { with_alpha(rgb(0xFFFFFF).into(), 0.14) } else { with_alpha(rgb(0x000000).into(), 0.12) };
+            let preview_bg = if self.dark { with_alpha(rgb(0x0F172A).into(), 0.58) } else { with_alpha(rgb(0xCBD5E1).into(), 0.55) };
+            let tile_fill = if self.dark { with_alpha(rgb(0xE2E8F0).into(), 0.22) } else { with_alpha(rgb(0x1E293B).into(), 0.16) };
+            let tile_top_fill = with_alpha(theme.accent, if self.dark { 0.40 } else { 0.28 });
+            let renaming_idx = self.renaming_desktop.as_ref().map(|(i, _, _)| *i);
+            let renaming_input = self.renaming_desktop.as_ref().map(|(_, inp, _)| inp.clone());
             div()
                 .id("switcher-vdesk-strip")
                 .absolute()
@@ -960,30 +1098,161 @@ impl Render for SwitcherView {
                 .bottom_0()
                 .h(px(DESKTOP_STRIP_H))
                 .px_4()
+                .py_2()
                 .border_t_1()
                 .border_color(border)
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_2()
+                .gap_2p5()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(self.desktops.iter().map(|d| {
                     let idx = d.index;
                     let active = d.active;
-                    let label = format!("{} ({})", d.name, d.window_count);
+                    let name: SharedString = d.name.clone().into();
+                    let win_count = d.window_count;
+                    let is_renaming = renaming_idx == Some(idx);
+                    let tiles = self.desktop_previews.get(idx).cloned().unwrap_or_default();
+                    let tile_len = tiles.len();
+                    let card_w = 152.0_f32;
+                    let preview_w = 140.0_f32;
+                    let preview_h = 54.0_f32;
+                    let preview_canvas = div()
+                        .relative()
+                        .w(px(preview_w))
+                        .h(px(preview_h))
+                        .rounded(px(6.))
+                        .overflow_hidden()
+                        .bg(preview_bg)
+                        .border_1()
+                        .border_color(if active { with_alpha(theme.accent, 0.55) } else { border })
+                        .children(tiles.into_iter().enumerate().map(|(ti, t_item)| {
+                            let [rx, ry, rw, rh] = t_item.norm_rect;
+                            let is_front = ti + 1 == tile_len;
+                            div()
+                                .absolute()
+                                .left(px((rx * preview_w).max(2.0)))
+                                .top(px((ry * preview_h).max(2.0)))
+                                .w(px((rw * preview_w).max(16.0).min(preview_w - 4.0)))
+                                .h(px((rh * preview_h).max(11.0).min(preview_h - 4.0)))
+                                .rounded(px(3.))
+                                .bg(if is_front { tile_top_fill } else { tile_fill })
+                                .border_1()
+                                .border_color(if is_front { with_alpha(theme.accent, 0.85) } else { border })
+                        }))
+                        .when(win_count == 0, |el| {
+                            el.flex().items_center().justify_center().child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme.text_secondary)
+                                    .opacity(0.6)
+                                    .child(t!("Boş")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .left(px(4.))
+                                .px_1()
+                                .rounded(px(4.))
+                                .bg(if active { theme.accent } else { with_alpha(rgb(0x000000).into(), 0.45) })
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(gpui::white())
+                                .child(format!("{}", idx + 1)),
+                        )
+                        .when(win_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(3.))
+                                    .right(px(4.))
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .bg(with_alpha(rgb(0x000000).into(), 0.45))
+                                    .text_size(px(9.5))
+                                    .text_color(gpui::white())
+                                    .child(format!("{win_count}")),
+                            )
+                        });
+
+                    let footer = if is_renaming && let Some(inp) = renaming_input.clone() {
+                        div()
+                            .w(px(preview_w))
+                            .h(px(22.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(crate::text_menu::input(&inp).filled(px(22.), wash))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(preview_w))
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(("vdesk-rename", idx))
+                                    .size(px(17.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(theme.text_secondary)
+                                    .opacity(0.65)
+                                    .hover(|s| s.opacity(1.0).bg(wash).text_color(theme.text))
+                                    .child(rf_ui::Icon::new(L::Pencil).size(px(10.)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_rename_desktop(idx, window, cx);
+                                    })),
+                            )
+                            .when(can_close, |el| {
+                                el.child(
+                                    div()
+                                        .id(("vdesk-close", idx))
+                                        .size(px(17.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(theme.text_secondary)
+                                        .hover(|s| s.bg(theme.danger).text_color(gpui::white()))
+                                        .child(rf_ui::Icon::new(L::X).size(px(10.5)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.close_desktop_at(idx, cx);
+                                        })),
+                                )
+                            })
+                            .into_any_element()
+                    };
+
                     div()
                         .id(("vdesk-pill", idx))
-                        .h(px(34.))
-                        .px_3()
-                        .rounded(px(8.))
+                        .w(px(card_w))
+                        .p_1p5()
+                        .rounded(px(10.))
                         .border_1()
                         .flex()
+                        .flex_col()
                         .items_center()
-                        .gap_2()
-                        .text_xs()
+                        .gap_1()
                         .cursor_pointer()
                         .when(active, |el| {
-                            el.bg(with_alpha(theme.accent, 0.22))
+                            el.bg(with_alpha(theme.accent, 0.20))
                                 .border_color(theme.accent)
                                 .text_color(theme.text)
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -994,31 +1263,23 @@ impl Render for SwitcherView {
                                 .text_color(theme.text_secondary)
                                 .hover(|s| s.text_color(theme.text).border_color(theme.accent))
                         })
+                        .on_drag(DragDesktop { index: idx, name: name.clone(), dark: self.dark }, |d, _, _, cx| {
+                            cx.new(|_| DragDesktopBadge { name: d.name.clone(), dark: d.dark })
+                        })
                         .drag_over::<DragCard>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.35)).border_color(theme.accent))
+                        .drag_over::<DragDesktop>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.28)).border_color(theme.accent))
                         .on_drop(cx.listener(move |this, card: &DragCard, _, cx| {
                             this.move_window_to_desktop(card.hwnd, idx, cx);
                         }))
-                        .child(label)
-                        .when(can_close, |el| {
-                            el.child(
-                                div()
-                                    .id(("vdesk-close", idx))
-                                    .size(px(18.))
-                                    .rounded(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(theme.text_secondary)
-                                    .hover(|s| s.bg(theme.danger).text_color(gpui::white()))
-                                    .child(rf_ui::Icon::new(L::X).size(px(11.)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_desktop_at(idx, cx);
-                                    })),
-                            )
-                        })
+                        .on_drop(cx.listener(move |this, drag: &DragDesktop, _, cx| {
+                            this.reorder_desktop(drag.index, idx, cx);
+                        }))
+                        .child(preview_canvas)
+                        .child(footer)
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.renaming_desktop.is_some() {
+                                return;
+                            }
                             cx.stop_propagation();
                             this.switch_desktop(idx, cx);
                         }))
@@ -1026,21 +1287,28 @@ impl Render for SwitcherView {
                 .child(
                     div()
                         .id("vdesk-add")
-                        .h(px(34.))
-                        .px_3()
-                        .rounded(px(8.))
+                        .w(px(116.))
+                        .h(px(90.))
+                        .p_2()
+                        .rounded(px(10.))
                         .border_1()
                         .border_color(border)
                         .bg(wash)
                         .flex()
+                        .flex_col()
                         .items_center()
+                        .justify_center()
                         .gap_1p5()
                         .text_xs()
                         .text_color(theme.text_secondary)
                         .cursor_pointer()
                         .hover(|s| s.text_color(theme.text).border_color(theme.accent))
-                        .child(rf_ui::Icon::new(L::Plus).size(px(13.)))
-                        .child(t!("Yeni masaüstü"))
+                        .drag_over::<DragCard>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.35)).border_color(theme.accent).text_color(theme.text))
+                        .on_drop(cx.listener(|this, card: &DragCard, _, cx| {
+                            this.move_window_to_new_desktop(card.hwnd, cx);
+                        }))
+                        .child(rf_ui::Icon::new(L::Plus).size(px(18.)))
+                        .child(div().text_center().text_size(px(11.)).child(t!("Yeni masaüstü")))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.create_desktop(cx);
@@ -1114,6 +1382,7 @@ impl Render for SwitcherView {
                 .justify_center()
                 // (a live picture is drawn over this box by DWM; the large icon is for the windows that have none)
                 .when(!live, |d| d.when_some(icon.clone(), |d, img| d.child(gpui::img(img).size(lg(big)))));
+            let is_pinned_all = self.show_desktop_strip && rf_win::vdesktop::is_pinned(item.hwnd);
             let row = div()
                 .absolute()
                 .left(lg(label.left - card.left))
@@ -1125,6 +1394,18 @@ impl Render for SwitcherView {
                 .gap(px(6.))
                 .child(div().size(lg(icon_side)).flex_shrink_0().when_some(icon, |d, img| d.child(gpui::img(img).size(lg(icon_side)))))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(font)).child(title.clone()))
+                .when(is_pinned_all, |d| {
+                    d.child(
+                        div()
+                            .size(lg((icon_side * 8 / 10).max(12)))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.accent)
+                            .child(rf_ui::Icon::new(L::Pin).size(lg((icon_side * 6 / 10).max(10)))),
+                    )
+                })
                 // The close button, in the card's upper right corner, on the selected card and on the card under the pointer.
                 // Its room is kept on every card, so that a title does not move when the selection does.
                 .child(

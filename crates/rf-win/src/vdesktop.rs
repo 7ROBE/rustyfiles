@@ -261,6 +261,120 @@ pub fn rename_desktop(index: usize, name: &str) -> bool {
     changed
 }
 
+/// Reorders desktop `from` to index `to`, keeping the active desktop focused.
+pub fn reorder_desktop(from: usize, to: usize) -> bool {
+    if !is_enabled() {
+        return false;
+    }
+    let changed = {
+        let mut s = state().lock();
+        s.mgr.reorder_desktop(from, to)
+    };
+    if changed {
+        bump();
+    }
+    changed
+}
+
+/// Creates a new desktop and immediately moves `hwnd` onto it (used when dragging a window card
+/// onto `+ New desktop` in Mission Control).
+pub fn create_and_move_window(hwnd: isize, default_prefix: &str) -> Option<usize> {
+    if !is_enabled() || !is_alive(hwnd) || is_shell_window(hwnd) {
+        return None;
+    }
+    let idx = create_desktop(default_prefix)?;
+    if move_window(hwnd, idx) {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// One proportional miniature window rectangle rendered inside a Mission Control desktop preview card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DesktopPreviewTile {
+    /// `[left, top, width, height]` normalized in `0.0..=1.0` inside the workspace preview canvas.
+    pub norm_rect: [f32; 4],
+    pub title: String,
+}
+
+fn normalized_window_rect(h: isize, fallback_idx: usize) -> [f32; 4] {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+    let cascade = |i: usize| {
+        let off = (i % 4) as f32 * 0.08;
+        [0.08 + off, 0.12 + off, 0.56, 0.58]
+    };
+    if !is_alive(h) || unsafe { IsIconic(hwnd(h)) }.as_bool() {
+        return cascade(fallback_idx);
+    }
+    let mut wr = RECT::default();
+    if unsafe { GetWindowRect(hwnd(h), &mut wr) }.is_err() {
+        return cascade(fallback_idx);
+    }
+    let mon = unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+        return cascade(fallback_idx);
+    }
+    let mr = mi.rcMonitor;
+    let mw = (mr.right - mr.left).max(1) as f32;
+    let mh = (mr.bottom - mr.top).max(1) as f32;
+    let w = ((wr.right - wr.left) as f32 / mw).clamp(0.16, 1.0);
+    let h_frac = ((wr.bottom - wr.top) as f32 / mh).clamp(0.18, 1.0);
+    let x = ((wr.left - mr.left) as f32 / mw).clamp(0.0, (1.0 - w).max(0.0));
+    let y = ((wr.top - mr.top) as f32 / mh).clamp(0.0, (1.0 - h_frac).max(0.0));
+    [x, y, w, h_frac]
+}
+
+fn read_window_title(h: isize) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    if !is_alive(h) {
+        return String::new();
+    }
+    let mut buf = [0u16; 96];
+    let n = unsafe { GetWindowTextW(hwnd(h), &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+/// Computes miniature window preview tiles for every desktop (back-to-front up to 6 tiles per desktop).
+pub fn desktop_preview_tiles(live_on_active: &[(isize, String)]) -> Vec<Vec<DesktopPreviewTile>> {
+    let (count, active, parked_lists): (usize, usize, Vec<Vec<isize>>) = {
+        let mut s = state().lock();
+        s.mgr.prune_dead(is_alive);
+        let c = s.mgr.count();
+        let a = s.mgr.active_index();
+        let lists = (0..c).map(|i| s.mgr.desktop_windows(i)).collect();
+        (c, a, lists)
+    };
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let mut tiles = Vec::new();
+        if idx == active {
+            // Reverse so the frontmost window paints last (on top) in the mini workspace preview.
+            for (k, (h, title)) in live_on_active.iter().take(6).rev().enumerate() {
+                tiles.push(DesktopPreviewTile {
+                    norm_rect: normalized_window_rect(*h, k),
+                    title: title.clone(),
+                });
+            }
+        } else {
+            for (k, &h) in parked_lists[idx].iter().take(6).rev().enumerate() {
+                tiles.push(DesktopPreviewTile {
+                    norm_rect: normalized_window_rect(h, k),
+                    title: read_window_title(h),
+                });
+            }
+        }
+        out.push(tiles);
+    }
+    out
+}
+
 /// Closes desktop `index`, migrating its windows to a neighbor so none are lost.
 pub fn close_desktop(index: usize) -> bool {
     if !is_enabled() {
