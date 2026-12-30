@@ -106,11 +106,12 @@ pub fn open_preview(cx: &mut App) -> bool {
     open(OpenRequest::default(), cx)
 }
 
-/// Win+Tab Task View: opens the sticky switcher with the HyperGlass Virtual Desktops strip and
-/// all monitors' windows on the current desktop. Later presses while open step the selection forward.
+/// Win+Tab Mission Control: toggles the full-screen macOS-style Mission Control overview with the
+/// top Spaces bar and natural spatial-preserving live window previews. Pressing Win+Tab again while
+/// Mission Control is open dismisses it cleanly.
 pub fn open_task_view(cx: &mut App) -> bool {
     if is_open(cx) {
-        apply_effect(Effect::Step { backwards: false }, cx);
+        close(Closing::Cancelled, cx);
         return true;
     }
     open(OpenRequest { trigger: SwitcherTrigger::TaskView, ..Default::default() }, cx)
@@ -177,13 +178,19 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         && !(filter == rf_win::switcher::MonitorFilter::TargetExceptPrimary && mon_is_primary);
     let front_listed = listing.front_listed && filtered_items.first().is_some_and(|it| it.hwnd == previous);
     let mut session = Session::open_from(filtered_items, req.scope, req.backwards, front_listed);
-    let mut plan = layout::plan(session.items().len(), mon.work, mon.scale());
-    session.fit(&plan);
-    let show_desktop_strip = req.trigger == SwitcherTrigger::TaskView && vdesktop_on && rf_win::vdesktop::is_enabled();
-    if show_desktop_strip {
-        let desktop_count = rf_win::vdesktop::summaries(session.items().len()).len();
-        view::extend_window_for_strip(&mut plan, mon.work, desktop_count);
-    }
+    let mission_control = req.trigger == SwitcherTrigger::TaskView;
+    let show_desktop_strip = mission_control && vdesktop_on && rf_win::vdesktop::is_enabled();
+    let plan = if mission_control {
+        let top_bar_h = if show_desktop_strip { layout::MISSION_TOP_BAR_H } else { 44.0 };
+        let rects: Vec<[i32; 4]> = session.items().iter().map(|it| it.rect).collect();
+        let p = layout::plan_mission_control(&rects, mon.work, mon.scale(), top_bar_h);
+        session.fit(&p);
+        p
+    } else {
+        let p = layout::plan(session.items().len(), mon.work, mon.scale());
+        session.fit(&p);
+        p
+    };
     let dark = rf_win::accent::system_is_dark();
 
     let display = DisplayId::new(mon.handle as u64);
@@ -207,8 +214,9 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     let hooked = req.hooked;
     // (read before the switcher's own window is there)
     let take_front = !hooked || rf_win::switcher::pointer_is_held();
+    let win_rect = plan.window;
     let opened = cx.open_window_sync(opts, move |window, cx| {
-        cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, show_desktop_strip, filtered_monitor, window, cx))
+        cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, mission_control, show_desktop_strip, filtered_monitor, window, cx))
     });
     let handle = match opened {
         Ok(h) => h,
@@ -231,11 +239,14 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     cx.spawn(async move |cx| {
         rf_win::window::set_dark_mode(hwnd, dark);
         rf_win::switcher::mark_shell_window(hwnd);
-        geo::show_at(hwnd, plan.window);
+        if mission_control {
+            rf_win::window::set_no_system_frame(hwnd);
+        }
+        geo::show_at(hwnd, win_rect);
         // Again: on a monitor whose scale is not the one the window was made at, the first move changes the window's DPI, and the
         // size Windows suggests for the new DPI (which GPUI takes) is the old one scaled, so the cards were cut off (issue 282:
         // 125 % and 100 % monitors). The second time the DPI is the monitor's and the size stays as planned.
-        geo::show_at(hwnd, plan.window);
+        geo::show_at(hwnd, win_rect);
         // A switcher the keyboard hook opened leaves the window in front where it is, so a full-screen program is not disturbed. A game
         // that holds the pointer is the exception: it has to go to the back to let go of it, as with Windows' own Alt+Tab.
         if take_front {

@@ -94,6 +94,9 @@ pub struct SwitchItem {
     pub other_desktop: bool,
     /// `HMONITOR` handle of the monitor hosting this window (for per-monitor Alt+Tab filtering).
     pub monitor: isize,
+    /// Window's live screen rectangle `[left, top, width, height]` (device px) used by Mission
+    /// Control's natural spatial-preserving layout engine.
+    pub rect: [i32; 4],
 }
 
 impl SwitchItem {
@@ -207,6 +210,7 @@ pub fn list(route: ComRoute, opts: Options) -> Listing {
                 suspended: c.suspended,
                 other_desktop: c.other_desktop,
                 monitor: source::monitor_handle_of_window(f.hwnd),
+                rect: [f.left, f.top, f.width, f.height],
             }
         })
         .collect();
@@ -254,6 +258,7 @@ mod tests {
             suspended: false,
             other_desktop: false,
             monitor: 1,
+            rect: [0, 0, 1280, 800],
         }
     }
 

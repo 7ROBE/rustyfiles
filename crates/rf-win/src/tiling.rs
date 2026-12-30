@@ -36,8 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTMAXBUTTON, IsIconic,
     IsWindow, IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW,
     SMTO_ABORTIFHUNG, SPI_GETDOCKMOVING, SPI_GETDRAGFROMMAXIMIZE, SPI_GETWINARRANGING,
-    SPI_SETDOCKMOVING, SPI_SETDRAGFROMMAXIMIZE, SPI_SETWINARRANGING, SPIF_SENDCHANGE,
-    SPIF_UPDATEINIFILE, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SPI_SETDOCKMOVING, SPI_SETDRAGFROMMAXIMIZE, SPI_SETWINARRANGING, SPIF_UPDATEINIFILE,
+    SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_ACTION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetTimer, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
@@ -284,21 +284,31 @@ fn get_spi_bool(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<bool> {
 /// Sets a boolean window-arrangement SPI parameter (`SPI_SETWINARRANGING`, `SPI_SETDRAGFROMMAXIMIZE`,
 /// `SPI_SETDOCKMOVING` all read their boolean from `uiParam`, not `pvParam`).
 fn set_spi_bool(action: SYSTEM_PARAMETERS_INFO_ACTION, on: bool) {
+    // Only update when the live system value actually differs, and never pass `SPIF_SENDCHANGE`
+    // here: a synchronous `WM_SETTINGCHANGE` broadcast stalls for ~1.3 s per call when any Windows
+    // shell host is suspended, freezing the shell host UI thread and tripping `winkey::service`'s
+    // 3 s stall watchdog (which drops the keyboard hook for 5 minutes).
+    if get_spi_bool(action) == Some(on) {
+        return;
+    }
     unsafe {
         let _ = SystemParametersInfoW(
             action,
             u32::from(on),
             None,
-            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            SPIF_UPDATEINIFILE,
         );
     }
 }
 
 /// Sets a boolean window-arrangement SPI parameter in memory only (no `SPIF_UPDATEINIFILE` disk
-/// write) for transient `HTMAXBUTTON` hover suppression.
+/// write or synchronous broadcast) for transient `HTMAXBUTTON` hover suppression.
 fn set_spi_bool_volatile(action: SYSTEM_PARAMETERS_INFO_ACTION, on: bool) {
+    if get_spi_bool(action) == Some(on) {
+        return;
+    }
     unsafe {
-        let _ = SystemParametersInfoW(action, u32::from(on), None, SPIF_SENDCHANGE);
+        let _ = SystemParametersInfoW(action, u32::from(on), None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
     }
 }
 
@@ -320,10 +330,18 @@ fn set_hover_winarr_suppressed(suppress: bool) {
 /// Suppresses or restores Windows 11's built-in grey Maximize-hover Snap Layouts flyout & top
 /// Snap Bar while keeping `SPI_SETWINARRANGING = 1` and `SPI_SETDRAGFROMMAXIMIZE = 1` so users
 /// can always drag maximized windows down from their title bar smoothly.
-fn sync_windows_snap_registry(replace: bool) {
-    let mut e = engine().lock();
-    if replace {
-        if !e.saved_reg.saved {
+///
+/// Runs registry + `SystemParametersInfoW` writes strictly on state transitions and off the UI
+/// thread when called from [`sync`] so the UI thread never blocks on registry or SPI calls.
+fn sync_windows_snap_registry(replace: bool, synchronous: bool) {
+    let work: Option<Box<dyn FnOnce() + Send>> = {
+        let mut e = engine().lock();
+        if replace {
+            if e.saved_reg.saved {
+                // Already applied for this session: skip redundant registry + SPI writes on every
+                // `keylayer::apply` / settings reload.
+                return;
+            }
             if let Ok(key) = windows_registry::CURRENT_USER.open(EXPLORER_ADV_KEY) {
                 e.saved_reg.flyout = key.get_u32("EnableSnapAssistFlyout").ok();
                 e.saved_reg.bar = key.get_u32("EnableSnapBar").ok();
@@ -333,37 +351,51 @@ fn sync_windows_snap_registry(replace: bool) {
             e.saved_reg.drag_from_max = get_spi_bool(SPI_GETDRAGFROMMAXIMIZE);
             e.saved_reg.dock_moving = get_spi_bool(SPI_GETDOCKMOVING);
             e.saved_reg.saved = true;
+            Some(Box::new(move || {
+                if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
+                    let _ = key.set_u32("EnableSnapAssistFlyout", 0);
+                    let _ = key.set_u32("EnableSnapBar", 0);
+                    let _ = key.set_u32("SnapAssist", 0);
+                }
+                // Keep master window arrangement + drag-from-maximize ON so dragging maximized
+                // windows by their title bar always works; disable only Windows' own edge/top
+                // docking (`DOCKMOVING=0`) so Windows' grey Snap Bar / Aero edge ghost never
+                // overlaps RustyFiles' HyperGlass snap UI.
+                set_spi_bool(SPI_SETWINARRANGING, true);
+                set_spi_bool(SPI_SETDRAGFROMMAXIMIZE, true);
+                set_spi_bool(SPI_SETDOCKMOVING, false);
+            }))
+        } else if e.saved_reg.saved {
+            let prev = std::mem::take(&mut e.saved_reg);
+            Some(Box::new(move || {
+                if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
+                    match prev.flyout {
+                        Some(v) => { let _ = key.set_u32("EnableSnapAssistFlyout", v); }
+                        None => { let _ = key.remove_value("EnableSnapAssistFlyout"); }
+                    }
+                    match prev.bar {
+                        Some(v) => { let _ = key.set_u32("EnableSnapBar", v); }
+                        None => { let _ = key.remove_value("EnableSnapBar"); }
+                    }
+                    match prev.snap_assist {
+                        Some(v) => { let _ = key.set_u32("SnapAssist", v); }
+                        None => { let _ = key.remove_value("SnapAssist"); }
+                    }
+                }
+                set_spi_bool(SPI_SETWINARRANGING, prev.win_arranging.unwrap_or(true));
+                set_spi_bool(SPI_SETDRAGFROMMAXIMIZE, prev.drag_from_max.unwrap_or(true));
+                set_spi_bool(SPI_SETDOCKMOVING, prev.dock_moving.unwrap_or(true));
+            }))
+        } else {
+            None
         }
-        if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
-            let _ = key.set_u32("EnableSnapAssistFlyout", 0);
-            let _ = key.set_u32("EnableSnapBar", 0);
-            let _ = key.set_u32("SnapAssist", 0);
+    };
+    if let Some(job) = work {
+        if synchronous {
+            job();
+        } else {
+            let _ = std::thread::Builder::new().name("rf-tiling-spi".into()).spawn(job);
         }
-        // Keep master window arrangement + drag-from-maximize ON so dragging maximized windows by
-        // their title bar always works; disable only Windows' own edge/top docking (`DOCKMOVING=0`)
-        // so Windows' grey Snap Bar / Aero edge ghost never overlaps RustyFiles' HyperGlass snap UI.
-        set_spi_bool(SPI_SETWINARRANGING, true);
-        set_spi_bool(SPI_SETDRAGFROMMAXIMIZE, true);
-        set_spi_bool(SPI_SETDOCKMOVING, false);
-    } else if e.saved_reg.saved {
-        if let Ok(key) = windows_registry::CURRENT_USER.create(EXPLORER_ADV_KEY) {
-            match e.saved_reg.flyout {
-                Some(v) => { let _ = key.set_u32("EnableSnapAssistFlyout", v); }
-                None => { let _ = key.remove_value("EnableSnapAssistFlyout"); }
-            }
-            match e.saved_reg.bar {
-                Some(v) => { let _ = key.set_u32("EnableSnapBar", v); }
-                None => { let _ = key.remove_value("EnableSnapBar"); }
-            }
-            match e.saved_reg.snap_assist {
-                Some(v) => { let _ = key.set_u32("SnapAssist", v); }
-                None => { let _ = key.remove_value("SnapAssist"); }
-            }
-        }
-        set_spi_bool(SPI_SETWINARRANGING, e.saved_reg.win_arranging.unwrap_or(true));
-        set_spi_bool(SPI_SETDRAGFROMMAXIMIZE, e.saved_reg.drag_from_max.unwrap_or(true));
-        set_spi_bool(SPI_SETDOCKMOVING, e.saved_reg.dock_moving.unwrap_or(true));
-        e.saved_reg = SavedWindowsSnapReg::default();
     }
 }
 
@@ -1541,7 +1573,7 @@ pub fn sync(
         e.mgr.custom_zones = next_cfg.custom_zones;
         changed
     };
-    sync_windows_snap_registry(enabled && replace_windows_snap_layouts);
+    sync_windows_snap_registry(enabled && replace_windows_snap_layouts, false);
     if !changed && (enabled == RUNNING.load(Ordering::Relaxed)) {
         return;
     }
@@ -1565,7 +1597,7 @@ pub fn shutdown() {
     set_hover_winarr_suppressed(false);
     clear_drag_overlay();
     stop_hook_thread();
-    sync_windows_snap_registry(false);
+    sync_windows_snap_registry(false, true);
     crate::winborders::set_active_override(None);
 }
 

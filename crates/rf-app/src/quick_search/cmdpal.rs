@@ -584,6 +584,94 @@ fn search_web(name: &str, url_template: &str, query: &str) -> Vec<Item> {
     }]
 }
 
+/// Inline smart suggestions for open windows and system commands when typing a plain query
+/// without memorized prefixes (`< ` or `sys `). Fast & strictly bounded so it never clutters results.
+pub(super) fn inline_smart_suggestions(query: &str, exclude_hwnd: isize) -> Vec<Item> {
+    let q = query.trim();
+    if q.chars().count() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    // 1. Matching open desktop windows (up to 3, exact/prefix/fuzzy via quick_search::score_with)
+    #[cfg(windows)]
+    {
+        let qf = super::fold(q);
+        let mut wins: Vec<(i32, Item)> = rf_win::cmdpal::list_open_windows(exclude_hwnd)
+            .into_iter()
+            .filter_map(|w| {
+                let s_title = super::score_with(&w.title, &qf, true);
+                let s_app = if w.app.is_empty() { None } else { super::score_with(&w.app, &qf, true).map(|s| s - 40) };
+                let s = s_title.max(s_app)?;
+                // Only surface strong window matches inline so noisy partial matches stay in `< ` mode.
+                if s < 350 {
+                    return None;
+                }
+                let detail = match (w.app.is_empty(), w.minimized) {
+                    (false, true) => format!("{} · {} · {}", t!("Açık pencere"), w.app, t!("Simge durumunda")),
+                    (false, false) => format!("{} · {}", t!("Açık pencere"), w.app),
+                    (true, true) => format!("{} · {}", t!("Açık pencere"), t!("Simge durumunda")),
+                    (true, false) => t!("Açık pencere").to_string(),
+                };
+                Some((
+                    s,
+                    Item {
+                        title: w.title.clone(),
+                        detail,
+                        target: Target::Window { hwnd: w.hwnd, pid: w.pid, title: w.title, app: w.app, exe: w.exe },
+                        section: Section::Windows,
+                        score: s,
+                    },
+                ))
+            })
+            .collect();
+        wins.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        out.extend(wins.into_iter().take(3).map(|(_, it)| it));
+    }
+    #[cfg(not(windows))]
+    let _ = exclude_hwnd;
+
+    // 2. Direct system/power commands when query is >= 3 chars (e.g. `lock`, `sleep`, `dark mode`, `restart`, `empty recycle`)
+    if q.chars().count() >= 3 {
+        #[cfg(windows)]
+        let (hibernate, is_dark) = (rf_win::cmdpal::hibernate_offered(), rf_win::cmdpal::is_dark_mode());
+        #[cfg(not(windows))]
+        let (hibernate, is_dark) = (false, true);
+
+        let q_low = q.to_lowercase();
+        let actions = cmdpal::filter_system_actions(&q_low, hibernate);
+        for action in actions.into_iter().take(2) {
+            // Only surface system commands inline when query matches a keyword prefix or exact keyword.
+            if !action.keywords().iter().any(|k| *k == q_low || k.starts_with(&q_low)) {
+                continue;
+            }
+            let (title, detail) = system_action_text(action, is_dark);
+            out.push(Item {
+                target: Target::SystemCmd { action },
+                title: title.to_string(),
+                detail: detail.to_string(),
+                section: Section::System,
+                score: 750,
+            });
+        }
+    }
+
+    out
+}
+
+/// Optional Everything fallback when RustyFiles' own file index finds too few hits (e.g. unindexed drive or typo fallback).
+#[cfg(windows)]
+pub(super) fn everything_fallback_paths(query: &str, max: usize) -> Vec<(PathBuf, bool)> {
+    if !rf_win::everything::available() {
+        return Vec::new();
+    }
+    rf_win::everything::search_raw(query, max)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| (h.path, h.dir))
+        .collect()
+}
+
 /// Runs a Shell command target off the UI thread (normal or elevated) and records it in RunMRU.
 #[cfg(windows)]
 pub(super) fn run_shell_command(command: String, as_admin: bool, cx: &mut gpui::App) {

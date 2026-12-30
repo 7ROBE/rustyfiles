@@ -2914,7 +2914,7 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         crate::downloads_view::open_window(cx);
         return RouteStep::Done(true);
     }
-    if msg.trim() == crate::quick_search::LAUNCH_ARG {
+    if msg.trim() == crate::quick_search::LAUNCH_ARG || msg.trim() == crate::search_pipe::QUICK_SEARCH_MSG {
         crate::quick_search::toggle(cx);
         return RouteStep::Done(true);
     }

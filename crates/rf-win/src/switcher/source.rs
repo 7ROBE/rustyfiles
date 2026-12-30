@@ -116,6 +116,8 @@ fn facts_of(h: HWND) -> WindowFacts {
     f.title = title_of(h);
     let mut r = RECT::default();
     if unsafe { GetWindowRect(h, &mut r) }.is_ok() {
+        f.left = r.left;
+        f.top = r.top;
         f.width = r.right - r.left;
         f.height = r.bottom - r.top;
         f.seen_real = super::rules::seen_at_real_size(raw, f.width, f.height);

@@ -4829,7 +4829,7 @@ fn run_hot_corner_action(action: crate::settings::HotCornerActionPref, cx: &mut 
             let _ = crate::shell::switcher::open_task_view(cx);
         }
         A::ShowDesktop => crate::shell::keylayer::toggle_show_desktop(),
-        A::HyperSearch => super::actions::run_rustyfiles(vec![crate::quick_search::LAUNCH_ARG.to_string()]),
+        A::HyperSearch => super::actions::open_quick_search(),
         A::ScreenSnip => crate::snip::start(cx),
         A::StartMenu => {
             let _ = crate::dock::toggle_start(cx);
@@ -4907,8 +4907,7 @@ fn sync_hot_corners(cx: &mut App) {
                 .spawn(async move {
                     let mons = need_mons.then(rf_win::hot_corners::current_monitors);
                     let ptr = rf_win::dock::zoomwatch::pointer();
-                    let fs = rf_win::dock::fullscreen::foreground_is_fullscreen();
-                    (mons, ptr, fs)
+                    (mons, ptr)
                 })
                 .await;
             if let Some(m) = sample.0 {
@@ -4916,8 +4915,20 @@ fn sync_hot_corners(cx: &mut App) {
                 last_mon_refresh = Instant::now();
             }
             let Some((px, py, button_down)) = sample.1 else { continue };
+            let in_any_corner = rf_win::hot_corners::detect_corner(px, py, &cached_mons).is_some();
+            // Only query fullscreen status when the cursor is actually parked inside a hot corner
+            // (eliminates ~12.5/s foreground Win32 queries during normal desktop use).
+            let suppressed = if button_down {
+                true
+            } else if in_any_corner {
+                cx.background_executor()
+                    .spawn(async { rf_win::dock::fullscreen::foreground_is_fullscreen() })
+                    .await
+            } else {
+                false
+            };
             let dwell = Duration::from_millis(u64::from(delay_ms.clamp(100, 1000)));
-            if let Some(corner) = tracker.poll(px, py, &cached_mons, dwell, button_down || sample.2, Instant::now()) {
+            if let Some(corner) = tracker.poll(px, py, &cached_mons, dwell, suppressed, Instant::now()) {
                 let action = match corner {
                     rf_win::hot_corners::ScreenCorner::TopLeft => tl,
                     rf_win::hot_corners::ScreenCorner::TopRight => tr,

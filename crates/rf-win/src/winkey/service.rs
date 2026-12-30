@@ -470,6 +470,9 @@ impl<F: KeyFeed> KeyService<F> {
             if let Err(e) = self.install() {
                 log::error!("keys: the hook could not be installed after the pause: {e:#}");
             }
+            // Re-stamp `last_beat` AFTER `install()` completes so the thread spawn time never
+            // counts toward the next beat's stall check.
+            self.last_beat = Some(self.clock.now_ms());
             return Beat::Reinstalled(Why::Pause);
         }
         let actual = read_tracked(self.probe.as_ref());
@@ -613,6 +616,9 @@ impl<F: KeyFeed> KeyService<F> {
         if let Err(e) = self.install_counted(counted) {
             log::error!("keys: the hook could not be installed again: {e:#}");
         }
+        // Re-stamp `last_beat` AFTER reinstalling so joining/starting hook threads does not feed
+        // directly into the next beat's `STALL_MS` check.
+        self.last_beat = Some(self.clock.now_ms());
         Beat::Reinstalled(why)
     }
 

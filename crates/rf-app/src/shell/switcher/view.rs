@@ -195,7 +195,9 @@ pub struct SwitcherView {
     opened: Instant,
     /// Closing has been asked for; further keys and clicks do nothing.
     closing: bool,
-    /// Task View mode: displays the interactive Virtual Desktops strip along the bottom.
+    /// True for full-screen macOS / `hymission`-style Mission Control (`Win+Tab`); false for compact `Alt+Tab`.
+    mission_control: bool,
+    /// Task View / Mission Control mode: displays the interactive Virtual Desktops / Spaces bar.
     show_desktop_strip: bool,
     /// True when per-monitor filtering hid windows on other monitors.
     filtered_monitor: bool,
@@ -266,6 +268,7 @@ impl SwitcherView {
         previous: isize,
         dark: bool,
         hooked: bool,
+        mission_control: bool,
         show_desktop_strip: bool,
         filtered_monitor: bool,
         window: &mut Window,
@@ -319,7 +322,7 @@ impl SwitcherView {
             focus: cx.focus_handle(),
             been_active: false,
             closing: false,
-            hover_selects: cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_switcher_hover_selects),
+            hover_selects: mission_control || cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_switcher_hover_selects),
             glass: cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_switcher_glass),
             pointer_rest: rf_win::dock::panel::cursor(),
             pointer_free: false,
@@ -327,6 +330,7 @@ impl SwitcherView {
             lens_placed: false,
             ring: (0, Instant::now()),
             opened: Instant::now(),
+            mission_control,
             show_desktop_strip,
             filtered_monitor,
             desktops: if show_desktop_strip { rf_win::vdesktop::summaries(count) } else { Vec::new() },
@@ -420,19 +424,33 @@ impl SwitcherView {
 
         let listing = rf_win::switcher::list(rf_win::switcher::ComRoute::OwnThread, rf_win::switcher::Options::default());
         let mut session = Session::open_from(listing.items, rf_win::switcher::chord::Scope::AllWindows, false, false);
-        let mut plan = rf_win::switcher::layout::plan(session.items().len(), self.work, self.layout.scale);
-        session.fit(&plan);
-        if self.show_desktop_strip {
-            self.desktops = rf_win::vdesktop::summaries(session.items().len());
-            let live: Vec<(isize, String)> = session.items().iter().map(|it| (it.hwnd, it.title.clone())).collect();
-            self.desktop_previews = rf_win::vdesktop::desktop_preview_tiles(&live);
-            extend_window_for_strip(&mut plan, self.work, self.desktops.len());
-        }
+        let plan = if self.mission_control {
+            let top_bar_h = if self.show_desktop_strip { rf_win::switcher::layout::MISSION_TOP_BAR_H } else { 44.0 };
+            let rects: Vec<[i32; 4]> = session.items().iter().map(|it| it.rect).collect();
+            let p = rf_win::switcher::layout::plan_mission_control(&rects, self.work, self.layout.scale, top_bar_h);
+            session.fit(&p);
+            if self.show_desktop_strip {
+                self.desktops = rf_win::vdesktop::summaries(session.items().len());
+                let live: Vec<(isize, String)> = session.items().iter().map(|it| (it.hwnd, it.title.clone())).collect();
+                self.desktop_previews = rf_win::vdesktop::desktop_preview_tiles(&live);
+            }
+            p
+        } else {
+            let mut p = rf_win::switcher::layout::plan(session.items().len(), self.work, self.layout.scale);
+            session.fit(&p);
+            if self.show_desktop_strip {
+                self.desktops = rf_win::vdesktop::summaries(session.items().len());
+                let live: Vec<(isize, String)> = session.items().iter().map(|it| (it.hwnd, it.title.clone())).collect();
+                self.desktop_previews = rf_win::vdesktop::desktop_preview_tiles(&live);
+                extend_window_for_strip(&mut p, self.work, self.desktops.len());
+            }
+            p
+        };
+        let rect = plan.window;
         self.session = session;
         self.layout = plan;
         self.load_icons(cx);
         let me = self.hwnd;
-        let rect = plan.window;
         cx.spawn(async move |this, cx| {
             geo::show_at(me, rect);
             rf_win::window::bring_to_front_quietly(me);
@@ -574,7 +592,12 @@ impl SwitcherView {
         // (the Dock panels' way: with the Dock's "Solid background" there is no glass, so no capture exclusion either; with glass on
         // Windows 10 every capture leaves the switcher out, and NVIDIA's desktop recording stopped at each Alt+Tab, issue 2249)
         if self.glass {
-            self.popup = Some(PopupGlass::start_dock_panel(self.hwnd, self.dark));
+            if self.mission_control {
+                let shape = [0.0, 0.0, self.layout.window.width() as f32, self.layout.window.height() as f32];
+                self.popup = Some(PopupGlass::start_dock_panel_shaped(self.hwnd, self.dark, shape, 0.0));
+            } else {
+                self.popup = Some(PopupGlass::start_dock_panel(self.hwnd, self.dark));
+            }
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
         self.show_pictures();
@@ -857,18 +880,31 @@ impl SwitcherView {
             self.lens_placed = false;
             rf_win::glass::set_lens(self.hwnd, 0, None, false);
         }
-        let mut plan = rf_win::switcher::layout::plan(self.session.items().len(), self.work, self.layout.scale);
-        self.session.fit(&plan);
-        if self.show_desktop_strip {
-            self.desktops = rf_win::vdesktop::summaries(self.session.items().len());
-            extend_window_for_strip(&mut plan, self.work, self.desktops.len());
-        }
+        let plan = if self.mission_control {
+            let top_bar_h = if self.show_desktop_strip { rf_win::switcher::layout::MISSION_TOP_BAR_H } else { 44.0 };
+            let rects: Vec<[i32; 4]> = self.session.items().iter().map(|it| it.rect).collect();
+            let p = rf_win::switcher::layout::plan_mission_control(&rects, self.work, self.layout.scale, top_bar_h);
+            self.session.fit(&p);
+            if self.show_desktop_strip {
+                self.refresh_desktop_strip();
+            }
+            p
+        } else {
+            let mut p = rf_win::switcher::layout::plan(self.session.items().len(), self.work, self.layout.scale);
+            self.session.fit(&p);
+            if self.show_desktop_strip {
+                self.desktops = rf_win::vdesktop::summaries(self.session.items().len());
+                extend_window_for_strip(&mut p, self.work, self.desktops.len());
+            }
+            p
+        };
+        let win_rect = plan.window;
         self.layout = plan;
         self.show_pictures();
         // (moving a window sends it messages: from a task, with nothing borrowed, as at the opening)
         let me = self.hwnd;
         cx.spawn(async move |_, _| {
-            geo::show_at(me, plan.window);
+            geo::show_at(me, win_rect);
         })
         .detach();
         cx.notify();
@@ -884,6 +920,14 @@ impl SwitcherView {
             return (None, 0.0);
         };
         let animate = crate::settings::animations();
+        if self.mission_control {
+            // In full-screen Mission Control each card draws its own crisp macOS highlight frame
+            // (and keeps DWM previews cleanly aligned without a glass-lens halo).
+            self.plate = None;
+            self.lens_placed = false;
+            rf_win::glass::set_lens(self.hwnd, 0, None, false);
+            return (None, 1.0);
+        }
         if self.popup.as_ref().is_some_and(|g| !g.fallback()) {
             self.plate = None;
             let lens = rf_win::glass::LensSpec {
@@ -1058,54 +1102,84 @@ fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
 impl Render for SwitcherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = if self.dark { ThemePalette::dark() } else { ThemePalette::light() };
-        // with the glass off (issue 1874) the plain fill is the whole panel, so it is opaque, not the see-through fallback
-        let fill = if self.glass {
-            glass_watch::panel_fill(self.dark, self.popup.as_ref().is_none_or(|g| g.fallback()))
+        let mc = self.mission_control;
+        let glass_running = self.popup.as_ref().is_some_and(|g| !g.fallback());
+        // macOS Mission Control uses a translucent darkened blurred canvas over the live wallpaper
+        // (leaving the Dock visible below), whereas compact Alt+Tab uses the standard HyperGlass panel fill.
+        let fill = if mc {
+            if self.glass && glass_running {
+                if self.dark { with_alpha(rgb(0x090D16).into(), 0.42) } else { with_alpha(rgb(0x101828).into(), 0.34) }
+            } else {
+                if self.dark { with_alpha(rgb(0x0D1322).into(), 0.88) } else { with_alpha(rgb(0x1A2438).into(), 0.82) }
+            }
+        } else if self.glass {
+            glass_watch::panel_fill(self.dark, !glass_running)
         } else {
             with_alpha(glass_watch::panel_fill(self.dark, true), 1.0)
         };
         let scale = self.layout.scale;
         let lg = move |v: i32| px(v as f32 / scale);
-        let wash = if self.dark { with_alpha(rgb(0xFFFFFF).into(), 0.07) } else { with_alpha(rgb(0x000000).into(), 0.06) };
-        let letterbox = if self.dark { with_alpha(rgb(0x000000).into(), 0.28) } else { with_alpha(rgb(0x000000).into(), 0.10) };
+        let wash = if mc {
+            with_alpha(rgb(0xFFFFFF).into(), 0.08)
+        } else if self.dark {
+            with_alpha(rgb(0xFFFFFF).into(), 0.07)
+        } else {
+            with_alpha(rgb(0x000000).into(), 0.06)
+        };
+        let letterbox = if mc {
+            with_alpha(rgb(0x000000).into(), 0.24)
+        } else if self.dark {
+            with_alpha(rgb(0x000000).into(), 0.28)
+        } else {
+            with_alpha(rgb(0x000000).into(), 0.10)
+        };
         let selected = self.session.selected();
-        let font = (12.0 * self.layout.factor).max(10.0);
+        let font = if mc { 12.5 } else { (12.0 * self.layout.factor).max(10.0) };
+        let fg_text = if mc { gpui::white() } else { theme.text };
+        let fg_muted = if mc { with_alpha(gpui::white(), 0.72) } else { theme.text_secondary };
 
         let mut root = div()
             .id("switcher")
             .relative()
             .size_full()
             .bg(fill)
-            .text_color(theme.text)
+            .text_color(fg_text)
             .text_size(px(13.))
             .track_focus(&self.focus)
             .key_context("Switcher")
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)));
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key_down(ev, window, cx)))
+            .when(mc, |d| {
+                // Clicking anywhere on the empty Mission Control backdrop dismisses cleanly (macOS behavior).
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    if this.renaming_desktop.is_none() {
+                        this.finish(Closing::Cancelled, cx);
+                    }
+                }))
+            });
 
+        let top_bar_h = rf_win::switcher::layout::MISSION_TOP_BAR_H;
         let desktop_strip: Option<AnyElement> = self.show_desktop_strip.then(|| {
             let can_close = self.desktops.len() > 1;
-            let border = if self.dark { with_alpha(rgb(0xFFFFFF).into(), 0.14) } else { with_alpha(rgb(0x000000).into(), 0.12) };
-            let preview_bg = if self.dark { with_alpha(rgb(0x0F172A).into(), 0.58) } else { with_alpha(rgb(0xCBD5E1).into(), 0.55) };
-            let tile_fill = if self.dark { with_alpha(rgb(0xE2E8F0).into(), 0.22) } else { with_alpha(rgb(0x1E293B).into(), 0.16) };
-            let tile_top_fill = with_alpha(theme.accent, if self.dark { 0.40 } else { 0.28 });
+            let border = if mc || self.dark { with_alpha(rgb(0xFFFFFF).into(), 0.16) } else { with_alpha(rgb(0x000000).into(), 0.12) };
+            let preview_bg = if mc {
+                with_alpha(rgb(0x1E293B).into(), 0.72)
+            } else if self.dark {
+                with_alpha(rgb(0x0F172A).into(), 0.58)
+            } else {
+                with_alpha(rgb(0xCBD5E1).into(), 0.55)
+            };
+            let tile_fill = if mc || self.dark { with_alpha(rgb(0xF1F5F9).into(), 0.28) } else { with_alpha(rgb(0x1E293B).into(), 0.16) };
+            let tile_top_fill = with_alpha(theme.accent, if mc || self.dark { 0.52 } else { 0.28 });
             let renaming_idx = self.renaming_desktop.as_ref().map(|(i, _, _)| *i);
             let renaming_input = self.renaming_desktop.as_ref().map(|(_, inp, _)| inp.clone());
-            div()
-                .id("switcher-vdesk-strip")
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(DESKTOP_STRIP_H))
-                .px_4()
-                .py_2()
-                .border_t_1()
-                .border_color(border)
+            let strip_h = if mc { top_bar_h } else { DESKTOP_STRIP_H };
+            let strip_bg = if mc { with_alpha(rgb(0x0B101D).into(), 0.44) } else { transparent_black() };
+
+            let cards = div()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_2p5()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .gap(px(if mc { 16. } else { 10. }))
                 .children(self.desktops.iter().map(|d| {
                     let idx = d.index;
                     let active = d.active;
@@ -1114,49 +1188,53 @@ impl Render for SwitcherView {
                     let is_renaming = renaming_idx == Some(idx);
                     let tiles = self.desktop_previews.get(idx).cloned().unwrap_or_default();
                     let tile_len = tiles.len();
-                    let card_w = 152.0_f32;
-                    let preview_w = 140.0_f32;
-                    let preview_h = 54.0_f32;
+                    let card_w = if mc { 168.0_f32 } else { 152.0_f32 };
+                    let preview_w = if mc { 156.0_f32 } else { 140.0_f32 };
+                    let preview_h = if mc { 84.0_f32 } else { 54.0_f32 };
                     let preview_canvas = div()
                         .relative()
                         .w(px(preview_w))
                         .h(px(preview_h))
-                        .rounded(px(6.))
+                        .rounded(px(if mc { 8. } else { 6. }))
                         .overflow_hidden()
                         .bg(preview_bg)
-                        .border_1()
-                        .border_color(if active { with_alpha(theme.accent, 0.55) } else { border })
+                        .border_2()
+                        .border_color(if active {
+                            if mc { with_alpha(gpui::white(), 0.92) } else { with_alpha(theme.accent, 0.75) }
+                        } else {
+                            border
+                        })
                         .children(tiles.into_iter().enumerate().map(|(ti, t_item)| {
                             let [rx, ry, rw, rh] = t_item.norm_rect;
                             let is_front = ti + 1 == tile_len;
                             div()
                                 .absolute()
-                                .left(px((rx * preview_w).max(2.0)))
-                                .top(px((ry * preview_h).max(2.0)))
-                                .w(px((rw * preview_w).max(16.0).min(preview_w - 4.0)))
-                                .h(px((rh * preview_h).max(11.0).min(preview_h - 4.0)))
+                                .left(px((rx * preview_w).max(3.0)))
+                                .top(px((ry * preview_h).max(3.0)))
+                                .w(px((rw * preview_w).max(18.0).min(preview_w - 6.0)))
+                                .h(px((rh * preview_h).max(12.0).min(preview_h - 6.0)))
                                 .rounded(px(3.))
                                 .bg(if is_front { tile_top_fill } else { tile_fill })
                                 .border_1()
-                                .border_color(if is_front { with_alpha(theme.accent, 0.85) } else { border })
+                                .border_color(if is_front { with_alpha(gpui::white(), 0.65) } else { border })
                         }))
                         .when(win_count == 0, |el| {
                             el.flex().items_center().justify_center().child(
                                 div()
-                                    .text_size(px(10.))
-                                    .text_color(theme.text_secondary)
-                                    .opacity(0.6)
+                                    .text_size(px(10.5))
+                                    .text_color(fg_muted)
+                                    .opacity(0.65)
                                     .child(t!("Boş")),
                             )
                         })
                         .child(
                             div()
                                 .absolute()
-                                .top(px(3.))
-                                .left(px(4.))
+                                .top(px(4.))
+                                .left(px(5.))
                                 .px_1()
                                 .rounded(px(4.))
-                                .bg(if active { theme.accent } else { with_alpha(rgb(0x000000).into(), 0.45) })
+                                .bg(if active { theme.accent } else { with_alpha(rgb(0x000000).into(), 0.50) })
                                 .text_size(px(9.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(gpui::white())
@@ -1166,11 +1244,11 @@ impl Render for SwitcherView {
                             el.child(
                                 div()
                                     .absolute()
-                                    .bottom(px(3.))
-                                    .right(px(4.))
+                                    .bottom(px(4.))
+                                    .right(px(5.))
                                     .px_1()
                                     .rounded(px(4.))
-                                    .bg(with_alpha(rgb(0x000000).into(), 0.45))
+                                    .bg(with_alpha(rgb(0x000000).into(), 0.50))
                                     .text_size(px(9.5))
                                     .text_color(gpui::white())
                                     .child(format!("{win_count}")),
@@ -1197,7 +1275,8 @@ impl Render for SwitcherView {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(11.5))
+                                    .text_center()
+                                    .text_size(px(12.))
                                     .child(name.clone()),
                             )
                             .child(
@@ -1208,9 +1287,9 @@ impl Render for SwitcherView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(theme.text_secondary)
+                                    .text_color(fg_muted)
                                     .opacity(0.65)
-                                    .hover(|s| s.opacity(1.0).bg(wash).text_color(theme.text))
+                                    .hover(|s| s.opacity(1.0).bg(wash).text_color(fg_text))
                                     .child(rf_ui::Icon::new(L::Pencil).size(px(10.)))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1227,7 +1306,7 @@ impl Render for SwitcherView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_color(theme.text_secondary)
+                                        .text_color(fg_muted)
                                         .hover(|s| s.bg(theme.danger).text_color(gpui::white()))
                                         .child(rf_ui::Icon::new(L::X).size(px(10.5)))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1245,29 +1324,36 @@ impl Render for SwitcherView {
                         .w(px(card_w))
                         .p_1p5()
                         .rounded(px(10.))
-                        .border_1()
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap_1()
                         .cursor_pointer()
-                        .when(active, |el| {
-                            el.bg(with_alpha(theme.accent, 0.20))
-                                .border_color(theme.accent)
-                                .text_color(theme.text)
-                                .font_weight(FontWeight::SEMIBOLD)
+                        .when(!mc, |el| {
+                            el.border_1()
+                                .when(active, |el| {
+                                    el.bg(with_alpha(theme.accent, 0.20))
+                                        .border_color(theme.accent)
+                                        .text_color(fg_text)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .when(!active, |el| {
+                                    el.bg(wash)
+                                        .border_color(border)
+                                        .text_color(fg_muted)
+                                        .hover(|s| s.text_color(fg_text).border_color(theme.accent))
+                                })
                         })
-                        .when(!active, |el| {
-                            el.bg(wash)
-                                .border_color(border)
-                                .text_color(theme.text_secondary)
-                                .hover(|s| s.text_color(theme.text).border_color(theme.accent))
+                        .when(mc, |el| {
+                            el.text_color(if active { fg_text } else { fg_muted })
+                                .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                .hover(|s| s.bg(with_alpha(gpui::white(), 0.08)).text_color(fg_text))
                         })
                         .on_drag(DragDesktop { index: idx, name: name.clone(), dark: self.dark }, |d, _, _, cx| {
                             cx.new(|_| DragDesktopBadge { name: d.name.clone(), dark: d.dark })
                         })
-                        .drag_over::<DragCard>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.35)).border_color(theme.accent))
-                        .drag_over::<DragDesktop>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.28)).border_color(theme.accent))
+                        .drag_over::<DragCard>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.35)))
+                        .drag_over::<DragDesktop>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.28)))
                         .on_drop(cx.listener(move |this, card: &DragCard, _, cx| {
                             this.move_window_to_desktop(card.hwnd, idx, cx);
                         }))
@@ -1283,11 +1369,29 @@ impl Render for SwitcherView {
                             cx.stop_propagation();
                             this.switch_desktop(idx, cx);
                         }))
-                }))
-                .child(
-                    div()
-                        .id("vdesk-add")
-                        .w(px(116.))
+                }));
+
+            // macOS-style right-edge `+` Add Space button in Mission Control (or inline card in compact mode).
+            let add_btn = div()
+                .id("vdesk-add")
+                .when(mc, |d| {
+                    d.absolute()
+                        .right(px(28.))
+                        .top(px(30.))
+                        .size(px(44.))
+                        .rounded_full()
+                        .bg(with_alpha(gpui::white(), 0.14))
+                        .border_1()
+                        .border_color(with_alpha(gpui::white(), 0.22))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(gpui::white())
+                        .hover(|s| s.bg(with_alpha(gpui::white(), 0.24)).border_color(with_alpha(gpui::white(), 0.45)))
+                        .child(rf_ui::Icon::new(L::Plus).size(px(20.)))
+                })
+                .when(!mc, |d| {
+                    d.w(px(116.))
                         .h(px(90.))
                         .p_2()
                         .rounded(px(10.))
@@ -1300,20 +1404,41 @@ impl Render for SwitcherView {
                         .justify_center()
                         .gap_1p5()
                         .text_xs()
-                        .text_color(theme.text_secondary)
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(theme.text).border_color(theme.accent))
-                        .drag_over::<DragCard>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.35)).border_color(theme.accent).text_color(theme.text))
-                        .on_drop(cx.listener(|this, card: &DragCard, _, cx| {
-                            this.move_window_to_new_desktop(card.hwnd, cx);
-                        }))
+                        .text_color(fg_muted)
+                        .hover(|s| s.text_color(fg_text).border_color(theme.accent))
                         .child(rf_ui::Icon::new(L::Plus).size(px(18.)))
                         .child(div().text_center().text_size(px(11.)).child(t!("Yeni masaüstü")))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.create_desktop(cx);
-                        })),
-                )
+                })
+                .cursor_pointer()
+                .drag_over::<DragCard>(move |s, _, _, _| s.bg(with_alpha(theme.accent, 0.45)).border_color(gpui::white()))
+                .on_drop(cx.listener(|this, card: &DragCard, _, cx| {
+                    this.move_window_to_new_desktop(card.hwnd, cx);
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.create_desktop(cx);
+                }));
+
+            div()
+                .id("switcher-vdesk-strip")
+                .absolute()
+                .left_0()
+                .right_0()
+                .when(mc, |d| d.top_0().border_b_1())
+                .when(!mc, |d| d.bottom_0().border_t_1())
+                .h(px(strip_h))
+                .px_6()
+                .py_2()
+                .bg(strip_bg)
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(cards)
+                .child(add_btn)
                 .into_any_element()
         });
 
@@ -1328,15 +1453,16 @@ impl Render for SwitcherView {
                     div()
                         .absolute()
                         .inset_0()
-                        .when(self.show_desktop_strip, |d| d.bottom(px(DESKTOP_STRIP_H)))
+                        .when(self.show_desktop_strip && mc, |d| d.top(px(top_bar_h)))
+                        .when(self.show_desktop_strip && !mc, |d| d.bottom(px(DESKTOP_STRIP_H)))
                         .flex()
                         .flex_col()
                         .items_center()
                         .justify_center()
                         .gap_1()
-                        .child(div().text_color(theme.text_secondary).child(empty_msg))
+                        .child(div().text_color(fg_muted).child(empty_msg))
                         .when(self.filtered_monitor, |d| {
-                            d.child(div().text_xs().text_color(theme.text_secondary).opacity(0.75).child(t!("Win+Alt+Tab tüm ekranları gösterir")))
+                            d.child(div().text_xs().text_color(fg_muted).opacity(0.75).child(t!("Win+Alt+Tab tüm ekranları gösterir")))
                         }),
                 )
                 .children(desktop_strip)
@@ -1429,6 +1555,18 @@ impl Render for SwitcherView {
                             this.close_card(i, cx);
                         })),
                 );
+            let card_bg = if is_selected {
+                if mc { with_alpha(gpui::white(), 0.14) } else { transparent_black() }
+            } else if mc {
+                with_alpha(rgb(0x0F172A).into(), 0.42)
+            } else {
+                wash
+            };
+            let card_border = if mc {
+                if is_selected { with_alpha(gpui::white(), 0.85) } else { with_alpha(gpui::white(), 0.14) }
+            } else {
+                transparent_black()
+            };
             root = root.child(
                 div()
                     .id(("switcher-card", i))
@@ -1438,20 +1576,35 @@ impl Render for SwitcherView {
                     .w(lg(card.width()))
                     .h(lg(card.height()))
                     .rounded(px(CARD_RADIUS))
-                    .bg(if is_selected { transparent_black() } else { wash })
+                    .bg(card_bg)
+                    .when(mc, |d| d.border_1().border_color(card_border))
                     .group("switcher-card")
                     // by default the pointer only lights a card up; the selection is the keys' (Discord, 2026-12-06: "while switching it
                     // keeps interrupted by the mouse, while default explorer don't do that"), a click chooses. With `hover_selects` the
                     // card under the pointer becomes the selection (Discord, 2026-12-07: pointing at a card and letting go of Alt).
-                    .when(!is_selected, |d| d.hover(|s| s.bg(with_alpha(theme.accent, 0.10))))
+                    .when(!is_selected, |d| {
+                        d.hover(move |s| {
+                            if mc {
+                                s.bg(with_alpha(gpui::white(), 0.16)).border_color(with_alpha(gpui::white(), 0.55))
+                            } else {
+                                s.bg(with_alpha(theme.accent, 0.10))
+                            }
+                        })
+                    })
                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| this.hover(i, cx)))
                     .cursor_pointer()
                     .when(self.show_desktop_strip, |d| {
                         let payload = DragCard { hwnd: item.hwnd, title: title.clone(), dark: self.dark };
                         d.on_drag(payload, |p, _, _, cx| cx.new(|_| DragCardBadge { title: p.title.clone(), dark: p.dark }))
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.click(i, cx)))
-                    .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| this.close_card(i, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.click(i, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_card(i, cx);
+                    }))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.right_click(i, ev.position, window, cx);
@@ -1461,7 +1614,16 @@ impl Render for SwitcherView {
                     // (the ring is a layer of its own: a border on the card would move its children, and the live pictures sit at
                     // the layout's positions)
                     .when(is_selected && ring > 0.0, |d| {
-                        d.child(div().absolute().top_0().left_0().size_full().rounded(px(CARD_RADIUS)).border_2().border_color(with_alpha(theme.accent, 0.8 * ring)))
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .rounded(px(CARD_RADIUS))
+                                .border_2()
+                                .border_color(if mc { with_alpha(gpui::white(), 0.9 * ring) } else { with_alpha(theme.accent, 0.8 * ring) }),
+                        )
                     }),
             );
         }

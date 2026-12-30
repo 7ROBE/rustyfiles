@@ -406,8 +406,10 @@ pub fn eval_calc_ext_with(raw: &str, custom_rates: Option<&HashMap<String, f64>>
 }
 
 /// Evaluates instant inline utilities for HyperSearch without requiring the `=` prefix:
-/// currency (`250 SAR to USD`), timezone (`3pm EST in Riyadh`), dev utils (`uuid`, `sha256 ...`,
-/// `md5 ...`, `b64 ...`, `#3b82f6`, `rgb(1,2,3)`, `epoch`, `ts 1700000000`).
+/// currency (`250 SAR to USD`, plus smart live partial suggestions like `250 Sa` -> SAR -> USD/EUR/GBP),
+/// units (`100 km to mi`, plus instant unit conversion suggestions like `100 km` or `72 f`),
+/// timezone (`3pm EST in Riyadh`, `now in tokyo`, plus partial city matches like `time riy`),
+/// percent (`15% of 250`), and dev utils (`uuid`, `sha256 ...`, `md5 ...`, `b64 ...`, `#3b82f6`, `rgb(1,2,3)`, `epoch`, `ts 1700000000`).
 pub fn eval_inline_util(raw: &str, custom_rates: Option<&HashMap<String, f64>>, now_utc: DateTime<Utc>) -> Vec<CalcResult> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 240 {
@@ -421,8 +423,21 @@ pub fn eval_inline_util(raw: &str, custom_rates: Option<&HashMap<String, f64>>, 
     if !tz.is_empty() {
         return tz;
     }
+    if let Some(val) = try_percent_of(trimmed)
+        && let Some(s) = format_num(val)
+    {
+        return vec![CalcResult { value: s, label: trimmed.to_string() }];
+    }
+    if let Some(conv) = try_conversion(trimmed, custom_rates) {
+        return conv;
+    }
     if let Some(conv) = try_currency_conversion(trimmed, custom_rates) {
         return conv;
+    }
+    // Smart live partial suggestions while typing (e.g. `250 Sa`, `250 SAR`, `250 SAR to eu`, `100 km`, `72 F`, `time riy`).
+    let smart = suggest_inline_conversions(trimmed, custom_rates, now_utc);
+    if !smart.is_empty() {
+        return smart;
     }
     Vec::new()
 }
@@ -588,9 +603,7 @@ fn split_currency_lhs(lhs: &str) -> Option<(f64, &'static str)> {
     Some((amt, code))
 }
 
-fn try_currency_pair(lhs: &str, rhs: &str, custom: Option<&HashMap<String, f64>>) -> Option<Vec<CalcResult>> {
-    let (amount, from_code) = split_currency_lhs(lhs)?;
-    let to_code = currency_code(rhs)?;
+fn format_currency_row(amount: f64, from_code: &str, to_code: &str, custom: Option<&HashMap<String, f64>>) -> Option<CalcResult> {
     let (from_r, from_live) = rate_for(from_code, custom)?;
     let (to_r, to_live) = rate_for(to_code, custom)?;
     let result = amount * (to_r / from_r);
@@ -601,10 +614,263 @@ fn try_currency_pair(lhs: &str, rhs: &str, custom: Option<&HashMap<String, f64>>
     let val_str = format!("{result:.decimals$} {to_code}");
     let tag = if from_live && to_live { "live" } else { "offline est." };
     let amt_fmt = format_num(amount).unwrap_or_else(|| format!("{amount:.2}"));
-    Some(vec![CalcResult {
+    Some(CalcResult {
         value: val_str,
         label: format!("{amt_fmt} {from_code} -> {to_code} ({tag})"),
-    }])
+    })
+}
+
+fn try_currency_pair(lhs: &str, rhs: &str, custom: Option<&HashMap<String, f64>>) -> Option<Vec<CalcResult>> {
+    let (amount, from_code) = split_currency_lhs(lhs)?;
+    let to_code = currency_code(rhs)?;
+    Some(vec![format_currency_row(amount, from_code, to_code, custom)?])
+}
+
+/// All supported ISO currency codes for prefix matching during live partial typing (`250 Sa` -> `SAR`).
+const ALL_CURRENCY_CODES: &[&str] = &[
+    "USD", "EUR", "GBP", "SAR", "AED", "QAR", "KWD", "BHD", "OMR", "JOD", "EGP", "TRY", "JPY",
+    "CNY", "KRW", "INR", "PKR", "CAD", "AUD", "NZD", "CHF", "SEK", "NOK", "DKK", "PLN", "BRL",
+    "MXN", "RUB", "SGD", "HKD", "MYR", "IDR", "ZAR",
+];
+
+fn match_currency_prefix(raw: &str) -> Option<&'static str> {
+    if let Some(exact) = currency_code(raw) {
+        return Some(exact);
+    }
+    let low = raw.trim().to_ascii_lowercase();
+    if low.len() < 2 {
+        return None;
+    }
+    // Check common aliases first (`riyal` -> SAR, `dirham` -> AED, `dollar` -> USD, `euro` -> EUR, `pound` -> GBP, `lira` -> TRY).
+    for (alias, code) in [
+        ("saudi", "SAR"),
+        ("riyal", "SAR"),
+        ("dirham", "AED"),
+        ("dollar", "USD"),
+        ("euro", "EUR"),
+        ("pound", "GBP"),
+        ("sterling", "GBP"),
+        ("lira", "TRY"),
+        ("dinar", "KWD"),
+        ("rupee", "INR"),
+        ("yen", "JPY"),
+        ("yuan", "CNY"),
+        ("franc", "CHF"),
+    ] {
+        if alias.starts_with(&low) {
+            return Some(code);
+        }
+    }
+    let up = low.to_ascii_uppercase();
+    ALL_CURRENCY_CODES.iter().copied().find(|c| c.starts_with(&up))
+}
+
+fn match_currency_targets(raw: &str, exclude: &str) -> Vec<&'static str> {
+    if let Some(exact) = currency_code(raw) {
+        return if exact == exclude { Vec::new() } else { vec![exact] };
+    }
+    let up = raw.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<&'static str> = ALL_CURRENCY_CODES
+        .iter()
+        .copied()
+        .filter(|&c| c != exclude && c.starts_with(&up))
+        .collect();
+    if matches.is_empty()
+        && let Some(c) = match_currency_prefix(raw)
+        && c != exclude
+    {
+        matches.push(c);
+    }
+    matches.truncate(4);
+    matches
+}
+
+fn default_currency_targets(from: &str) -> &'static [&'static str] {
+    match from {
+        "USD" => &["EUR", "SAR", "GBP", "TRY"],
+        "EUR" => &["USD", "GBP", "SAR", "TRY"],
+        "GBP" => &["USD", "EUR", "SAR"],
+        "SAR" => &["USD", "EUR", "GBP", "AED"],
+        "AED" => &["USD", "SAR", "EUR"],
+        "TRY" => &["USD", "EUR", "GBP"],
+        _ => &["USD", "EUR", "GBP"],
+    }
+}
+
+/// Smart live conversion suggestions for partial queries while the user is still typing:
+/// - `250 Sa` / `250 SAR` / `$250` -> instant conversions to popular target currencies
+/// - `250 SAR to u` / `250 sar in eu` -> matching target currencies
+/// - `100 km` / `72 f` / `500 mb` / `10 kg` -> instant common unit conversions
+/// - `time riy` / `now in tok` -> live city clock preview
+fn suggest_inline_conversions(s: &str, custom: Option<&HashMap<String, f64>>, now_utc: DateTime<Utc>) -> Vec<CalcResult> {
+    let low = s.to_ascii_lowercase();
+
+    // 1) Partial `<amount> <from> to/in <partial_to>` (currency prefix on RHS or LHS)
+    let sep = low
+        .rfind(" to ")
+        .map(|i| (i, 4usize))
+        .or_else(|| low.rfind(" in ").map(|i| (i, 4usize)))
+        .or_else(|| low.ends_with(" to").then(|| (low.len() - 3, 3usize)))
+        .or_else(|| low.ends_with(" in").then(|| (low.len() - 3, 3usize)));
+    if let Some((at, slen)) = sep {
+        let lhs = s[..at].trim();
+        let rhs = s[at + slen..].trim();
+        if let Some((amount, from_code)) = split_currency_lhs_fuzzy(lhs) {
+            let targets: Vec<&'static str> = if rhs.is_empty() {
+                default_currency_targets(from_code).to_vec()
+            } else {
+                match_currency_targets(rhs, from_code)
+            };
+            let rows: Vec<CalcResult> = targets
+                .into_iter()
+                .filter_map(|to| format_currency_row(amount, from_code, to, custom))
+                .collect();
+            if !rows.is_empty() {
+                return rows;
+            }
+        }
+        // Also handle `<amount> <unit> to` (no target typed yet)
+        if rhs.is_empty()
+            && let Some(rows) = suggest_unit_defaults(lhs)
+        {
+            return rows;
+        }
+    }
+
+    // 2) Partial timezone lookup (`time riy`, `now in tok`)
+    for prefix in ["now in ", "time in ", "time "] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            let r = rest.trim();
+            if r.len() >= 2
+                && let Some((off_min, label)) = tz_prefix_match(r)
+                && let Some(off) = FixedOffset::east_opt(off_min * 60)
+            {
+                let dt = now_utc.with_timezone(&off);
+                let (h, m) = (dt.hour(), dt.minute());
+                return vec![CalcResult {
+                    value: format!("{} ({h:02}:{m:02})", fmt_12h(h, m)),
+                    label: format!("{label} · {}", dt.format("%a, %d %b %Y")),
+                }];
+            }
+        }
+    }
+
+    // 3) Standalone `<amount> <currency_or_prefix>` (e.g. `250 Sa`, `250 SAR`, `$250`, `€49.99`, `250 riy`)
+    if let Some((amount, from_code)) = split_currency_lhs_fuzzy(s) {
+        let rows: Vec<CalcResult> = default_currency_targets(from_code)
+            .iter()
+            .filter_map(|&to| format_currency_row(amount, from_code, to, custom))
+            .collect();
+        if !rows.is_empty() {
+            return rows;
+        }
+    }
+
+    // 4) Standalone `<amount> <unit>` (e.g. `100 km`, `72 f`, `25 c`, `500 mb`, `10 kg`, `6 ft`)
+    if let Some(rows) = suggest_unit_defaults(s) {
+        return rows;
+    }
+
+    Vec::new()
+}
+
+fn split_currency_lhs_fuzzy(lhs: &str) -> Option<(f64, &'static str)> {
+    if let Some(exact) = split_currency_lhs(lhs) {
+        return Some(exact);
+    }
+    let (num_str, unit_str) = split_number_and_unit(lhs.trim())?;
+    // Require a pure numeric LHS (or simple expression starting with a digit) so ordinary
+    // filenames like `250_something` don't misfire unless the unit cleanly matches a currency prefix.
+    if !num_str.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '(') {
+        return None;
+    }
+    let u = unit_str.trim();
+    if !u.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let code = match_currency_prefix(u)?;
+    let amt = eval_math(num_str)?;
+    Some((amt, code))
+}
+
+fn suggest_unit_defaults(lhs: &str) -> Option<Vec<CalcResult>> {
+    let (num_str, unit_str) = split_number_and_unit(lhs.trim())?;
+    if !num_str.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '(') {
+        return None;
+    }
+    let amount = eval_math(num_str)?;
+    let u = unit_str.trim().trim_start_matches('°').to_ascii_lowercase();
+    let targets: &[&str] = match u.as_str() {
+        "c" | "celsius" => &["f", "k"],
+        "f" | "fahrenheit" => &["c", "k"],
+        "k" | "kelvin" => &["c", "f"],
+        "km" | "kilometer" | "kilometers" => &["mi", "m"],
+        "mi" | "mile" | "miles" => &["km", "m"],
+        "cm" | "centimeter" | "centimeters" => &["in", "m"],
+        "in" | "inch" | "inches" => &["cm", "mm"],
+        "ft" | "foot" | "feet" => &["m", "cm"],
+        "kg" | "kilogram" | "kilograms" => &["lb", "g"],
+        "lb" | "lbs" | "pound" | "pounds" => &["kg", "oz"],
+        "gb" => &["mb", "gib"],
+        "gib" => &["gb", "mib"],
+        "mb" => &["gb", "mib"],
+        "tb" => &["gb", "tib"],
+        "km/h" | "kph" | "kmh" => &["mph", "m/s"],
+        "mph" => &["km/h", "m/s"],
+        "px" => &["rem"],
+        "rem" => &["px"],
+        "l" | "liter" | "liters" => &["gal", "ml"],
+        "gal" | "gallon" | "gallons" => &["l"],
+        _ => return None,
+    };
+    let rows: Vec<CalcResult> = targets
+        .iter()
+        .filter_map(|&to| {
+            let (converted, to_canon) = convert_unit(amount, unit_str, to)?;
+            let formatted = format_num(converted)?;
+            Some(CalcResult {
+                value: format!("{formatted} {to_canon}"),
+                label: format!("{} -> {to_canon}", lhs.trim()),
+            })
+        })
+        .collect();
+    (!rows.is_empty()).then_some(rows)
+}
+
+fn tz_prefix_match(raw: &str) -> Option<(i32, String)> {
+    let q = raw.trim().to_ascii_lowercase();
+    if let Some(exact) = tz_offset_min(&q) {
+        return Some(exact);
+    }
+    const CITIES: &[(&str, i32, &str)] = &[
+        ("riyadh", 180, "Riyadh (UTC+3)"),
+        ("makkah", 180, "Riyadh (UTC+3)"),
+        ("jeddah", 180, "Riyadh (UTC+3)"),
+        ("istanbul", 180, "Istanbul (UTC+3)"),
+        ("ankara", 180, "Istanbul (UTC+3)"),
+        ("dubai", 240, "Dubai (UTC+4)"),
+        ("cairo", 120, "Cairo / EET (UTC+2)"),
+        ("london", 0, "London / UTC"),
+        ("paris", 60, "CET (UTC+1)"),
+        ("berlin", 60, "CET (UTC+1)"),
+        ("madrid", 60, "CET (UTC+1)"),
+        ("tokyo", 540, "Tokyo / JST (UTC+9)"),
+        ("seoul", 540, "Tokyo / JST (UTC+9)"),
+        ("singapore", 480, "Singapore / CST (UTC+8)"),
+        ("sydney", 600, "Sydney / AEST (UTC+10)"),
+        ("new york", -300, "New York / EST (UTC-5)"),
+        ("los angeles", -480, "Los Angeles / PST (UTC-8)"),
+        ("chicago", -360, "Chicago / CST (UTC-6)"),
+        ("mumbai", 330, "India / IST (UTC+5:30)"),
+        ("karachi", 300, "PKT (UTC+5)"),
+    ];
+    CITIES
+        .iter()
+        .find(|(k, _, _)| k.starts_with(&q))
+        .map(|(_, off, lbl)| (*off, (*lbl).to_string()))
 }
 
 fn try_currency_conversion(s: &str, custom: Option<&HashMap<String, f64>>) -> Option<Vec<CalcResult>> {
@@ -1828,5 +2094,17 @@ mod tests {
         assert_eq!(parse_snippet_command("snip add email me@example.com"), Some(SnippetCommand::Add { key: "email".into(), body: "me@example.com".into() }));
         assert_eq!(parse_snippet_command(";em"), Some(SnippetCommand::Search("em".into())));
         assert_eq!(parse_snippet_command("snip del email"), Some(SnippetCommand::Delete { key: "email".into() }));
+
+        // Smart partial inline suggestions (e.g. `250 Sa`, `250 SAR`, `250 SAR to eu`, `100 km`, `time riy`)
+        let partial_sar = eval_inline_util("250 Sa", None, now);
+        assert!(partial_sar.len() >= 2, "250 Sa should suggest live SAR conversions: {partial_sar:?}");
+        assert!(partial_sar[0].value.ends_with("USD") && partial_sar[0].label.contains("250 SAR -> USD"));
+        let partial_target = eval_inline_util("250 SAR to eu", None, now);
+        assert_eq!(partial_target.len(), 1);
+        assert!(partial_target[0].value.ends_with("EUR"));
+        let partial_unit = eval_inline_util("100 km", None, now);
+        assert!(partial_unit.iter().any(|r| r.value.ends_with("mi")));
+        let partial_tz = eval_inline_util("time riy", None, now);
+        assert_eq!(partial_tz[0].value, "3:00 AM (03:00)");
     }
 }

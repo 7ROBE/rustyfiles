@@ -43,6 +43,16 @@ fn run_rustyfiles_here(args: Vec<String>, here: Option<super::open_here::Wish>) 
 }
 
 pub fn open_quick_search() {
+    #[cfg(windows)]
+    {
+        std::thread::spawn(|| {
+            if !crate::search_pipe::ask_quick_search() {
+                run_rustyfiles(quick_search_args());
+            }
+        });
+        return;
+    }
+    #[cfg(not(windows))]
     run_rustyfiles(quick_search_args());
 }
 

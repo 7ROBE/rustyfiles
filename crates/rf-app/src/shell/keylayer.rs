@@ -777,8 +777,9 @@ struct GpuiActions<'a> {
 impl Actions for GpuiActions<'_> {
     fn toggle_start(&mut self) -> bool {
         let done = if self.cx.try_global::<Settings>().is_some_and(tap_opens_search) {
-            // (HyperSearch stays closed over a full-screen program, issue 4248: the tap is given back to Windows there)
-            if rf_win::dock::fullscreen::foreground_is_fullscreen() {
+            // (HyperSearch stays closed over a full-screen program unless opted in, issues 4248, 5667: the tap is given back to Windows there)
+            let allow_over_fullscreen = self.cx.try_global::<Settings>().is_some_and(|s| s.quick_search_allow_fullscreen);
+            if !allow_over_fullscreen && rf_win::dock::fullscreen::foreground_is_fullscreen() {
                 return false;
             }
             self.open_quick_search();
@@ -870,7 +871,17 @@ impl Actions for GpuiActions<'_> {
             crate::quick_search::toggle(self.cx);
             return;
         }
-        crate::dock::actions::run_rustyfiles(vec![crate::quick_search::LAUNCH_ARG.to_string()]);
+        // Fast path: ask the already-running main rustyfiles directly over its search pipe (zero
+        // child-process spawn latency, instant foreground hand-off); fall back to launching a new
+        // `rustyfiles.exe --quick-search` only when no main instance is listening.
+        self.cx
+            .background_executor()
+            .spawn(async {
+                if !crate::search_pipe::ask_quick_search() {
+                    crate::dock::actions::run_rustyfiles(vec![crate::quick_search::LAUNCH_ARG.to_string()]);
+                }
+            })
+            .detach();
     }
 
     fn open_system_menu(&mut self) -> bool {
@@ -1318,6 +1329,7 @@ fn should_probe_hypertask(hypertask_key: bool) -> bool {
 
 /// Whether the primary file manager needs to ping the Dock's named pipe: only when the Dock is enabled and at least one
 /// shortcut or input panel could fall back to Main if the Dock stopped answering.
+#[allow(clippy::too_many_arguments)]
 fn should_probe_dock(
     role: Role,
     dock_enabled: bool,
@@ -1326,8 +1338,11 @@ fn should_probe_dock(
     emoji_panel: bool,
     shell_clip_panel: bool,
     shell_run_dialog: bool,
+    quick_search_win_tap: bool,
 ) -> bool {
-    role == Role::Main && dock_enabled && (default_fm || hypertask_ready || emoji_panel || shell_clip_panel || shell_run_dialog)
+    role == Role::Main
+        && dock_enabled
+        && (default_fm || hypertask_ready || emoji_panel || shell_clip_panel || shell_run_dialog || quick_search_win_tap)
 }
 
 /// Whether the primary file manager needs to inspect the shell window owner: only when an input panel shortcut is enabled and
@@ -1343,6 +1358,7 @@ struct ProbeFlags {
     emoji_panel: bool,
     shell_clip_panel: bool,
     shell_run_dialog: bool,
+    quick_search_win_tap: bool,
 }
 
 impl ProbeFlags {
@@ -1353,6 +1369,7 @@ impl ProbeFlags {
             emoji_panel: s.emoji_panel,
             shell_clip_panel: s.shell_clip_panel,
             shell_run_dialog: s.shell_run_dialog,
+            quick_search_win_tap: tap_opens_search(s),
         }
     }
 }
@@ -1418,6 +1435,7 @@ pub fn watch(cx: &mut App, role: Role) {
                     flags.emoji_panel,
                     flags.shell_clip_panel,
                     flags.shell_run_dialog,
+                    flags.quick_search_win_tap,
                 ) || crate::dock::control::is_running();
                 let mode = should_probe_mode(
                     role,
@@ -1900,16 +1918,17 @@ mod win_e_tests {
         assert!(should_probe_hypertask(true));
 
         // Dock pipe ping never runs in the Dock itself or when the Dock is disabled.
-        assert!(!should_probe_dock(Role::Dock, true, true, true, true, true, true));
-        assert!(!should_probe_dock(Role::Main, false, true, true, true, true, true));
+        assert!(!should_probe_dock(Role::Dock, true, true, true, true, true, true, true));
+        assert!(!should_probe_dock(Role::Main, false, true, true, true, true, true, true));
 
         // In Main with Dock enabled, ping only if at least one feature could fall back to Main.
-        assert!(!should_probe_dock(Role::Main, true, false, false, false, false, false), "all fallback features off: skip pipe ping");
-        assert!(should_probe_dock(Role::Main, true, true, false, false, false, false), "default_fm needs Win+E failover");
-        assert!(should_probe_dock(Role::Main, true, false, true, false, false, false), "installed HyperTask needs Ctrl+Shift+Esc failover");
-        assert!(should_probe_dock(Role::Main, true, false, false, true, false, false), "emoji_panel needs Win+. failover");
-        assert!(should_probe_dock(Role::Main, true, false, false, false, true, false), "shell_clip_panel needs Win+V failover");
-        assert!(should_probe_dock(Role::Main, true, false, false, false, false, true), "shell_run_dialog needs Win+R failover");
+        assert!(!should_probe_dock(Role::Main, true, false, false, false, false, false, false), "all fallback features off: skip pipe ping");
+        assert!(should_probe_dock(Role::Main, true, true, false, false, false, false, false), "default_fm needs Win+E failover");
+        assert!(should_probe_dock(Role::Main, true, false, true, false, false, false, false), "installed HyperTask needs Ctrl+Shift+Esc failover");
+        assert!(should_probe_dock(Role::Main, true, false, false, true, false, false, false), "emoji_panel needs Win+. failover");
+        assert!(should_probe_dock(Role::Main, true, false, false, false, true, false, false), "shell_clip_panel needs Win+V failover");
+        assert!(should_probe_dock(Role::Main, true, false, false, false, false, true, false), "shell_run_dialog needs Win+R failover");
+        assert!(should_probe_dock(Role::Main, true, false, false, false, false, false, true), "quick_search_win_key needs Win-tap failover");
 
         // Win+R is owned by one process only: Dock when enabled, otherwise Main.
         assert!(!super::win_r_wanted(Role::Dock, false, true) && !super::win_r_wanted(Role::Main, false, false));

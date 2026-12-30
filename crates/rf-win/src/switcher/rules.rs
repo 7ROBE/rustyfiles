@@ -104,6 +104,8 @@ pub struct WindowFacts {
     pub minimized: bool,
     pub title: String,
     pub class: String,
+    pub left: i32,
+    pub top: i32,
     pub width: i32,
     pub height: i32,
     /// The window has been seen at a real size before ([`seen_at_real_size`]): a speck now is that window shrunk, not a helper.

@@ -100,6 +100,11 @@ impl HotCornerTracker {
     }
 }
 
+/// Returns the `(monitor_id, corner)` currently under `(px, py)`, if any. Pure.
+pub fn detect_corner(px: i32, py: i32, monitors: &[MonitorCornerBox]) -> Option<(isize, ScreenCorner)> {
+    find_hit(px, py, monitors)
+}
+
 fn find_hit(px: i32, py: i32, monitors: &[MonitorCornerBox]) -> Option<(isize, ScreenCorner)> {
     for m in monitors {
         if !m.rect.contains(px, py) {

@@ -152,6 +152,7 @@ mod tests {
             suspended: false,
             other_desktop: false,
             monitor: 0,
+            rect: [0, 0, 1280, 800],
         }
     }
 

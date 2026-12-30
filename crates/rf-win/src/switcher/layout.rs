@@ -30,7 +30,7 @@ pub const MAX_HEIGHT_SHARE: f32 = 0.80;
 pub const MIN_FACTOR: f32 = 0.5;
 const FACTOR_STEP: f32 = 0.05;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     /// Where the panel's client area goes, device px, screen coordinates, centred in the work area.
     pub window: Rect,
@@ -53,6 +53,9 @@ pub struct Layout {
     last_row: usize,
     /// Horizontal centering offset (device px) when the window is widened beyond the card grid (e.g., Task View desktop strip).
     extra_x: i32,
+    /// Optional per-card explicit rectangles (Mission Control natural spatial layout, client device px).
+    /// When empty, [`Self::card`] computes the uniform centered grid used by Alt+Tab.
+    custom_cards: Vec<Rect>,
 }
 
 fn columns_for(n: usize, avail_w: f32, card_w: f32) -> usize {
@@ -117,6 +120,203 @@ pub fn plan(n: usize, work: Rect, scale: f32) -> Layout {
         row_h: px(ROW_H * factor, scale),
         last_row,
         extra_x: 0,
+        custom_cards: Vec::new(),
+    }
+}
+
+/// Logical height reserved at the top of the screen for macOS Mission Control's Spaces bar.
+pub const MISSION_TOP_BAR_H: f32 = 132.0;
+
+/// Full-screen macOS / `hymission`-style natural spatial-preserving layout for Mission Control (`Win+Tab`).
+///
+/// - Covers the entire monitor `work` area (leaving the bottom Dock visible).
+/// - Reserves [`MISSION_TOP_BAR_H`] logical px at the top for the translucent Spaces strip + `+` button.
+/// - Places each window card in balanced horizontal rows (ordered spatially by live screen position / aspect ratio),
+///   sizing every card proportionally to the real window's aspect ratio so previews fill the full screen cleanly
+///   without overlapping, matching macOS Mission Control & `hymission`'s natural layout.
+pub fn plan_mission_control(window_rects: &[[i32; 4]], work: Rect, scale: f32, top_bar_h_logical: f32) -> Layout {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let n = window_rects.len();
+    let top_bar_px = px(top_bar_h_logical, scale);
+    let pad_x = px(44.0, scale);
+    let pad_top = px(28.0, scale);
+    let pad_bottom = px(32.0, scale);
+    let gap_x = px(24.0, scale);
+    let gap_y = px(26.0, scale);
+    let inset = px(8.0, scale);
+    let row_h = px(28.0, scale);
+    let label_gap = px(6.0, scale);
+    let header_total = inset + row_h + label_gap + inset;
+
+    let canvas_w = (work.width() - 2 * pad_x).max(200);
+    let canvas_top = top_bar_px + pad_top;
+    let canvas_h = (work.height() - canvas_top - pad_bottom).max(160);
+
+    if n == 0 {
+        return Layout {
+            window: work,
+            cols: 1,
+            rows: 1,
+            visible: 0,
+            factor: 1.0,
+            scale,
+            card_w: px(CARD_W, scale),
+            card_h: px(CARD_H, scale),
+            gap: gap_x,
+            pad: pad_x,
+            inset,
+            thumb_h: px(THUMB_H, scale),
+            row_h,
+            last_row: 0,
+            extra_x: 0,
+            custom_cards: Vec::new(),
+        };
+    }
+
+    // Clamp each window's aspect ratio so ultra-thin/ultra-tall windows stay comfortable cards.
+    let aspects: Vec<f32> = window_rects
+        .iter()
+        .map(|r| {
+            let (w, h) = (r[2], r[3]);
+            if w > 40 && h > 40 {
+                (w as f32 / h as f32).clamp(0.75, 2.35)
+            } else {
+                16.0 / 10.0
+            }
+        })
+        .collect();
+
+    // Spatial hints (normalized window center y, x) so windows keep natural top-to-bottom / left-to-right flow
+    // while keeping indices mapped back to the original `Session` order.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let ra = window_rects[a];
+        let rb = window_rects[b];
+        // Group into coarse vertical bands (~30% of monitor height), then sort left-to-right within each band.
+        let band_h = (work.height() / 3).max(1);
+        let ba = (ra[1] + ra[3] / 2 - work.top).div_euclid(band_h);
+        let bb = (rb[1] + rb[3] / 2 - work.top).div_euclid(band_h);
+        ba.cmp(&bb)
+            .then_with(|| (ra[0] + ra[2] / 2).cmp(&(rb[0] + rb[2] / 2)))
+            .then_with(|| a.cmp(&b))
+    });
+
+    // Pick row count (1..=max_rows) that maximizes the minimum preview area while fitting cleanly inside `canvas`.
+    let max_rows = match n {
+        1..=2 => 1,
+        3..=6 => 2,
+        7..=12 => 3,
+        _ => 4,
+    }
+    .min(n);
+
+    let mut best_rows: Vec<Vec<usize>> = Vec::new();
+    let mut best_row_h: Vec<f32> = Vec::new();
+    let mut best_score: f32 = -1.0;
+
+    for r_count in 1..=max_rows {
+        // Partition `order` evenly across `r_count` rows (balanced natural distribution).
+        let mut rows_idx: Vec<Vec<usize>> = vec![Vec::new(); r_count];
+        let base = n / r_count;
+        let rem = n % r_count;
+        let mut cursor = 0usize;
+        for (ri, bucket) in rows_idx.iter_mut().enumerate() {
+            let take = base + usize::from(ri < rem);
+            bucket.extend_from_slice(&order[cursor..cursor + take]);
+            // Within each row, sort left-to-right by original screen X so spatial memory stays intact.
+            bucket.sort_by_key(|&idx| window_rects[idx][0] + window_rects[idx][2] / 2);
+            cursor += take;
+        }
+
+        // Compute the maximum picture height each row could take horizontally, then cap to vertical budget.
+        let avail_h_total = (canvas_h - (r_count as i32 - 1) * gap_y).max(80) as f32;
+        let max_card_h_per_row = (avail_h_total / r_count as f32)
+            .min(canvas_h as f32 * if n == 1 { 0.72 } else if r_count == 1 { 0.62 } else { 0.48 });
+
+        let mut row_pic_heights = Vec::with_capacity(r_count);
+        let mut total_card_h = 0.0f32;
+        let mut min_area = f32::MAX;
+
+        for row in &rows_idx {
+            let cols = row.len().max(1);
+            let sum_aspect: f32 = row.iter().map(|&idx| aspects[idx]).sum::<f32>().max(0.5);
+            let avail_w = (canvas_w - (cols as i32 - 1) * gap_x - (cols as i32) * 2 * inset).max(60) as f32;
+            let h_by_w = avail_w / sum_aspect;
+            let h_by_h = (max_card_h_per_row - header_total as f32).max(48.0);
+            let pic_h = h_by_w.min(h_by_h).max(48.0);
+            row_pic_heights.push(pic_h);
+            total_card_h += pic_h + header_total as f32;
+            for &idx in row {
+                let area = (pic_h * aspects[idx]) * pic_h;
+                if area < min_area {
+                    min_area = area;
+                }
+            }
+        }
+
+        // If sum of row heights exceeds `canvas_h`, scale uniformly to fit inside the canvas.
+        if total_card_h > avail_h_total && total_card_h > 1.0 {
+            let k = avail_h_total / total_card_h;
+            min_area *= k * k;
+            for h in &mut row_pic_heights {
+                *h = (*h * k).max(40.0);
+            }
+        }
+
+        // Slight preference for visually spacious aspect balance over overly skinny single-row strips.
+        if min_area > best_score {
+            best_score = min_area;
+            best_rows = rows_idx;
+            best_row_h = row_pic_heights;
+        }
+    }
+
+    let r_count = best_rows.len().max(1);
+    let max_cols = best_rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let total_block_h: i32 = best_row_h
+        .iter()
+        .map(|&ph| ph.round() as i32 + header_total)
+        .sum::<i32>()
+        + (r_count as i32 - 1) * gap_y;
+
+    let mut cur_y = canvas_top + ((canvas_h - total_block_h).max(0)) / 2;
+    let mut custom_cards = vec![Rect::from_xywh(0, 0, 100, 100); n];
+
+    for (ri, row) in best_rows.iter().enumerate() {
+        let pic_h = best_row_h[ri];
+        let card_h = (pic_h.round() as i32 + header_total).min(canvas_h);
+        let widths: Vec<i32> = row
+            .iter()
+            .map(|&idx| ((pic_h * aspects[idx]).round() as i32 + 2 * inset).clamp(px(150.0, scale), canvas_w))
+            .collect();
+        let row_total_w: i32 = widths.iter().sum::<i32>() + (row.len().saturating_sub(1) as i32) * gap_x;
+        let mut cur_x = pad_x + ((canvas_w - row_total_w).max(0)) / 2;
+        for (&idx, &cw) in row.iter().zip(widths.iter()) {
+            custom_cards[idx] = Rect::from_xywh(cur_x, cur_y, cw, card_h);
+            cur_x += cw + gap_x;
+        }
+        cur_y += card_h + gap_y;
+    }
+
+    let sample = custom_cards[0];
+    let last_row = best_rows.last().map_or(1, Vec::len);
+    Layout {
+        window: work,
+        cols: max_cols,
+        rows: r_count,
+        visible: n,
+        factor: 1.0,
+        scale,
+        card_w: sample.width(),
+        card_h: sample.height(),
+        gap: gap_x,
+        pad: pad_x,
+        inset,
+        thumb_h: (sample.height() - header_total).max(40),
+        row_h,
+        last_row,
+        extra_x: 0,
+        custom_cards,
     }
 }
 
@@ -135,6 +335,9 @@ impl Layout {
 
     /// Card `i`'s rectangle in the panel's client coordinates (device px).
     pub fn card(&self, i: usize) -> Rect {
+        if let Some(&r) = self.custom_cards.get(i) {
+            return r;
+        }
         let (row, col) = (i / self.cols, i % self.cols);
         let in_row = if row + 1 == self.rows { self.last_row } else { self.cols };
         // a row that is not full is centred
@@ -148,7 +351,12 @@ impl Layout {
     pub fn picture(&self, i: usize) -> Rect {
         let c = self.card(i);
         let top = c.top + self.inset + self.row_h + px(6.0 * self.factor, self.scale);
-        Rect::from_xywh(c.left + self.inset, top, c.width() - 2 * self.inset, self.thumb_h)
+        let h = if self.custom_cards.is_empty() {
+            self.thumb_h
+        } else {
+            (c.bottom - self.inset - top).max(24)
+        };
+        Rect::from_xywh(c.left + self.inset, top, (c.width() - 2 * self.inset).max(24), h)
     }
 
     /// The row with the small icon, the title and the close button: at the card's top.
@@ -342,6 +550,34 @@ mod tests {
         assert_eq!((r.left + r.right) / 2, (b.left + b.right) / 2);
         // nothing known: the whole box
         assert_eq!(fit_picture((0, 0), b), b);
+    }
+
+    #[test]
+    fn mission_control_layout_fills_work_area_without_overlapping_cards() {
+        let rects = [
+            [0, 0, 1280, 1000],
+            [1280, 0, 1280, 720],
+            [200, 300, 900, 650],
+            [1100, 400, 800, 600],
+            [40, 50, 1920, 1080],
+        ];
+        let l = plan_mission_control(&rects, QHD, 1.0, MISSION_TOP_BAR_H);
+        assert_eq!(l.window, QHD);
+        assert_eq!(l.visible, rects.len());
+        let top_bar_px = MISSION_TOP_BAR_H.round() as i32;
+        let client = Rect::new(0, 0, QHD.width(), QHD.height());
+        for i in 0..l.visible {
+            let c = l.card(i);
+            assert!(client.covers(&c), "card {i} out of bounds: {c:?}");
+            assert!(c.top >= top_bar_px, "card {i} intruded into top Spaces bar: {c:?}");
+            assert!(c.width() > 300, "Mission Control cards should be large previews, got {c:?}");
+            assert!(c.covers(&l.picture(i)) && c.covers(&l.label(i)));
+            for j in i + 1..l.visible {
+                let b = l.card(j);
+                let apart = c.right <= b.left || b.right <= c.left || c.bottom <= b.top || b.bottom <= c.top;
+                assert!(apart, "Mission Control cards {i} and {j} overlap: {c:?} vs {b:?}");
+            }
+        }
     }
 
     #[test]

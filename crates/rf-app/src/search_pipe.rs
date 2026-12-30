@@ -217,10 +217,22 @@ pub const START_MSG: &str = "\u{1}no-window";
 /// does (`background::quit_all`, which stops the dock too).
 pub const QUIT_MSG: &str = "\u{1}quit";
 
+/// Tells the running main rustyfiles to toggle HyperSearch immediately without spawning a second
+/// `rustyfiles.exe` process.
+pub const QUICK_SEARCH_MSG: &str = "\u{1}quick-search";
+
 /// Tells the running main rustyfiles to quit. False when none answers (there is no main app).
 #[cfg(windows)]
 pub fn ask_quit() -> bool {
     rf_win::single_instance::send_to(&app_name(), QUIT_MSG)
+}
+
+/// Asks the running main rustyfiles to toggle HyperSearch directly over the search pipe (grants
+/// foreground rights first so the popup activates cleanly without spawning a helper process).
+#[cfg(windows)]
+pub fn ask_quick_search() -> bool {
+    rf_win::look::win::allow_any_foreground();
+    rf_win::single_instance::send_to(&app_name(), QUICK_SEARCH_MSG)
 }
 
 // ---------------------------------------------------------------- the main app's side

@@ -474,7 +474,13 @@ fn bookmark_files() -> Vec<PathBuf> {
 fn find_bookmark_files() -> Vec<PathBuf> {
     let Some(local) = dirs::data_local_dir() else { return Vec::new() };
     let mut out = Vec::new();
-    for browser in ["Google\\Chrome", "Microsoft\\Edge"] {
+    for browser in [
+        "Google\\Chrome",
+        "Microsoft\\Edge",
+        "BraveSoftware\\Brave-Browser",
+        "Vivaldi",
+        "Chromium",
+    ] {
         let root = local.join(browser).join("User Data");
         // the profiles the browser knows (Local State → profile.info_cache), else Default
         let profiles: Vec<String> = std::fs::read(root.join("Local State"))
@@ -898,6 +904,144 @@ pub(crate) fn score_with(name: &str, q: &str, initials: bool) -> Option<i32> {
     score_folded(&fold(name), q, initials)
 }
 
+/// Bounded Optimal String Alignment (Damerau-Levenshtein) distance between `a` and `b`.
+/// Returns `Some(dist)` if `dist <= max_dist`, else `None`. Pure & allocation-minimal.
+fn damerau_distance_at_most(a: &[char], b: &[char], max_dist: usize) -> Option<usize> {
+    let (m, n) = (a.len(), b.len());
+    if m.abs_diff(n) > max_dist {
+        return None;
+    }
+    if m == 0 {
+        return (n <= max_dist).then_some(n);
+    }
+    if n == 0 {
+        return (m <= max_dist).then_some(m);
+    }
+    let cols = n + 1;
+    let mut prev2 = vec![0usize; cols];
+    let mut prev1: Vec<usize> = (0..=n).collect();
+    let mut cur = vec![0usize; cols];
+    for i in 1..=m {
+        cur[0] = i;
+        let mut row_min = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev1[j] + 1).min(cur[j - 1] + 1).min(prev1[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev2[j - 2] + 1);
+            }
+            cur[j] = best;
+            if best < row_min {
+                row_min = best;
+            }
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev2, &mut prev1);
+        std::mem::swap(&mut prev1, &mut cur);
+    }
+    let d = prev1[n];
+    (d <= max_dist).then_some(d)
+}
+
+/// Ordered subsequence match for typo-tolerant / abbreviated queries (e.g. `flout` -> `Fallout4`, `falout.exe` -> `Fallout4.exe`).
+/// Returns a modest score below exact/prefix/substring hits.
+fn fuzzy_score_folded(n: &str, q: &str) -> Option<i32> {
+    let q_chars: Vec<char> = q.chars().collect();
+    if q_chars.len() < 4 || q_chars.len() > 48 {
+        return None;
+    }
+    let n_chars: Vec<char> = n.chars().collect();
+    if n_chars.is_empty() || n_chars.len() > 160 {
+        return None;
+    }
+    let short = (40 - n_chars.len() as i32).max(0);
+
+    // 1. Typo-tolerant edit distance against the full name or its filename stem / individual words.
+    let max_d = if q_chars.len() >= 7 { 2 } else { 1 };
+    if let Some(d) = damerau_distance_at_most(&n_chars, &q_chars, max_d) {
+        return Some(280 - (d as i32) * 55 + short / 2);
+    }
+    // Check filename stem + extension (e.g. `falout.exe` vs `fallout4.exe` or `falloutnv.exe`)
+    if let (Some((q_stem, q_ext)), Some((n_stem, n_ext))) = (q.rsplit_once('.'), n.rsplit_once('.'))
+        && !q_stem.is_empty()
+        && !q_ext.is_empty()
+        && n_ext == q_ext
+    {
+        let qs: Vec<char> = q_stem.chars().collect();
+        let ns: Vec<char> = n_stem.chars().collect();
+        if qs.len() >= 4 {
+            // Check edit distance against full stem or prefix of stem (so `falout.exe` matches `fallout4.exe` / `fallout3.exe`!).
+            let md = if qs.len() >= 6 { 2 } else { 1 };
+            if let Some(d) = damerau_distance_at_most(&ns, &qs, md) {
+                return Some(260 - (d as i32) * 45 + short / 2);
+            }
+            let pref_len = ns.len().min(qs.len() + 1);
+            if pref_len >= qs.len().saturating_sub(1)
+                && let Some(d) = damerau_distance_at_most(&ns[..pref_len], &qs, 1)
+            {
+                return Some(220 - (d as i32) * 40 + short / 2);
+            }
+        }
+    }
+    // Check individual words of `n` (so `chrme` finds `Google Chrome`, `falout` finds `Fallout 4`).
+    if !q.contains(char::is_whitespace) {
+        for word in n.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3) {
+            let wc: Vec<char> = word.chars().collect();
+            let md = if q_chars.len() >= 6 { 2 } else { 1 };
+            if let Some(d) = damerau_distance_at_most(&wc, &q_chars, md) {
+                return Some(230 - (d as i32) * 45 + short / 2);
+            }
+            // Prefix of word (e.g. `falout` vs `fallout4`)
+            if wc.len() > q_chars.len() && wc.len() <= q_chars.len() + 3 {
+                let take = (q_chars.len() + 1).min(wc.len());
+                if let Some(d) = damerau_distance_at_most(&wc[..take], &q_chars, 1) {
+                    return Some(195 - (d as i32) * 35 + short / 2);
+                }
+            }
+        }
+    }
+
+    // 2. Tight ordered subsequence match (e.g. `vscde` -> `vscode`, `flout` -> `fallout`).
+    // Require first char to match a word start and at least 75% of query chars to match densely.
+    let mut qi = 0usize;
+    let mut first_pos = None;
+    let mut last_pos = 0usize;
+    let mut consecutive = 0i32;
+    let mut prev_pos: Option<usize> = None;
+    for (i, &c) in n_chars.iter().enumerate() {
+        if c == q_chars[qi] {
+            if qi == 0 {
+                let at_start = i == 0 || !n_chars[i - 1].is_alphanumeric();
+                if !at_start {
+                    continue;
+                }
+                first_pos = Some(i);
+            }
+            if prev_pos.is_some_and(|p| p + 1 == i) {
+                consecutive += 1;
+            }
+            prev_pos = Some(i);
+            last_pos = i;
+            qi += 1;
+            if qi == q_chars.len() {
+                break;
+            }
+        }
+    }
+    if qi == q_chars.len()
+        && let Some(start) = first_pos
+    {
+        let span = last_pos - start + 1;
+        // Reject scattered accidental matches across long filenames.
+        if span <= q_chars.len() * 2 + 2 {
+            return Some(140 + consecutive * 8 - (span - q_chars.len()) as i32 * 4 + short / 3);
+        }
+    }
+    None
+}
+
 /// [`score_with`] for a name that is folded already (a list of many names folds them once and compares at every keystroke).
 pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
     if q.is_empty() {
@@ -949,18 +1093,56 @@ pub(crate) fn score_folded(n: &str, q: &str, initials: bool) -> Option<i32> {
             }
         }
     }
+    if initials {
+        return fuzzy_score_folded(n, q);
+    }
     None
 }
 
 /// [`score`] for a file's name: a query of several words that is nowhere in the name as it was typed also finds the names that hold
 /// every one of its words, in any order. "26h2 .iso" found nothing beside "Windows11 26H2.iso", as the space was looked for too.
-/// Such a name stays below every other match.
+/// Such a name stays below every other match. Also falls back to typo-tolerant fuzzy scoring for queries like `falout.exe`.
 pub(crate) fn file_score(name: &str, q: &str) -> Option<i32> {
-    score(name, q).or_else(|| {
-        let n = fold(name);
-        let mut words = q.split_whitespace();
-        (q.contains(char::is_whitespace) && words.all(|w| n.contains(w))).then(|| 100 + (40 - n.chars().count() as i32).max(0) / 2)
-    })
+    let n = fold(name);
+    score_folded(&n, q, false)
+        .or_else(|| {
+            let mut words = q.split_whitespace();
+            (q.contains(char::is_whitespace) && words.all(|w| n.contains(w))).then(|| 100 + (40 - n.chars().count() as i32).max(0) / 2)
+        })
+        .or_else(|| fuzzy_score_folded(&n, q))
+}
+
+/// Fallback broadened search pattern when an exact filename query misses (e.g. `falout.exe` ->
+/// `*fal*out*.exe` / `fal` prefix + ext) so typos still pull real candidate files from the index.
+pub(crate) fn fuzzy_file_fallback_queries(query: &str) -> Vec<String> {
+    let q = query.trim();
+    if q.is_empty() || q.contains(['*', '?']) || q.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some((stem, ext)) = q.rsplit_once('.')
+        && stem.chars().count() >= 4
+        && !ext.is_empty()
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        let chars: Vec<char> = stem.chars().collect();
+        let p3: String = chars[..3].iter().collect();
+        let s3: String = chars[chars.len() - 3..].iter().collect();
+        // e.g. `falout.exe` -> `*fal*out*.exe` AND `*fal*.exe` AND `out*.exe`
+        out.push(format!("*{p3}*{s3}*.{ext}"));
+        out.push(format!("*{p3}*.{ext}"));
+        if chars.len() >= 5 {
+            let p2: String = chars[..2].iter().collect();
+            out.push(format!("*{p2}*{s3}*.{ext}"));
+        }
+    } else if q.chars().count() >= 5 {
+        let chars: Vec<char> = q.chars().collect();
+        let p3: String = chars[..3].iter().collect();
+        let s3: String = chars[chars.len() - 3..].iter().collect();
+        out.push(format!("*{p3}*{s3}*"));
+        out.push(format!("{p3}*"));
+    }
+    out
 }
 
 /// What the file index is asked for: it looks for one text, so of several words it gets the longest and [`file_score`] picks from
@@ -1261,11 +1443,23 @@ fn search_with_extensions(
         }
     }
     let mut found = search(query, engine, with_bookmarks, index_on, show_recent);
-    if extensions_on && !query.trim().is_empty() {
-        let exts = cmdpal::browsable_items(query, aliases);
-        if !exts.is_empty() {
-            let at = found.items.iter().position(|i| i.section == Section::Web).unwrap_or(found.items.len());
-            found.items.splice(at..at, exts);
+    if !query.trim().is_empty() {
+        let smart = cmdpal::inline_smart_suggestions(query, exclude_hwnd);
+        if !smart.is_empty() {
+            // Insert inline open windows / system commands right after Calc / Best (or at top).
+            let at = found
+                .items
+                .iter()
+                .position(|i| !matches!(i.section, Section::Calc | Section::Best))
+                .unwrap_or(found.items.len());
+            found.items.splice(at..at, smart);
+        }
+        if extensions_on {
+            let exts = cmdpal::browsable_items(query, aliases);
+            if !exts.is_empty() {
+                let at = found.items.iter().position(|i| i.section == Section::Web).unwrap_or(found.items.len());
+                found.items.splice(at..at, exts);
+            }
         }
     }
     found
@@ -1370,11 +1564,15 @@ fn recycle_bin_item(q: &str, lift: &impl Fn(&Target) -> i32) -> Option<Item> {
 }
 
 /// How well an app matches the folded query: by its display name, or a little lower by the file name of its program or a short
-/// name it is known by (`run_names.rs`).
+/// name it is known by (`run_names.rs`). Also tolerates a typed `.exe` suffix (`falout.exe` -> `Fallout`).
 fn app_score(id: &str, name: &str, q: &str) -> Option<i32> {
-    let by_file = crate::run_names::app_file_stem(id).and_then(|stem| score(&stem, q));
-    let by_known = crate::run_names::known_names(id).iter().filter_map(|known| score(known, q)).max();
-    score_with(name, q, true).max(by_file.max(by_known).map(|s| s - FILE_NAME_MATCH))
+    let q_stem = q.strip_suffix(".exe").filter(|s| !s.is_empty());
+    let score_for = |probe: &str| {
+        let by_file = crate::run_names::app_file_stem(id).and_then(|stem| score_with(&stem, probe, true));
+        let by_known = crate::run_names::known_names(id).iter().filter_map(|known| score_with(known, probe, true)).max();
+        score_with(name, probe, true).max(by_file.max(by_known).map(|s| s - FILE_NAME_MATCH))
+    };
+    score_for(q).max(q_stem.and_then(score_for).map(|s| s - 30))
 }
 
 /// The sources that need no file index and answer at once: installed apps, bookmarks (when asked for) and the web search, in that
@@ -1414,13 +1612,13 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
     }
     // Windows' settings and tools, from Windows' own catalogue (read in the background the first time: no rows until it is there)
     items.extend(crate::settings_rows::find(&q, &lift));
-    // bookmarks
+    // bookmarks (Chrome, Edge, Brave, Vivaldi, Chromium)
     if with_bookmarks {
         let mut b: Vec<Item> = bookmarks()
             .iter()
             .filter_map(|bm| {
                 let host = bm.url.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").trim_start_matches("www.");
-                let s = score(&bm.name, &q).or_else(|| score(host, &q).map(|s| s - 100))?;
+                let s = score_with(&bm.name, &q, true).or_else(|| score_with(host, &q, true).map(|s| s - 100))?;
                 let t = Target::Url { url: bm.url.clone() };
                 Some(Item { score: s + lift(&t), title: bm.name.clone(), detail: host.to_string(), section: Section::Bookmarks, target: t })
             })
@@ -1493,9 +1691,11 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
             hits.push((s - depth * 4, p));
         }
     };
+    let mut ready_roots: Vec<PathBuf> = Vec::new();
+    let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
     for (root, state, _, _) in status {
         match state {
-            rf_win::indexer::State::Ready => {}
+            rf_win::indexer::State::Ready => ready_roots.push(root.clone()),
             rf_win::indexer::State::Building => {
                 index_building = true;
                 continue;
@@ -1505,10 +1705,45 @@ pub(crate) fn search_files(query: &str, index_on: bool) -> FilesFound {
         // the best names first, whatever their place in the index (a common fragment matches
         // tens of thousands of files)
         let rank = |name: &str| if glob { Some(500) } else { file_score(name, &q) };
-        let hidden = INCLUDE_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(found) = rf_win::indexer::search_ranked(index_query(query), &root, hidden, MAX_FILE_RESULT_LIMIT, &rank) {
             for (_, p) in found {
                 add(p, &mut hits);
+            }
+        }
+    }
+    // Typo-tolerant fallback: when exact/substring search found too few files (e.g. `falout.exe`),
+    // run broadened wildcard probes and filter strictly through `file_score` (Damerau-Levenshtein + subsequence).
+    if !glob && hits.len() < 3 {
+        let fallbacks = fuzzy_file_fallback_queries(query);
+        let rank = |name: &str| file_score(name, &q);
+        'outer: for pat in &fallbacks {
+            for root in &ready_roots {
+                if let Some(found) = rf_win::indexer::search_ranked(pat, root, hidden, limit * 2, &rank) {
+                    for (_, p) in found {
+                        add(p, &mut hits);
+                    }
+                }
+            }
+            if hits.len() >= limit {
+                break 'outer;
+            }
+        }
+        // If Voidtools Everything is running and our local index still has few hits (e.g. unindexed drive),
+        // supplement seamlessly from Everything too.
+        #[cfg(windows)]
+        if hits.len() < 3 {
+            for (p, _) in cmdpal::everything_fallback_paths(query, limit) {
+                add(p, &mut hits);
+            }
+            if hits.len() < 3 {
+                for pat in &fallbacks {
+                    for (p, _) in cmdpal::everything_fallback_paths(pat, limit) {
+                        add(p, &mut hits);
+                    }
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1760,6 +1995,16 @@ pub fn toggle(cx: &mut App) {
             .detach();
         } else if !test {
             rf_win::window::bring_to_front(hwnd);
+            // When launched via Dock/Win-key IPC while another app or main window was active,
+            // GPUI finishes showing the popup on the next tick — re-assert foreground once if needed
+            // so HyperSearch never loses focus immediately after appearing.
+            let handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                if handle.update(cx, |_, _, _| ()).is_ok() && !rf_win::window::is_foreground(hwnd) {
+                    rf_win::window::bring_to_front(hwnd);
+                }
+            })
+            .detach();
         }
         cx.new(|cx| QuickSearch::new(images, ready, max_h, glassy, bar, origin, window, cx))
     }) {
@@ -3086,6 +3331,25 @@ impl Render for QuickSearch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fuzzy_matching_recovers_typos_for_files_and_apps() {
+        use super::{file_score, fold, fuzzy_file_fallback_queries, score_with};
+        // Typo in `.exe` filename (`falout.exe` -> `Fallout4.exe` / `FalloutNV.exe` / `Fallout.exe`)
+        assert!(file_score("Fallout4.exe", &fold("falout.exe")).is_some());
+        assert!(file_score("Fallout.exe", &fold("falout.exe")).is_some());
+        assert!(file_score("FalloutLauncher.exe", &fold("falout")).is_some());
+        // Exact/prefix matches still outrank typo matches
+        let exact = file_score("Fallout4.exe", &fold("fallout4.exe")).unwrap();
+        let fuzzy = file_score("Fallout4.exe", &fold("falout.exe")).unwrap();
+        assert!(exact > fuzzy, "exact {exact} must beat fuzzy {fuzzy}");
+        // App names tolerate single-letter typos (`chrme` -> `Google Chrome`, `discrod` -> `Discord`)
+        assert!(score_with("Google Chrome", &fold("chrme"), true).is_some());
+        assert!(score_with("Discord", &fold("discrod"), true).is_some());
+        // Fallback index patterns for typoed `.exe` queries cover the stem + extension
+        let pats = fuzzy_file_fallback_queries("falout.exe");
+        assert!(pats.iter().any(|p| p.contains("fal") && p.ends_with(".exe")), "{pats:?}");
+    }
+
     #[cfg(windows)]
     #[test]
     fn ctrl_shift_enter_runs_only_programs_as_administrator() {

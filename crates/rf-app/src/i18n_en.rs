@@ -88,6 +88,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Everything arama takma adı", "Everything search alias"),
     ("Komut çalıştırma takma adı", "Shell / Run command alias"),
     ("Açık pencereler takma adı", "Window Walker alias"),
+    ("Açık pencere", "Open window"),
     ("Sistem komutları takma adı", "System commands alias"),
     ("İşlem sonlandırma takma adı", "Kill process alias"),
     ("Hesap ve dönüştürücü takma adı", "Calculator & converter alias"),
