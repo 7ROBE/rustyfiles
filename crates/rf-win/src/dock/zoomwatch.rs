@@ -25,7 +25,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -102,7 +101,7 @@ impl ZoomSet {
 }
 
 struct HookState {
-    tx: Sender<()>,
+    timer_id: usize,
     zoomed: ZoomSet,
     stats: Arc<Stats>,
 }
@@ -151,7 +150,10 @@ unsafe extern "system" fn on_event(
         };
         if pass {
             st.stats.passed.fetch_add(1, Ordering::Relaxed);
-            let _ = st.tx.send(());
+            // Coalesce bursts over 30 ms directly on this GetMessageW thread via thread timer (eliminates rf-zoomwatch-coalesce thread).
+            if st.timer_id == 0 {
+                st.timer_id = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, 30, None) };
+            }
         }
     });
 }
@@ -203,19 +205,18 @@ impl Shared {
 }
 
 impl ZoomWatch {
-    /// Starts the threads and returns at once (it does not wait for the hooks to be set).
+    /// Starts the watch thread and returns at once (it does not wait for the hooks to be set).
     pub fn start(on_change: impl Fn() + Send + 'static) -> anyhow::Result<ZoomWatch> {
         use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MOVESIZEEND, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+            DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MOVESIZEEND, GetMessageW, KillTimer, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_TIMER,
         };
         let stats = Arc::new(Stats::default());
         let shared = Arc::new(Shared::default());
-        let (tx, rx): (Sender<()>, Receiver<()>) = std::sync::mpsc::channel();
         let hook_stats = stats.clone();
         let hook_shared = shared.clone();
         std::thread::Builder::new().name("rf-zoomwatch".into()).spawn(move || {
-            STATE.with(|s| *s.borrow_mut() = Some(HookState { tx, zoomed: ZoomSet::default(), stats: hook_stats }));
+            STATE.with(|s| *s.borrow_mut() = Some(HookState { timer_id: 0, zoomed: ZoomSet::default(), stats: hook_stats.clone() }));
             let ranges = [
                 (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
                 (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
@@ -250,31 +251,34 @@ impl ZoomWatch {
             let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
+                        let fire = STATE.with(|s| {
+                            let mut b = s.borrow_mut();
+                            let Some(st) = b.as_mut() else { return false };
+                            if st.timer_id != 0 && msg.wParam.0 == st.timer_id {
+                                let _ = KillTimer(None, st.timer_id);
+                                st.timer_id = 0;
+                                return true;
+                            }
+                            false
+                        });
+                        if fire {
+                            hook_stats.told.fetch_add(1, Ordering::Relaxed);
+                            on_change();
+                        }
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().take() && st.timer_id != 0 {
+                        let _ = KillTimer(None, st.timer_id);
+                    }
+                });
                 for h in hooks {
                     let _ = UnhookWinEvent(h);
                 }
-            }
-            // (the sender goes with the state: the coalescing thread ends)
-            STATE.with(|s| *s.borrow_mut() = None);
-        })?;
-        let told = stats.clone();
-        std::thread::Builder::new().name("rf-zoomwatch-coalesce".into()).spawn(move || {
-            while rx.recv().is_ok() {
-                // a maximise comes with a burst (the window's own steps, the work area's)
-                let until = std::time::Instant::now() + Duration::from_millis(30);
-                loop {
-                    let left = until.saturating_duration_since(std::time::Instant::now());
-                    match rx.recv_timeout(left) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(_) => return,
-                    }
-                }
-                told.told.fetch_add(1, Ordering::Relaxed);
-                on_change();
             }
         })?;
         Ok(ZoomWatch { shared, stats })

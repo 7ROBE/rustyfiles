@@ -100,6 +100,7 @@ pub mod osver;
 pub mod vblank;
 pub mod pkgverbs;
 pub mod portable;
+pub mod power_gate;
 pub mod neighbours;
 pub mod openrules;
 pub mod openwith;

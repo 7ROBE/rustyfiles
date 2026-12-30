@@ -62,31 +62,133 @@ pub(crate) fn settle<T>(rx: &crossbeam_channel::Receiver<T>, quiet: std::time::D
     }
 }
 
-/// Runs a job once after a burst of pokes: `quiet` after the last poke, or `max` after the first one, whichever comes first. The
-/// thread ends when the `Coalescer` is dropped.
+/// Runs a job once after a burst of pokes: `quiet` after the last poke, or `max` after the first one, whichever comes first.
+///
+/// All desktop coalescers share a single lightweight `rf-desktop-coalesce` timer thread instead of spawning one OS thread per watcher.
 pub(crate) struct Coalescer {
-    tx: crossbeam_channel::Sender<()>,
+    id: u64,
+    handle: CoalesceHandle,
+}
+
+#[derive(Clone)]
+pub(crate) struct CoalesceHandle {
+    id: u64,
+}
+
+impl CoalesceHandle {
+    pub(crate) fn send(&self, _msg: ()) -> Result<(), ()> {
+        coalesce_poke(self.id);
+        Ok(())
+    }
+}
+
+struct CoalesceSlot {
+    quiet: std::time::Duration,
+    max: std::time::Duration,
+    first_poke: Option<std::time::Instant>,
+    due: Option<std::time::Instant>,
+    job: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+struct CoalesceHub {
+    next_id: u64,
+    slots: std::collections::HashMap<u64, CoalesceSlot>,
+}
+
+fn coalesce_hub() -> &'static (std::sync::Mutex<CoalesceHub>, std::sync::Condvar) {
+    static HUB: std::sync::OnceLock<(std::sync::Mutex<CoalesceHub>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    HUB.get_or_init(|| {
+        let pair = (
+            std::sync::Mutex::new(CoalesceHub { next_id: 1, slots: std::collections::HashMap::new() }),
+            std::sync::Condvar::new(),
+        );
+        let _ = std::thread::Builder::new().name("rf-desktop-coalesce".into()).spawn(|| {
+            let (lock, cv) = coalesce_hub();
+            loop {
+                let mut due_jobs: Vec<std::sync::Arc<dyn Fn() + Send + Sync>> = Vec::new();
+                {
+                    let mut hub = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let now = std::time::Instant::now();
+                        let mut next_wake: Option<std::time::Instant> = None;
+                        for slot in hub.slots.values_mut() {
+                            if let Some(d) = slot.due {
+                                if d <= now {
+                                    slot.due = None;
+                                    slot.first_poke = None;
+                                    due_jobs.push(slot.job.clone());
+                                } else {
+                                    next_wake = Some(next_wake.map_or(d, |cur| cur.min(d)));
+                                }
+                            }
+                        }
+                        if !due_jobs.is_empty() {
+                            break;
+                        }
+                        hub = match next_wake {
+                            Some(at) => {
+                                let wait = at.saturating_duration_since(now);
+                                cv.wait_timeout(hub, wait).unwrap_or_else(|e| e.into_inner()).0
+                            }
+                            None => cv.wait(hub).unwrap_or_else(|e| e.into_inner()),
+                        };
+                    }
+                }
+                for job in due_jobs {
+                    job();
+                }
+            }
+        });
+        pair
+    })
+}
+
+fn coalesce_poke(id: u64) {
+    let (lock, cv) = coalesce_hub();
+    let mut hub = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = hub.slots.get_mut(&id) {
+        let now = std::time::Instant::now();
+        let first = *slot.first_poke.get_or_insert(now);
+        let cap = first + slot.max;
+        let want = (now + slot.quiet).min(cap);
+        slot.due = Some(want);
+        cv.notify_one();
+    }
 }
 
 impl Coalescer {
-    pub(crate) fn start(quiet: std::time::Duration, max: std::time::Duration, job: impl Fn() + Send + 'static) -> Coalescer {
-        let (tx, rx) = crossbeam_channel::unbounded::<()>();
-        let _ = std::thread::Builder::new().name("rf-desktop-coalesce".into()).spawn(move || {
-            while rx.recv().is_ok() {
-                if !settle(&rx, quiet, max) {
-                    return;
-                }
-                job();
-            }
-        });
-        Coalescer { tx }
+    pub(crate) fn start(quiet: std::time::Duration, max: std::time::Duration, job: impl Fn() + Send + Sync + 'static) -> Coalescer {
+        let (lock, _) = coalesce_hub();
+        let mut hub = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let id = hub.next_id;
+        hub.next_id = hub.next_id.wrapping_add(1).max(1);
+        hub.slots.insert(
+            id,
+            CoalesceSlot {
+                quiet,
+                max,
+                first_poke: None,
+                due: None,
+                job: std::sync::Arc::new(job),
+            },
+        );
+        Coalescer { id, handle: CoalesceHandle { id } }
     }
     pub(crate) fn poke(&self) {
-        let _ = self.tx.send(());
+        coalesce_poke(self.id);
     }
-    /// A sender other threads may poke with.
-    pub(crate) fn sender(&self) -> crossbeam_channel::Sender<()> {
-        self.tx.clone()
+    /// A handle other threads may poke with.
+    pub(crate) fn sender(&self) -> CoalesceHandle {
+        self.handle.clone()
+    }
+}
+
+impl Drop for Coalescer {
+    fn drop(&mut self) {
+        let (lock, cv) = coalesce_hub();
+        let mut hub = lock.lock().unwrap_or_else(|e| e.into_inner());
+        hub.slots.remove(&self.id);
+        cv.notify_one();
     }
 }
 

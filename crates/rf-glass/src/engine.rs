@@ -1118,6 +1118,8 @@ struct Engine {
     reveal: Option<AffinityReveal>,
     /// Safety deadline while capture exclusion is paused for an in-flight snip (`None` when idle).
     reveal_until: Option<Instant>,
+    /// Display powered off, session locked, or system suspended (0% CPU sleep gate).
+    sleeping: bool,
 }
 
 /// The multithreaded WinRT apartment of the engine thread: entered before any WinRT object is touched, left when the thread ends (also
@@ -1196,6 +1198,23 @@ impl Engine {
             input_desktop_waiting: false,
             reveal: None,
             reveal_until: None,
+            sleeping: false,
+        }
+    }
+
+    /// Drops active monitor captures and idle blur pyramids when entering display-off / session-lock
+    /// or Game Mode pause so background CPU and GPU capture overhead fall to zero.
+    fn enter_sleep_gate(&mut self) {
+        if !self.mons.is_empty() || !self.parked.since.is_empty() {
+            self.mons.clear();
+            self.parked = Parking::default();
+        }
+        for w in self.wins.values_mut() {
+            w.region = None;
+            w.stale = true;
+        }
+        if let Some(gfx) = &self.gfx {
+            unsafe { gfx.trim() };
         }
     }
 
@@ -1296,6 +1315,36 @@ impl Engine {
             Cmd::ScanNow => self.scan_now = true,
             Cmd::RevealStart => self.begin_reveal(),
             Cmd::RevealEnd => self.end_reveal(),
+            Cmd::DisplaySleep(on) => {
+                if self.sleeping != on {
+                    self.sleeping = on;
+                    if on {
+                        log::info!("glass: entering zero-CPU sleep gate (display off / locked)");
+                        self.enter_sleep_gate();
+                    } else {
+                        log::info!("glass: waking from sleep gate");
+                        self.cover_due = true;
+                        for w in self.wins.values_mut() {
+                            w.restale();
+                        }
+                    }
+                }
+            }
+            Cmd::PauseChanged => {
+                if super::is_paused() {
+                    log::info!("glass: paused (game / focus mode)");
+                    self.enter_sleep_gate();
+                } else {
+                    log::info!("glass: resumed from pause");
+                    self.cover_due = true;
+                    for w in self.wins.values_mut() {
+                        w.restale();
+                    }
+                }
+            }
+            Cmd::MaxFpsChanged => {
+                self.sync_pace();
+            }
         }
     }
 
@@ -1521,6 +1570,16 @@ impl Engine {
         }
         if self.wins.is_empty() {
             return true;
+        }
+        if self.sleeping || super::is_paused() {
+            self.enter_sleep_gate();
+            return match self.rx.recv() {
+                Ok(c) => {
+                    self.command(c);
+                    true
+                }
+                Err(_) => false,
+            };
         }
         if let Some(deadline) = self.reveal_until {
             let now = Instant::now();

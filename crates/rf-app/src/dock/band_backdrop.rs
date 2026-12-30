@@ -357,6 +357,9 @@ fn start_running(cx: &mut App) {
     let slow = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(WATCH_EVERY).await;
+            if rf_win::power_gate::is_sleeping() {
+                continue;
+            }
             cx.update(refresh);
         }
     });

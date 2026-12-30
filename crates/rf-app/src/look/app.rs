@@ -338,6 +338,18 @@ pub fn main() {
                     if !cx.update(LookManager::is_visible) {
                         rf_win::memory::trim_working_set();
                     }
+                    // When on-demand mode is enabled and DirectLook does not serve Explorer/Desktop globally,
+                    // exit cleanly after 90 s idle so zero RAM/threads remain resident between previews.
+                    cx.background_executor().timer(std::time::Duration::from_secs(70)).await;
+                    let should_exit = cx.update(|cx| {
+                        !LookManager::is_visible(cx)
+                            && !cx.global::<LookSettings>().stays_alone()
+                            && crate::settings::Settings::load_raw().shell_directlook_on_demand
+                    });
+                    if should_exit {
+                        log::info!("look: idle 90 s in on-demand mode; exiting cleanly");
+                        cx.update(|cx| handle(Msg::Quit, cx));
+                    }
                 })
                 .detach();
             }

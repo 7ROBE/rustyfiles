@@ -2621,8 +2621,11 @@ pub fn main() {
                 addons::sync_start_entries();
             });
         }
-        // DirectLook ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
-        if cx.global::<settings::Settings>().directlook_enabled && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview && !elevated_one_shot && !m8_standalone {
+        // DirectLook ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil; isteğe bağlı anlık başlatma açıkken atlanır)
+        let s_look = cx.global::<settings::Settings>();
+        let prewarm_look = s_look.directlook_enabled
+            && (!s_look.shell_directlook_on_demand || look::config::LookSettings::load().stays_alone());
+        if prewarm_look && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview && !elevated_one_shot && !m8_standalone {
             look::ipc::send(look::ipc::Msg::Wake, true);
         }
         // "Safely remove" / eject: let go of a drive when Windows asks (see rf_win::removal)

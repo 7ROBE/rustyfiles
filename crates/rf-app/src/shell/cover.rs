@@ -1042,6 +1042,22 @@ fn remove(key: &str, cx: &mut App) {
     let _ = w.handle.update(cx, |_, window, _| window.remove_window());
 }
 
+/// Releases transient crossfade buffers on Desktop Cover views that are fully occluded by maximized or
+/// full-screen windows. Called from the Dock's unified 60 s maintenance loop (zero extra threads).
+pub fn trim_occluded(cx: &mut App) -> usize {
+    let views: Vec<Entity<DesktopView>> = cx
+        .try_global::<CoverHost>()
+        .map(|h| h.windows.iter().map(|w| w.view.clone()).collect())
+        .unwrap_or_default();
+    let mut trimmed = 0usize;
+    for view in views {
+        if view.update(cx, |v, cx| v.trim_if_occluded(cx)) {
+            trimmed += 1;
+        }
+    }
+    trimmed
+}
+
 /// Switches cover mode off: the windows close, the watches stop. Explorer's desktop was under them all the time; the one thing of it
 /// that may have changed, its icons hidden under a see-through desktop (issue 2782), is given back. Safe to call when it is not on,
 /// and twice.

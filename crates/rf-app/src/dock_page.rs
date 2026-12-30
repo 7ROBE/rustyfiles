@@ -1066,8 +1066,28 @@ fn shell_perf_rows() -> Vec<Entry> {
             dock,
             L::Cpu,
             t!("Gereksiz Windows kabuk süreçlerini hafiflet"),
-            Some(t!("SearchHost, StartMenuExperienceHost ve WebView2 süreçlerinin RAM kullanımını azaltır; Başlat ve Arama bizdeyken isteğe bağlı olarak güvenli biçimde askıya alır.")),
+            Some(t!("SearchHost, StartMenuExperienceHost ve WebView2 süreçlerinin RAM kullanımını azaltır; ShellHost için EcoQoS uygular ve Başlat/Arama bizdeyken isteğe bağlı olarak güvenli biçimde askıya alır.")),
             Control::Pick(shell_bloat_trim_of, set_shell_bloat_trim, shell_bloat_choices),
+        ),
+        e(
+            "shell-glass-capture-fps",
+            "shell_glass_capture_fps",
+            ShellPerf,
+            dock,
+            L::Monitor,
+            t!("HyperGlass arka plan yakalama hızı"),
+            Some(t!("Yüksek yenileme hızlı ekranlarda bulanık arka plan yakalamasını 60 FPS veya 30 FPS ile sınırlar; pencere ve mercek animasyonları yerel ekran hızında kalır.")),
+            Control::Pick(glass_capture_fps_of, set_glass_capture_fps, glass_capture_fps_choices),
+        ),
+        e(
+            "shell-directlook-on-demand",
+            "shell_directlook_on_demand",
+            ShellPerf,
+            dock,
+            L::Eye,
+            t!("DirectLook'u yalnızca gerektiğinde başlat"),
+            Some(t!("DirectLook'u arka planda sürekli açık tutmak yerine ilk Boşluk önizlemesinde başlatır ve kapatıldıktan 90 saniye sonra bellekten çıkarır.")),
+            Control::Switch(|s| s.shell_directlook_on_demand, |s, v| s.shell_directlook_on_demand = v),
         ),
     ]
 }
@@ -3044,6 +3064,30 @@ fn shell_bloat_choices() -> Vec<(u8, String)> {
     ]
 }
 
+fn glass_capture_fps_of(s: &Settings) -> u8 {
+    match s.shell_glass_capture_fps {
+        crate::settings::GlassFpsPref::Balanced60 => 0,
+        crate::settings::GlassFpsPref::Eco30 => 1,
+        crate::settings::GlassFpsPref::Native => 2,
+    }
+}
+
+fn set_glass_capture_fps(s: &mut Settings, v: u8) {
+    s.shell_glass_capture_fps = match v {
+        1 => crate::settings::GlassFpsPref::Eco30,
+        2 => crate::settings::GlassFpsPref::Native,
+        _ => crate::settings::GlassFpsPref::Balanced60,
+    };
+}
+
+fn glass_capture_fps_choices() -> Vec<(u8, String)> {
+    vec![
+        (0, t!("60 FPS (Dengeli)").into()),
+        (1, t!("30 FPS (Ekonomi)").into()),
+        (2, t!("Yerel ekran hızı").into()),
+    ]
+}
+
 /// Converts RustyFiles' Settings into the `rf-win` shell-bloat policy, gating SearchHost / StartMenu
 /// strictly on whether RustyFiles currently owns those roles.
 pub(crate) fn bloat_policy_of(s: &Settings) -> rf_win::shell_bloat::BloatPolicy {
@@ -3299,6 +3343,7 @@ fn shell_health_card(p: &Palette, s: &Settings) -> AnyElement {
         t!("Arka planda taranıyor…").to_string()
     };
     let suspended_count = bloat.map_or(0, |b| b.suspended_count);
+    let throttled_count = bloat.map_or(0, |b| b.throttled_count);
 
     div()
         .id("shell-health-memory-card")
@@ -3420,6 +3465,19 @@ fn shell_health_card(p: &Palette, s: &Settings) -> AnyElement {
                                             .text_color(gpui::white())
                                             .child(format!("{} ({suspended_count})", t!("Askıda"))),
                                     )
+                                })
+                                .when(throttled_count > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.))
+                                            .bg(rgb(0x22C55E))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(gpui::white())
+                                            .child(format!("EcoQoS ({throttled_count})")),
+                                    )
                                 }),
                         )
                         .child(div().text_xs().text_color(p.text_secondary).child(bloat_line)),
@@ -3460,7 +3518,7 @@ fn shell_health_card(p: &Palette, s: &Settings) -> AnyElement {
                                     .detach();
                                 }),
                         )
-                        .when(suspended_count > 0, |d| {
+                        .when(suspended_count > 0 || throttled_count > 0, |d| {
                             d.child(
                                 div()
                                     .id("shell-bloat-resume-all-btn")
@@ -4084,7 +4142,7 @@ mod tests {
         assert_eq!(ids(Section::Tiling), ["shell_tiling_enabled", "shell_tiling_default_mode", "shell_tiling_gap", "shell_tiling_active_border", "shell_tiling_shift_drag", "shell_replace_windows_snap_layouts", "shell_snap_assist", "shell_tiling_vim_keys", "dock_tiling_pill", "shell_tiling_exclude", "shell_invisible_borders", "shell_invisible_borders_exclude"]);
         assert_eq!(ids(Section::Animations), ["shell_win_anim_enabled", "shell_win_anim_minimize", "shell_win_anim_open_close", "shell_win_anim_workspace", "shell_win_anim_speed", "shell_win_anim_hide_to_tray", "shell_win_anim_pause_fullscreen"]);
         assert_eq!(ids(Section::SystemHubs), ["shell_own_sys_settings", "shell_own_sys_admin", "shell_cpl_mode", "shell_own_power_dialog", "shell_own_open_with", "shell_own_drive_dialogs", "shell_own_winver"]);
-        assert_eq!(ids(Section::ShellPerf), ["shell_idle_memory_trim", "shell_reclaim_idle_panels", "shell_bloat_trim"]);
+        assert_eq!(ids(Section::ShellPerf), ["shell_idle_memory_trim", "shell_reclaim_idle_panels", "shell_bloat_trim", "shell_glass_capture_fps", "shell_directlook_on_demand"]);
         assert_eq!(ids(Section::Keys), ["dock_leave_win_shift_s", "dock_leave_win_v"]);
         assert_eq!(ids(Section::HyperTask), ["dock_hypertask"]);
         assert_eq!(ids(Section::Tray), ["shell_tray_host", "dock_tray_all_icons", "dock_tray_compact", "dock_tray_two_rows", "dock_tray_chevron_left", "dock_own_control_centre", "dock_monitor_brightness", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_cc_windows_button", "shell_volume_keys", "dock_hide_volume_popup", "dock_own_calendar", "dock_calendar_weeks", "dock_calendar_url", "dock_own_notifications", "dock_own_cast", "dock_own_project", "dock_clock_seconds", "dock_clock_hide_date", "dock_battery_level", "dock_battery_block", "dock_network_speed", "dock_show_desktop", "dock_language_hint", "dock_prayer_place", "dock_prayer_city", "dock_prayer_method", "dock_prayer_asr_hanafi", "dock_prayer_hijri_offset", "dock_prayer_12h", "dock_prayer_alerts"]);

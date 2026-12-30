@@ -34,8 +34,10 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_QUOTA, SetProcessWorkingSetSize,
+    GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    ProcessPowerThrottling, SetProcessInformation, SetProcessWorkingSetSize,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows::core::{PCSTR, w};
@@ -107,6 +109,7 @@ pub struct BloatSnapshot {
     pub total_bytes: u64,
     pub process_count: u32,
     pub suspended_count: u32,
+    pub throttled_count: u32,
 }
 
 impl BloatSnapshot {
@@ -121,6 +124,7 @@ impl BloatSnapshot {
 pub struct BloatActionReport {
     pub trimmed_processes: u32,
     pub suspended_processes: u32,
+    pub throttled_processes: u32,
     pub resumed_processes: u32,
     pub bytes_before: u64,
     pub bytes_after: u64,
@@ -134,9 +138,14 @@ struct SuspendedRecord {
 }
 
 static SUSPENDED: OnceLock<Mutex<HashMap<u32, SuspendedRecord>>> = OnceLock::new();
+static ECOQOS: OnceLock<Mutex<HashMap<u32, SuspendedRecord>>> = OnceLock::new();
 
 fn suspended_map() -> &'static Mutex<HashMap<u32, SuspendedRecord>> {
-    SUSPENDED.get_or_init(|| Mutex::new(load_records_from_disk()))
+    SUSPENDED.get_or_init(|| Mutex::new(load_records_from_disk_at(state_file_path())))
+}
+
+fn ecoqos_map() -> &'static Mutex<HashMap<u32, SuspendedRecord>> {
+    ECOQOS.get_or_init(|| Mutex::new(load_records_from_disk_at(ecoqos_file_path())))
 }
 
 fn state_file_path() -> Option<PathBuf> {
@@ -146,6 +155,15 @@ fn state_file_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(|base| PathBuf::from(base).join("rustyfiles").join("shell-bloat-suspended.txt"))
+}
+
+fn ecoqos_file_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("shell-bloat-ecoqos.txt"));
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("rustyfiles").join("shell-bloat-ecoqos.txt"))
 }
 
 fn parse_records(text: &str) -> HashMap<u32, SuspendedRecord> {
@@ -172,14 +190,14 @@ fn format_records(map: &HashMap<u32, SuspendedRecord>) -> String {
     out
 }
 
-fn load_records_from_disk() -> HashMap<u32, SuspendedRecord> {
-    let Some(path) = state_file_path() else { return HashMap::new() };
+fn load_records_from_disk_at(path: Option<PathBuf>) -> HashMap<u32, SuspendedRecord> {
+    let Some(path) = path else { return HashMap::new() };
     let Ok(text) = std::fs::read_to_string(&path) else { return HashMap::new() };
     parse_records(&text)
 }
 
-fn save_records_to_disk(map: &HashMap<u32, SuspendedRecord>) {
-    let Some(path) = state_file_path() else { return };
+fn save_records_to_disk_at(path: Option<PathBuf>, map: &HashMap<u32, SuspendedRecord>) {
+    let Some(path) = path else { return };
     if map.is_empty() {
         let _ = std::fs::remove_file(&path);
         return;
@@ -194,6 +212,14 @@ fn save_records_to_disk(map: &HashMap<u32, SuspendedRecord>) {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+fn load_records_from_disk() -> HashMap<u32, SuspendedRecord> {
+    load_records_from_disk_at(state_file_path())
+}
+
+fn save_records_to_disk(map: &HashMap<u32, SuspendedRecord>) {
+    save_records_to_disk_at(state_file_path(), map);
 }
 
 /// Pure classifier over a `(pid, parent_pid, exe_name)` snapshot.
@@ -282,6 +308,67 @@ pub fn should_suspend(cat: BloatCategory, policy: BloatPolicy, is_foreground: bo
         BloatCategory::Widgets => true,
         BloatCategory::ShellHost | BloatCategory::TextInput => false,
     }
+}
+
+/// Whether `cat` should be placed in Windows Efficiency Mode (`EcoQoS`) under `policy`. Pure.
+///
+/// Applies strictly to `ShellHost.exe` (never `TextInputHost.exe` so IME/typing latency stays zero):
+/// Windows keeps `ShellHost.exe` responsive for synchronous UWP/Share callers while confining its
+/// idle `SystemComposerControl` background chatter to efficiency cores & low power states.
+pub fn should_ecoqos(cat: BloatCategory, policy: BloatPolicy, is_foreground: bool) -> bool {
+    if policy.mode == BloatMode::Off || is_foreground {
+        return false;
+    }
+    matches!(cat, BloatCategory::ShellHost)
+}
+
+fn set_process_ecoqos(h: HANDLE, enable: bool) -> bool {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enable { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    };
+    unsafe {
+        SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+fn verified_live_ecoqos() -> HashMap<u32, SuspendedRecord> {
+    let mut merged = load_records_from_disk_at(ecoqos_file_path());
+    {
+        let local = ecoqos_map().lock();
+        for (pid, rec) in local.iter() {
+            merged.entry(*pid).or_insert(*rec);
+        }
+    }
+    merged.retain(|&pid, rec| {
+        let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            return false;
+        };
+        let alive = process_creation_time(h).is_some_and(|t| t == rec.created);
+        let _ = unsafe { CloseHandle(h) };
+        alive
+    });
+    merged
+}
+
+fn restore_ecoqos_record(rec: SuspendedRecord) -> bool {
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, rec.pid) }) else {
+        return false;
+    };
+    let ok = if process_creation_time(h).is_some_and(|t| t == rec.created) {
+        set_process_ecoqos(h, false)
+    } else {
+        false
+    };
+    let _ = unsafe { CloseHandle(h) };
+    ok
 }
 
 type NtProcessFn = unsafe extern "system" fn(HANDLE) -> i32;
@@ -415,6 +502,7 @@ pub fn scan_shell_bloat() -> BloatSnapshot {
         }
     }
     snap.suspended_count = verified_live_records().len() as u32;
+    snap.throttled_count = verified_live_ecoqos().len() as u32;
     snap
 }
 
@@ -431,8 +519,8 @@ fn resume_record(rec: SuspendedRecord) -> bool {
     ok
 }
 
-/// Resumes every Windows shell host previously suspended by RustyFiles (including records
-/// persisted by `--shell` or recovered after a crash). Safe to call repeatedly.
+/// Resumes every Windows shell host previously suspended by RustyFiles AND restores normal QoS on
+/// any `ShellHost.exe` instances placed into Efficiency Mode (`EcoQoS`). Safe to call repeatedly.
 pub fn resume_all_suspended() -> u32 {
     let live = verified_live_records();
     let mut resumed = 0u32;
@@ -446,8 +534,20 @@ pub fn resume_all_suspended() -> u32 {
         guard.clear();
         save_records_to_disk(&guard);
     }
-    if resumed > 0 {
-        log::info!("shell_bloat: resumed {resumed} suspended Windows shell host(s)");
+    let live_eco = verified_live_ecoqos();
+    let mut restored_eco = 0u32;
+    for rec in live_eco.values() {
+        if restore_ecoqos_record(*rec) {
+            restored_eco = restored_eco.saturating_add(1);
+        }
+    }
+    {
+        let mut guard = ecoqos_map().lock();
+        guard.clear();
+        save_records_to_disk_at(ecoqos_file_path(), &guard);
+    }
+    if resumed > 0 || restored_eco > 0 {
+        log::info!("shell_bloat: resumed {resumed} suspended host(s) and restored EcoQoS on {restored_eco} host(s)");
     }
     resumed
 }
@@ -465,6 +565,7 @@ pub fn apply_bloat_trim(policy: BloatPolicy) -> BloatActionReport {
         return BloatActionReport {
             trimmed_processes: 0,
             suspended_processes: 0,
+            throttled_processes: 0,
             resumed_processes: resumed,
             bytes_before: before,
             bytes_after: scan_shell_bloat().total_bytes,
@@ -497,12 +598,38 @@ pub fn apply_bloat_trim(policy: BloatPolicy) -> BloatActionReport {
         dirty = true;
     }
 
+    // Sync tracked EcoQoS records and restore any host that became foreground or exited.
+    let mut tracked_eco = verified_live_ecoqos();
+    let mut eco_dirty = false;
+    let to_restore_eco: Vec<SuspendedRecord> = tracked_eco
+        .values()
+        .copied()
+        .filter(|rec| !live_pids.contains(&rec.pid) || !should_ecoqos(rec.cat, policy, rec.pid == fg_pid))
+        .collect();
+    for rec in to_restore_eco {
+        let _ = restore_ecoqos_record(rec);
+        tracked_eco.remove(&rec.pid);
+        eco_dirty = true;
+    }
+
     for (pid, cat) in targets {
         let is_fg = pid == fg_pid;
         if should_trim(cat, policy) {
             if let Ok(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid) } {
                 if unsafe { SetProcessWorkingSetSize(h, usize::MAX, usize::MAX) }.is_ok() {
                     report.trimmed_processes = report.trimmed_processes.saturating_add(1);
+                }
+                let _ = unsafe { CloseHandle(h) };
+            }
+        }
+        if should_ecoqos(cat, policy, is_fg) && !tracked_eco.contains_key(&pid) {
+            if let Ok(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid) } {
+                if let Some(created) = process_creation_time(h) {
+                    if set_process_ecoqos(h, true) {
+                        tracked_eco.insert(pid, SuspendedRecord { pid, created, cat });
+                        report.throttled_processes = report.throttled_processes.saturating_add(1);
+                        eco_dirty = true;
+                    }
                 }
                 let _ = unsafe { CloseHandle(h) };
             }
@@ -528,13 +655,25 @@ pub fn apply_bloat_trim(policy: BloatPolicy) -> BloatActionReport {
             save_records_to_disk(&guard);
         }
     }
+    {
+        let mut guard = ecoqos_map().lock();
+        if eco_dirty || *guard != tracked_eco {
+            *guard = tracked_eco;
+            save_records_to_disk_at(ecoqos_file_path(), &guard);
+        }
+    }
 
     report.bytes_after = scan_shell_bloat().total_bytes;
-    if report.trimmed_processes > 0 || report.suspended_processes > 0 || report.resumed_processes > 0 {
+    if report.trimmed_processes > 0
+        || report.suspended_processes > 0
+        || report.throttled_processes > 0
+        || report.resumed_processes > 0
+    {
         log::info!(
-            "shell_bloat: trimmed={}, suspended={}, resumed={} ({} -> {})",
+            "shell_bloat: trimmed={}, suspended={}, ecoqos={}, resumed={} ({} -> {})",
             report.trimmed_processes,
             report.suspended_processes,
+            report.throttled_processes,
             report.resumed_processes,
             crate::memory::format_mb(report.bytes_before),
             crate::memory::format_mb(report.bytes_after),
@@ -567,6 +706,7 @@ pub fn trim_once(owns_start: bool, owns_search: bool) -> BloatActionReport {
     BloatActionReport {
         trimmed_processes: trimmed,
         suspended_processes: 0,
+        throttled_processes: 0,
         resumed_processes: 0,
         bytes_before: before,
         bytes_after: scan_shell_bloat().total_bytes,
@@ -650,6 +790,14 @@ mod tests {
         let off = BloatPolicy { mode: BloatMode::Off, owns_start: true, owns_search: true };
         assert!(!should_trim(BloatCategory::SearchHost, off));
         assert!(!should_suspend(BloatCategory::SearchHost, off, false));
+        assert!(!should_ecoqos(BloatCategory::ShellHost, off, false));
+
+        // EcoQoS applies strictly to non-foreground ShellHost (never TextInputHost).
+        assert!(should_ecoqos(BloatCategory::ShellHost, trim_only, false));
+        assert!(should_ecoqos(BloatCategory::ShellHost, full, false));
+        assert!(!should_ecoqos(BloatCategory::ShellHost, full, true));
+        assert!(!should_ecoqos(BloatCategory::TextInput, full, false));
+        assert!(!should_ecoqos(BloatCategory::SearchHost, full, false));
     }
 
     #[test]

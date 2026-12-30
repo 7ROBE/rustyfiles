@@ -508,8 +508,13 @@ pub struct ZWatch {
     thread: u32,
 }
 
+struct ZWatchState {
+    deadline: Option<std::time::Instant>,
+    timer_id: usize,
+}
+
 thread_local! {
-    static EVENTS: std::cell::RefCell<Option<std::sync::mpsc::Sender<Duration>>> = const { std::cell::RefCell::new(None) };
+    static EVENTS: std::cell::RefCell<Option<ZWatchState>> = const { std::cell::RefCell::new(None) };
 }
 
 /// How soon after an event of the watch the order is looked at; `None`: the event says nothing about it.
@@ -535,8 +540,16 @@ unsafe extern "system" fn on_event(_: windows::Win32::UI::Accessibility::HWINEVE
     let of_desktop_window = hwnd == unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
     let Some(wait) = urgency(event, of_desktop_window, id_object, id_child, RAISED.load(Ordering::Relaxed)) else { return };
     EVENTS.with(|e| {
-        if let Some(tx) = e.borrow().as_ref() {
-            let _ = tx.send(wait);
+        if let Some(st) = e.borrow_mut().as_mut() {
+            let now = std::time::Instant::now();
+            let want = now + wait;
+            let earlier = st.deadline.is_none_or(|d| want < d);
+            if earlier {
+                st.deadline = Some(want);
+                let ms = (wait.as_millis() as u32).max(10);
+                // Coalesce directly on this GetMessageW thread via thread timer (eliminates rf-cover-zwatch-coalesce thread).
+                st.timer_id = unsafe { windows::Win32::UI::WindowsAndMessaging::SetTimer(None, st.timer_id, ms, None) };
+            }
         }
     });
 }
@@ -545,12 +558,11 @@ impl ZWatch {
     pub fn start(on_event_cb: impl Fn() + Send + 'static) -> anyhow::Result<ZWatch> {
         use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+            DispatchMessageW, EVENT_OBJECT_REORDER, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, KillTimer, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_TIMER,
         };
-        let (tx, rx) = std::sync::mpsc::channel::<Duration>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<u32>();
         std::thread::Builder::new().name("rf-cover-zwatch".into()).spawn(move || {
-            EVENTS.with(|e| *e.borrow_mut() = Some(tx));
+            EVENTS.with(|e| *e.borrow_mut() = Some(ZWatchState { deadline: None, timer_id: 0 }));
             let ranges = [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER)];
             // (our own process's events are of no interest: our windows never move the shell's desktop)
             let hooks: Vec<_> = ranges
@@ -561,31 +573,37 @@ impl ZWatch {
             let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
+                        let fire = EVENTS.with(|e| {
+                            let mut b = e.borrow_mut();
+                            let Some(st) = b.as_mut() else { return false };
+                            if st.timer_id != 0 && msg.wParam.0 == st.timer_id {
+                                let _ = KillTimer(None, st.timer_id);
+                                st.timer_id = 0;
+                                st.deadline = None;
+                                return true;
+                            }
+                            false
+                        });
+                        if fire {
+                            on_event_cb();
+                        }
+                        continue;
+                    }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                EVENTS.with(|e| {
+                    if let Some(st) = e.borrow_mut().take() && st.timer_id != 0 {
+                        let _ = KillTimer(None, st.timer_id);
+                    }
+                });
                 for h in hooks {
                     let _ = UnhookWinEvent(h);
                 }
             }
-            EVENTS.with(|e| *e.borrow_mut() = None);
         })?;
         let thread = ready_rx.recv_timeout(Duration::from_secs(5))?;
-        std::thread::Builder::new().name("rf-cover-zwatch-coalesce".into()).spawn(move || {
-            // a foreground change comes with a burst (the old window deactivates, the new one activates, windows restore one by one)
-            while let Ok(wait) = rx.recv() {
-                let mut until = std::time::Instant::now() + wait;
-                loop {
-                    let left = until.saturating_duration_since(std::time::Instant::now());
-                    match rx.recv_timeout(left) {
-                        Ok(wait) => until = until.min(std::time::Instant::now() + wait),
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(_) => return,
-                    }
-                }
-                on_event_cb();
-            }
-        })?;
         Ok(ZWatch { thread })
     }
 }

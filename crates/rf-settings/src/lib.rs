@@ -3244,6 +3244,11 @@ pub struct Settings {
     pub shell_reclaim_idle_panels: bool,
     /// Opt-in Windows shell-host RAM trimmer & safe suppressor (`Off` default / `TrimOnly` / `TrimAndSuspend`).
     pub shell_bloat_trim: ShellBloatTrimPref,
+    /// Maximum frosted-backdrop screen-capture rate for HyperGlass (`Balanced60` default, `Eco30`, or `Native`).
+    /// Does not limit UI lens or window animations.
+    pub shell_glass_capture_fps: GlassFpsPref,
+    /// Launch DirectLook lazily on first Spacebar preview and auto-exit after 90 s idle instead of keeping it prewarmed in background (off by default).
+    pub shell_directlook_on_demand: bool,
     /// Native HyperGlass Desktop `Alt+F4` Power Dialog instead of Windows' legacy Shut Down box (Milestone 8).
     pub shell_own_power_dialog: bool,
     /// Last action selected inside the HyperGlass `Alt+F4` Power Dialog (0=Shutdown, 1=Restart, 2=Sleep, ...).
@@ -3295,6 +3300,29 @@ pub struct Settings {
     /// The address of the Settings page shown last (`dock/look`); empty: Settings opens on the Overview.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub settings_page: String,
+}
+
+/// Settings -> Dock -> Shell performance: maximum HyperGlass frosted-backdrop recapture rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassFpsPref {
+    /// 60 FPS backdrop capture cap (balanced; default).
+    #[default]
+    Balanced60,
+    /// 30 FPS eco backdrop capture cap (lowest CPU/GPU usage on high-refresh displays).
+    Eco30,
+    /// Uncapped native monitor refresh rate (up to 240/280 Hz).
+    Native,
+}
+
+impl GlassFpsPref {
+    pub const fn max_fps(self) -> u32 {
+        match self {
+            Self::Balanced60 => 60,
+            Self::Eco30 => 30,
+            Self::Native => 0,
+        }
+    }
 }
 
 /// Settings -> Dock -> Shell performance: opt-in RAM trimming & safe suspension for redundant Windows shell hosts.
@@ -4150,6 +4178,8 @@ impl Default for Settings {
             shell_idle_memory_trim: false,
             shell_reclaim_idle_panels: false,
             shell_bloat_trim: ShellBloatTrimPref::Off,
+            shell_glass_capture_fps: GlassFpsPref::Balanced60,
+            shell_directlook_on_demand: false,
             shell_own_power_dialog: true,
             power_dialog_last_action: 0,
             shell_hw_osd_mode: HwOsdMode::HyperIsland,

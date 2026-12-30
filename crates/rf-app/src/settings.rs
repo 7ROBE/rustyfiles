@@ -105,6 +105,7 @@ impl SettingsExt for Settings {
             rf_win::glass::set_tint_opacity_override(self.dock_opacity.map(|v| f32::from(v.min(100)) / 100.0));
         }
         rf_win::glass::set_freeze_when_behind(self.hg_freeze_behind);
+        rf_win::glass::set_max_fps(self.shell_glass_capture_fps.max_fps());
         gpui_platform_windows::SMOOTH_SCROLL.store(self.smooth_scroll, Ordering::Relaxed);
         // (not in the Dock: nothing to move there, and its middle clicks act on the press)
         let hand = self.middle_drag_scroll && !crate::background::DOCK_PROCESS.load(Ordering::Relaxed);

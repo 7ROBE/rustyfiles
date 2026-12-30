@@ -1058,10 +1058,41 @@ mod win {
                     }
                 }
                 let p = Params::unpack(PARAMS.load(Ordering::Relaxed));
+                if !p.blur && !p.shake {
+                    self.hide();
+                    return Stop::Quit;
+                }
                 let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
                 let now = Instant::now();
                 let dt = now.duration_since(last).as_secs_f32();
                 last = now;
+                let blur = p.blur && p.opacity > 0;
+                // Shake-only fast path: when motion blur is off and the pointer is not currently enlarged,
+                // skip trail bookkeeping and full 280 Hz DwmFlush pacing — sample at ~60 Hz until a shake starts.
+                if !blur && !self.grow.active() {
+                    let mut pt = POINT::default();
+                    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
+                        let dpi = monitor_dpi(pt);
+                        let shaking = p.shake && self.shake.step((pt.x, pt.y), dt, dpi);
+                        let _ = self.grow.step(dt, shaking, p.shake_scale());
+                    }
+                    if !self.grow.active() {
+                        want_hidden(false);
+                        self.hide_window();
+                        if last_input.elapsed() >= QUIET {
+                            return Stop::Idle;
+                        }
+                        std::thread::sleep(Duration::from_millis(16));
+                        let (stop, n) = drain();
+                        if stop == Stop::Quit {
+                            return Stop::Quit;
+                        }
+                        if n > 0 {
+                            last_input = Instant::now();
+                        }
+                        continue;
+                    }
+                }
                 if unsafe { GetCursorInfo(&mut ci) }.is_err() || (ci.flags.0 & CURSOR_SHOWING.0) == 0 || ci.hCursor.is_invalid() {
                     // Hidden pointer (typing, a game in a window): nothing to copy. The loop stays while the mouse moves (a game's mouse
                     // would otherwise wake the idle wait a thousand times a second) and sleeps when it stops.
@@ -1095,7 +1126,6 @@ mod win {
                         continue;
                     }
                     let hidden = HIDDEN.load(Ordering::Relaxed);
-                    let blur = p.blur && p.opacity > 0;
                     let hide = blur && p.hide && self.trail.hide_wanted(hidden, threshold_px_per_s(f32::from(p.hide_speed), dpi));
                     // The shape's picture before the pointer is hidden: from the invisible one it could not be taken.
                     if blur && (fast || hide) {

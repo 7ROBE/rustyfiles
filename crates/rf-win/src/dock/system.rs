@@ -1244,6 +1244,7 @@ fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
+    use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
     use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1279,6 +1280,7 @@ fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
             (&mut *raw).shell_hooked = true;
         }
         let display_power = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+        let session_notify = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
         SetTimer(Some(hwnd), TIMER_POLL, POLL_MS, None);
         SYSTEM_WINDOW.store(hwnd.0 as isize, Ordering::SeqCst);
         // Event-driven full-screen detection on this existing message loop (zero new threads, no `EVENT_OBJECT_LOCATIONCHANGE`
@@ -1304,9 +1306,15 @@ fn run(ctx: Box<Ctx>, tx: std::sync::mpsc::Sender<Result<isize, String>>) {
                 let _ = UnhookWinEvent(h);
             }
         }
+        if session_notify {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+        }
         if let Ok(p) = display_power {
             let _ = UnregisterPowerSettingNotification(p);
         }
+        crate::power_gate::set_display_off(false);
+        crate::power_gate::set_session_locked(false);
+        crate::power_gate::set_system_suspended(false);
     }
 }
 
@@ -1321,7 +1329,12 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
     };
     // WM_DWMCOLORIZATIONCOLORCHANGED
     const WM_DWM_COLOR: u32 = 0x0320;
-    // PBT_APMRESUMEAUTOMATIC
+    // WM_WTSSESSION_CHANGE & lock/unlock codes
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+    const WTS_SESSION_LOCK: usize = 0x7;
+    const WTS_SESSION_UNLOCK: usize = 0x8;
+    // PBT_APMSUSPEND & PBT_APMRESUMEAUTOMATIC
+    const PBT_SUSPEND: usize = 0x0004;
     const PBT_RESUME: usize = 0x0012;
     const SPI_SETWORKAREA: usize = 0x002F;
 
@@ -1468,8 +1481,24 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                 ctx.emit(SystemEvent::TimeChanged);
                 LRESULT(0)
             }
+            WM_WTSSESSION_CHANGE => {
+                match wp.0 {
+                    WTS_SESSION_LOCK => crate::power_gate::set_session_locked(true),
+                    WTS_SESSION_UNLOCK => {
+                        crate::power_gate::set_session_locked(false);
+                        ctx.wake_pending = true;
+                        schedule_layout(ctx);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
             WM_POWERBROADCAST => {
-                if wp.0 == PBT_RESUME {
+                if wp.0 == PBT_SUSPEND {
+                    crate::power_gate::set_system_suspended(true);
+                } else if wp.0 == PBT_RESUME {
+                    crate::power_gate::set_system_suspended(false);
+                    crate::power_gate::set_display_off(false);
                     ctx.wake_pending = true;
                     ctx.emit(SystemEvent::TimeChanged);
                     schedule_layout(ctx);
@@ -1477,9 +1506,16 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                     let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
                     if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
                         let data = std::slice::from_raw_parts(s.Data.as_ptr(), s.DataLength as usize);
-                        if display_power_state(data).is_some_and(|st| display_power_woke(&mut ctx.display_off, st)) {
-                            ctx.wake_pending = true;
-                            schedule_layout(ctx);
+                        if let Some(st) = display_power_state(data) {
+                            if st == DISPLAY_POWER_OFF {
+                                crate::power_gate::set_display_off(true);
+                            } else if st == DISPLAY_POWER_ON {
+                                crate::power_gate::set_display_off(false);
+                            }
+                            if display_power_woke(&mut ctx.display_off, st) {
+                                ctx.wake_pending = true;
+                                schedule_layout(ctx);
+                            }
                         }
                     }
                 }
@@ -1509,6 +1545,9 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
                     }
 
                     TIMER_POLL => {
+                        if crate::power_gate::is_sleeping() {
+                            return LRESULT(0);
+                        }
                         let _ = check_fullscreen(ctx);
                         if ctx.band_deferred && !ctx.fullscreen.load(Ordering::Relaxed) {
                             apply_reservation(hwnd, ctx);

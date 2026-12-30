@@ -493,11 +493,20 @@ pub(super) fn interval_for_pace(hz: u32, power: Power, pace: Pace) -> i64 {
 
 fn interval_for_full(hz: u32, power: Power) -> i64 {
     static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    let fps = *OVERRIDE.get_or_init(|| std::env::var("RUSTYFILES_GLASS_MAX_FPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0));
-    match fps {
+    let env_fps = *OVERRIDE.get_or_init(|| std::env::var("RUSTYFILES_GLASS_MAX_FPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0));
+    match env_fps {
         Some(0.0) => refresh_period_ticks(hz),
         Some(f) => (refresh_period_ticks(hz) as f64).max(1e7 / f) as i64,
-        None => min_interval_ticks(hz, power),
+        None => {
+            let cap = super::max_fps();
+            if cap == 0 {
+                let base = refresh_period_ticks(hz);
+                if power == Power::Battery { base.max(min_interval_ticks(hz, power)) } else { base }
+            } else {
+                let want = (refresh_period_ticks(hz) as f64).max(1e7 / cap as f64) as i64;
+                if power == Power::Battery { want.max(min_interval_ticks(hz, power)) } else { want }
+            }
+        }
     }
 }
 

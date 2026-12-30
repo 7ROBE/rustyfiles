@@ -4690,6 +4690,9 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         let mut tick: u32 = 0;
         loop {
             cx.background_executor().timer(Duration::from_secs(60)).await;
+            if rf_win::power_gate::is_sleeping() {
+                continue;
+            }
             tick = tick.wrapping_add(1);
             let cfg = cx.update(|cx| {
                 if cx.try_global::<Host>().is_none() {
@@ -4701,6 +4704,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                 let bloat = crate::dock_page::bloat_policy_of(s);
                 if reclaim {
                     let _ = super::panel::reclaim_idle(cx);
+                    let _ = crate::shell::cover::trim_occluded(cx);
                 }
                 Some((idle_trim, bloat))
             });

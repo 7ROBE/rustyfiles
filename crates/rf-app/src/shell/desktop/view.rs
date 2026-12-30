@@ -578,6 +578,9 @@ impl DesktopView {
                         cx.notify();
                         return false;
                     }
+                    if rf_win::power_gate::is_sleeping() {
+                        return true;
+                    }
                     if v.cover.is_some() && v.snow_checked.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) {
                         v.snow_checked = Some(Instant::now());
                         v.snow_covered = v.backend.as_ref().and_then(|b| b.specs.get(b.canvas)).is_some_and(|spec| {
@@ -614,6 +617,25 @@ impl DesktopView {
             self.cover = Some(hwnd);
             self.hot_sent.clear();
         }
+    }
+
+    /// Cover mode: releases transient wallpaper crossfade buffers and marks snow paused whenever this
+    /// monitor's Desktop Cover is completely occluded by a maximized or full-screen window.
+    pub fn trim_if_occluded(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(hwnd) = self.cover else { return false };
+        let Some(spec) = self.backend.as_ref().and_then(|b| b.specs.get(b.canvas)) else { return false };
+        let r = spec.rect;
+        let rect = rf_win::dock::layout::Rect::new(r.left, r.top, r.right, r.bottom);
+        let hmon = rf_win::switcher::monitor_handle_of_window(hwnd);
+        let occluded = rf_win::dock::fullscreen::on_monitor(rect) || (hmon != 0 && rf_win::dock::zoomwatch::maximized_on(hmon));
+        if occluded {
+            self.snow_covered = true;
+            if self.wall_prev.take().is_some() {
+                cx.notify();
+                return true;
+            }
+        }
+        false
     }
 
     /// Cover mode: whether a live wallpaper app is actively drawing on this monitor right now.

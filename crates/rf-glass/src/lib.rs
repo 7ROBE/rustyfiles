@@ -384,6 +384,12 @@ pub(crate) enum Cmd {
     RevealStart,
     /// Cross-process snip reveal ended: restore `WDA_EXCLUDEFROMCAPTURE`, flush DWM, and resume capture.
     RevealEnd,
+    /// Display powered off / session locked / system suspended (`true`), or resumed (`false`).
+    DisplaySleep(bool),
+    /// Runtime capture pause changed (e.g. Smart Focus / Game Mode).
+    PauseChanged,
+    /// Runtime maximum backdrop capture FPS changed (`set_max_fps`).
+    MaxFpsChanged,
 }
 
 impl Cmd {
@@ -404,6 +410,9 @@ impl Cmd {
             Cmd::ScanNow => "scan",
             Cmd::RevealStart => "reveal_start",
             Cmd::RevealEnd => "reveal_end",
+            Cmd::DisplaySleep(_) => "display_sleep",
+            Cmd::PauseChanged => "pause",
+            Cmd::MaxFpsChanged => "max_fps",
         }
     }
 }
@@ -459,6 +468,36 @@ pub(crate) fn set_revealing(on: bool) {
 static TINT_OPACITY_OVERRIDE: Mutex<Option<f32>> = Mutex::new(None);
 /// The setting "freeze the glass while not in front" (see [`set_freeze_when_behind`]).
 static FREEZE_BEHIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Runtime pause switch (e.g. Smart Focus / Game Mode): drops capture sessions and parks the engine at 0% CPU.
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Runtime cap on backdrop capture FPS (`60` default, `30` Eco, `0` native refresh rate). Lenses & shapes still run at native refresh.
+static MAX_CAPTURE_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+
+/// Pauses or resumes live glass screen capture process-wide (used by Game Mode / Focus profiles).
+pub fn set_paused(paused: bool) {
+    if PAUSED.swap(paused, Ordering::AcqRel) != paused {
+        send_if_running(Cmd::PauseChanged);
+    }
+}
+
+/// Whether live glass screen capture is currently paused.
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::Acquire)
+}
+
+/// Sets the maximum frosted-backdrop recapture rate in FPS (`0` = native monitor refresh rate,
+/// `30` = Eco, `60` = Balanced). Does not limit UI lens or shape animations.
+pub fn set_max_fps(fps: u32) {
+    let clamped = if fps == 0 { 0 } else { fps.clamp(15, 240) };
+    if MAX_CAPTURE_FPS.swap(clamped, Ordering::AcqRel) != clamped {
+        send_if_running(Cmd::MaxFpsChanged);
+    }
+}
+
+/// Active maximum frosted-backdrop recapture rate in FPS (`0` = native refresh rate).
+pub fn max_fps() -> u32 {
+    MAX_CAPTURE_FPS.load(Ordering::Acquire)
+}
 /// Other windows of ours (menus, flyouts, the Properties window, the preview pane's host) that asked to stay out of the screen capture.
 /// The exclusion only exists while some window has glass. With `CaptureMode::Affinity` it is applied when the first one gets it and
 /// lifted when the last one lets go, so a window that outlives the glass does not stay invisible to screenshots and screen sharing; with
