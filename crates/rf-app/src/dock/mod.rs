@@ -105,6 +105,7 @@ pub mod status_card;
 pub(crate) mod side_card;
 pub(crate) mod size_slider;
 mod search;
+mod search_view;
 pub(crate) mod start;
 mod start_button;
 // the menus over the Start panel, on a glass window of their own
@@ -211,7 +212,10 @@ pub fn open_system_menu(cx: &mut App) -> bool {
 /// HyperSearch when the dock's search is set to open it (issue 41). False: Start could not open (see `toggle_start`).
 pub fn open_search(cx: &mut App) -> bool {
     let s = cx.try_global::<crate::settings::Settings>();
-    if s.is_none_or(|s| s.dock_own_start) && !s.is_some_and(|s| s.dock_search_hypersearch) {
+    if s.is_some_and(|s| s.dock_search_hypersearch) {
+        actions::open_quick_search();
+        true
+    } else if s.is_none_or(|s| s.dock_search_dedicated || s.dock_own_start) {
         panel::toggle_search_reported(cx)
     } else {
         actions::open_quick_search();

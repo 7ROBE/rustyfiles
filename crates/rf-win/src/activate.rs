@@ -130,7 +130,7 @@ pub fn packaged(aumid: &str, args: &str) -> anyhow::Result<()> {
 
 /// [`packaged`] with a choice of what a late error does.
 pub fn packaged_with(aumid: &str, args: &str, late: Late) -> anyhow::Result<()> {
-    // (with no Explorer an app that Windows started ahead of time stays suspended until resumed: issue 2279)
+    let _ = crate::shellhost::mode::ensure_shell_app_runtime();
     if let Some(family) = crate::plm::family_of_aumid(aumid) {
         crate::plm::after_launch(family);
     }

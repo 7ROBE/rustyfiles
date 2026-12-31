@@ -3128,6 +3128,8 @@ pub struct Settings {
     pub dock_search_history: bool,
     /// Give the Dock search button its own view of recent apps, searches and additions.
     pub dock_search_home: bool,
+    #[serde(default = "default_true_bool")]
+    pub dock_search_dedicated: bool,
     /// Win+S and Win+Q open the dock's search (as a click on it) instead of Windows' search, while the Windows key opens our Start.
     /// Off by default: with it off the keys are Windows' own, as they always were.
     pub dock_win_search: bool,
@@ -4234,6 +4236,7 @@ impl Default for Settings {
             dock_search_hypersearch: false,
             dock_search_history: false,
             dock_search_home: false,
+            dock_search_dedicated: true,
             dock_win_search: false,
             shell_clip_panel: false,
             clip_keep_pins: false,

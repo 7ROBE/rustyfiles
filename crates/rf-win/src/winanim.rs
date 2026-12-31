@@ -48,11 +48,12 @@ use crate::switcher::is_shell_window;
 use crate::winanim_gpu::{self, AnimJob, BgraSurface};
 
 const MAX_CACHED_WINDOWS: usize = 6;
-const MAX_MINIMIZED_WINDOWS: usize = 8;
+const MAX_MINIMIZED_WINDOWS: usize = 16;
 const MAX_CAPTURE_DIM: i32 = 1280;
 const MIN_ANIM_WIN_W: i32 = 160;
 const MIN_ANIM_WIN_H: i32 = 110;
 const COOLDOWN_MS: u64 = 250;
+const STALE_FALLBACK_CACHE_MS: u64 = 1500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnimKind {
@@ -432,9 +433,10 @@ pub fn capture_window_bgra(raw: isize) -> Option<BgraSurface> {
         let _ = DeleteDC(src_dc);
         let _ = DeleteDC(dst_dc);
         let _ = ReleaseDC(None, screen_dc);
-        // Fallback: if PrintWindow returns blank on a hardware-protected/DXGI window, grab the
-        // visible screen rect directly so unmaximized or GPU windows never silently skip animation.
-        out.or_else(|| capture_screen_rect_bgra(ext))
+        out.or_else(|| {
+            let fg = crate::dock::foreground_root();
+            (fg == raw).then(|| capture_screen_rect_bgra(ext)).flatten()
+        })
     }
 }
 
@@ -624,6 +626,7 @@ fn dispatch_job(
         let (dock_target, neck_width) = dock_target_and_neck(raw, screen, s.cfg.dock_edge);
         AnimJob {
             kind,
+            restore_hwnd: if kind == AnimKind::Restore { raw } else { 0 },
             monitor_rect: mon_rect,
             window_rect: win_rect,
             dock_target,
@@ -682,7 +685,13 @@ pub fn on_before_minimize(raw: isize) {
         state().lock().suppressed.insert(raw);
     }
 
-    let surface = capture_window_bgra(raw).or_else(|| state().lock().cache.get(&raw).map(|c| c.surface.clone()));
+    let surface = capture_window_bgra(raw).or_else(|| {
+        let s = state().lock();
+        s.cache
+            .get(&raw)
+            .filter(|c| c.rect == rect && c.captured_at.elapsed() < Duration::from_millis(STALE_FALLBACK_CACHE_MS))
+            .map(|c| c.surface.clone())
+    });
     let Some(surface) = surface else { return };
 
     let snap = CachedWindow {
@@ -716,7 +725,9 @@ pub fn animate_restore_blocking(raw: isize, on_reveal: impl FnOnce() + Send + 's
     }
     let snap = {
         let mut s = state().lock();
-        s.minimized.remove(&raw).or_else(|| s.cache.get(&raw).cloned())
+        let entry = s.minimized.remove(&raw);
+        s.minimized_order.retain(|&id| id != raw);
+        entry
     };
     let Some(snap) = snap else {
         on_reveal();
@@ -748,13 +759,7 @@ pub fn animate_restore_blocking(raw: isize, on_reveal: impl FnOnce() + Send + 's
         })),
     );
     if dispatched {
-        let _ = rx.recv_timeout(Duration::from_millis((dur_ms as u64) + 180));
-    }
-    // If Open/Close effects are Off, hand normal Windows open/close transitions back to DWM now
-    // that the Reverse Genie restore has finished.
-    if !is_managing_transitions() {
-        set_dwm_transition_disabled(raw, false);
-        state().lock().suppressed.remove(&raw);
+        let _ = rx.recv_timeout(Duration::from_millis((dur_ms as u64) + 350));
     }
 }
 
@@ -806,13 +811,33 @@ fn handle_event_async(event: u32, raw: isize) {
             cache_window(raw);
         }
         EVENT_SYSTEM_MINIMIZESTART => {
-            // Fallback for windows whose minimize bypassed HSHELL_GETMINRECT (deduped via COOLDOWN_MS).
-            let cached = state().lock().cache.get(&raw).cloned();
+            let already_captured = {
+                let s = state().lock();
+                s.minimized
+                    .get(&raw)
+                    .is_some_and(|c| c.captured_at.elapsed() < Duration::from_millis(600))
+            };
+            if already_captured {
+                return;
+            }
             let h = hwnd_of(raw);
-            let rect = cached.as_ref().map(|c| c.rect).or_else(|| visual_rect(h));
-            let Some(rect) = rect else { return };
+            let live_rect = (!unsafe { IsIconic(h) }.as_bool()).then(|| visual_rect(h)).flatten();
+            let live_surface = live_rect.and_then(|_| capture_window_bgra(raw));
+            let (rect, surface) = match (live_rect, live_surface) {
+                (Some(r), Some(surf)) => (r, surf),
+                _ => {
+                    let fresh_cached = {
+                        let s = state().lock();
+                        s.cache
+                            .get(&raw)
+                            .filter(|c| c.captured_at.elapsed() < Duration::from_millis(STALE_FALLBACK_CACHE_MS))
+                            .cloned()
+                    };
+                    let Some(c) = fresh_cached else { return };
+                    (c.rect, c.surface)
+                }
+            };
             let Some(screen) = screen_of_rect(rect) else { return };
-            let Some(surface) = cached.map(|c| c.surface).or_else(|| capture_window_bgra(raw)) else { return };
             store_minimized_snapshot(
                 raw,
                 CachedWindow { rect, monitor_handle: screen.handle, surface: surface.clone(), captured_at: Instant::now() },

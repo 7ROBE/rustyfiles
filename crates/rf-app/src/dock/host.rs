@@ -4654,7 +4654,10 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
             while let Some(line) = messages.next().await {
                 // the main app's answer to a file search (see search_pipe)
                 if crate::search_pipe::is_reply(&line) {
-                    cx.update(|cx| super::start::on_files_reply(&line, cx));
+                    cx.update(|cx| {
+                        super::start::on_files_reply(&line, cx);
+                        super::search_view::on_files_reply(&line, cx);
+                    });
                     continue;
                 }
                 if let Some(path) = control::pin_path(&line) {

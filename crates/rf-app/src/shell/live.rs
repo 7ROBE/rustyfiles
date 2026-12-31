@@ -88,8 +88,8 @@ static MINIMIZED: Mutex<Option<MinimizedKeeper>> = Mutex::new(None);
 /// The watch on the files chosen in Windows' own dialogs, while Explorer is not the shell.
 static SAVED_FILES: Mutex<Option<rf_win::desktop::regnotify::RegWatch>> = Mutex::new(None);
 
-/// The host's start, after its windows exist: brings the parts in line with the mode it started in.
 pub fn start(cx: &mut App) {
+    sync_app_runtime();
     sync_keys(cx);
     sync_minimized();
     sync_saved_files();
@@ -97,20 +97,28 @@ pub fn start(cx: &mut App) {
     sync_banners(cx);
 }
 
-/// `SystemEvent::ShellChanged`: the shell window is another one now, the mode is `mode`.
 pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
     if let Some(l) = change_line(current(), mode) {
         log::info!("{l}");
     }
     CURRENT.store(code(mode), Ordering::Relaxed);
+    sync_app_runtime();
     super::cover::shell_changed(cx);
-    // Win+E and Win+D follow who owns the shell window
     super::keylayer::shell_changed(cx);
     sync_keys(cx);
     sync_minimized();
     sync_saved_files();
     sync_work_area(cx);
     sync_banners(cx);
+}
+
+fn sync_app_runtime() {
+    if current() != Some(ShellMode::Shell) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("rf-shell-runtime".into()).spawn(|| {
+        let _ = rf_win::shellhost::mode::ensure_shell_app_runtime();
+    });
 }
 
 /// Suppresses Windows' `ShellExperienceHost` grey toast banners in Shell mode while our native

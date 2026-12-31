@@ -37,9 +37,10 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, MSG,
-    PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOMOVE, SetWindowPos, ShowWindow, TranslateMessage, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST, IsIconic,
+    IsWindow, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SendMessageTimeoutW, SetWindowPos, ShowWindow, TranslateMessage, WM_NULL, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -61,20 +62,17 @@ pub struct BgraSurface {
 /// One GPU animation job executed directly on the D3D11 DirectComposition presenter thread.
 pub struct AnimJob {
     pub kind: AnimKind,
+    pub restore_hwnd: isize,
     pub monitor_rect: TileRect,
     pub window_rect: TileRect,
     pub dock_target: (i32, i32),
-    /// Pixel width of the Dock icon neck for Genie funneling (defaults around 34–48px).
     pub neck_width: f32,
-    /// 0 = bottom, 1 = top, 2 = left, 3 = right
     pub dock_edge: u32,
     pub duration_ms: u32,
     pub minimize_style: MinimizeStyle,
     pub open_close_style: OpenCloseStyle,
     pub workspace_style: WorkspaceStyle,
     pub surface: BgraSurface,
-    /// Optional callback invoked once when progress reaches ~90% (used by Restore to reveal the
-    /// real window cleanly beneath our final topmost frame before the overlay hides).
     pub on_almost_done: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -511,29 +509,20 @@ fn play_job(gpu: &GpuPipelines, mut job: AnimJob, rx: &Receiver<Cmd>) -> Option<
 
     let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: out_w, Height: out_h, MinDepth: 0.0, MaxDepth: 1.0 };
     let dur = Duration::from_millis(job.duration_ms.clamp(90, 900) as u64);
-    let started = Instant::now();
+    let mut started: Option<Instant> = None;
     let clear = [0.0f32, 0.0, 0.0, 0.0];
     let mut shown = false;
-    let mut revealed_early = false;
 
     loop {
         pump_messages();
-        // Preempt cleanly if a newer animation or shutdown arrives.
         if let Ok(next_cmd) = rx.try_recv() {
             if let Some(cb) = job.on_almost_done.take() {
                 cb();
             }
             return Some(next_cmd);
         }
-        let elapsed = if shown { started.elapsed() } else { Duration::ZERO };
+        let elapsed = started.map_or(Duration::ZERO, |s| s.elapsed());
         let t = (elapsed.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
-
-        if t >= 0.88 {
-            if let Some(cb) = job.on_almost_done.take() {
-                cb();
-                revealed_early = true;
-            }
-        }
 
         unsafe {
             gpu.ctx.OMSetRenderTargets(Some(&[Some(presenter.rtv.clone())]), None);
@@ -736,18 +725,53 @@ fn play_job(gpu: &GpuPipelines, mut job: AnimJob, rx: &Receiver<Cmd>) -> Option<
             if !shown {
                 presenter.show_topmost();
                 shown = true;
+                started = Some(Instant::now());
             }
             let _ = DwmFlush();
         }
 
         if t >= 1.0 {
-            if let Some(cb) = job.on_almost_done.take() {
+            let revealed = if let Some(cb) = job.on_almost_done.take() {
                 cb();
-                revealed_early = true;
-            }
-            if revealed_early {
-                // Hold the settled 100% frame for one extra VSync so the restored real window
-                // finishes painting underneath with zero gap or flicker before the overlay drops.
+                true
+            } else {
+                false
+            };
+            if revealed && job.kind == AnimKind::Restore && job.restore_hwnd != 0 {
+                let target = HWND(job.restore_hwnd as *mut c_void);
+                let deadline = Instant::now() + Duration::from_millis(260);
+                while Instant::now() < deadline {
+                    pump_messages();
+                    let ready = unsafe {
+                        !IsWindow(Some(target)).as_bool()
+                            || (!IsIconic(target).as_bool() && IsWindowVisible(target).as_bool())
+                    };
+                    if ready {
+                        break;
+                    }
+                    unsafe {
+                        let _ = DwmFlush();
+                    }
+                }
+                unsafe {
+                    if IsWindow(Some(target)).as_bool() {
+                        let mut res = 0usize;
+                        let _ = SendMessageTimeoutW(
+                            target,
+                            WM_NULL,
+                            WPARAM(0),
+                            LPARAM(0),
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                            75,
+                            Some(&mut res),
+                        );
+                    }
+                    for _ in 0..3 {
+                        pump_messages();
+                        let _ = DwmFlush();
+                    }
+                }
+            } else if revealed {
                 unsafe {
                     let _ = DwmFlush();
                 }

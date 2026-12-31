@@ -404,7 +404,7 @@ pub fn activate(hwnd: isize) {
         // Issue 2086: no animation for the restore where it never gets on the screen (`restore_without_animation`),
         // and when RustyFiles' GPU Window Animations engine owns transitions we keep DWM transitions disabled.
         let shell = crate::shellhost::mode::detect() == crate::shellhost::ShellMode::Shell;
-        let winanim_owns = crate::winanim::is_managing_transitions();
+        let winanim_owns = crate::winanim::is_managing_transitions() || crate::winanim::is_handling_minimize();
         let disabled = minimized
             && (winanim_owns || restore_without_animation(shell, crate::osver::is_win11()))
             && disable_transitions(restore_h, true);

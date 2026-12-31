@@ -126,7 +126,7 @@ pub fn config(id: PanelId, kind: Kind, cx: &App) -> Option<Cfg> {
 
 /// [`config`]'s rule, with the two settings as values (`grow`: "panels grow out of their islands"; `own_start`: our own Start).
 fn stays_for(id: PanelId, kind: Kind, grow: bool, own_start: bool) -> Option<Stays> {
-    if !grow || id == super::panel::WEATHER || id == super::panel::PRAYER {
+    if !grow || id == super::panel::WEATHER || id == super::panel::PRAYER || id == super::panel::SEARCH {
         return None;
     }
     match kind {

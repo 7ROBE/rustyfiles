@@ -148,6 +148,62 @@ pub fn hide_app_runtime_desktop() -> bool {
     unsafe { ShowWindowAsync(h, SW_HIDE) }.as_bool()
 }
 
+pub fn ensure_shell_app_runtime() -> bool {
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW};
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::core::PCWSTR;
+
+    if crate::shell_switch::explorer_is_shell() {
+        return false;
+    }
+    if let Some(o) = shell_window_owner() {
+        if o.program.eq_ignore_ascii_case("ShellAppRuntime.exe") {
+            let _ = hide_app_runtime_desktop();
+        }
+        return false;
+    }
+    static LAST_TRY: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST_TRY.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+    let path = PathBuf::from(crate::startup::system::windows_dir()).join("System32").join("ShellAppRuntime.exe");
+    if !path.is_file() {
+        return false;
+    }
+    let mut session = 0u32;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_ok() {
+        for marker in ["StartupHasBeenRun", "StartupHasBeenRunForLogon"] {
+            let sub = crate::wide::wide(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\{session}\{marker}"));
+            let mut key = HKEY::default();
+            if unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_WRITE, None, &mut key, None) }.is_ok() {
+                unsafe { let _ = RegCloseKey(key); }
+            }
+        }
+    }
+    if Command::new(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if shell_window_owner().is_some_and(|o| o.program.eq_ignore_ascii_case("ShellAppRuntime.exe")) {
+            let _ = hide_app_runtime_desktop();
+            log::info!("shell host: restarted ShellAppRuntime.exe");
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = hide_app_runtime_desktop();
+    log::info!("shell host: launched ShellAppRuntime.exe");
+    true
+}
+
 /// The mode this host runs in, by looking.
 pub fn detect() -> ShellMode {
     decide(shell_window_owner().as_ref(), &crate::startup::system::windows_dir())

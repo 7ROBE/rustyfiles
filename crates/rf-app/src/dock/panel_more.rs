@@ -19,17 +19,15 @@ use crate::dock::cal_view::{self, CalView};
 use crate::dock::host::{Kind, MonId};
 use crate::dock::notif_view::{self, NotifView};
 use crate::dock::prayer_view::{self, PrayerView};
+use crate::dock::search_view::{self, SearchView};
 use crate::dock::weather_view::{self, WeatherView};
 use gpui::*;
 
-/// The clock's panel.
 pub const CALENDAR: PanelId = PanelId("calendar");
-/// The bell's panel.
 pub const NOTIFICATIONS: PanelId = PanelId("notifications");
-/// The rich Weather flyout panel (movable between Left and Right islands).
 pub const WEATHER: PanelId = PanelId("weather");
-/// The always-Arabic Prayer Times & Adhkar flyout panel (movable between Left and Right islands).
 pub const PRAYER: PanelId = PanelId("prayer");
+pub const SEARCH: PanelId = PanelId("dock-search");
 
 // ---------------------------------------------------------------- the calendar
 
@@ -189,7 +187,43 @@ impl Hooks for PrayerHooks {
     }
 }
 
-// ---------------------------------------------------------------- making them
+struct SearchHooks {
+    handle: WindowHandle<SearchView>,
+    view: Entity<SearchView>,
+}
+
+impl Hooks for SearchHooks {
+    fn on_open(&self, dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_open(dark, window, cx));
+    }
+    fn on_reopen(&self, _dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_reopen(window, cx));
+    }
+    fn on_shown(&self, dark: bool, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_shown(dark, window, cx));
+    }
+    fn on_close(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_close(window, cx));
+    }
+    fn on_hidden(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
+    }
+    fn size(&self, cx: &App) -> (f32, f32) {
+        self.view.read(cx).desired_size()
+    }
+    fn redraw(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |_, window, _| window.refresh());
+    }
+    fn focus_field(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| v.focus_field(window, cx));
+    }
+    fn remove(&self, cx: &mut App) {
+        let _ = self.handle.update(cx, |v, window, cx| {
+            v.on_hidden(window, cx);
+            window.remove_window();
+        });
+    }
+}
 
 fn has_slot(id: PanelId, cx: &App) -> bool {
     panel(cx).is_some_and(|p| p.slot(id).is_some())
@@ -215,6 +249,21 @@ fn create(id: PanelId, cx: &mut App) -> bool {
     }
     let Some((scale, _)) = host::monitor_work(cx) else { return false };
     let display = cx.primary_display().map(|d| d.id());
+    if id == SEARCH {
+        let kind = host::leading_kind(cx);
+        let Some(near) = host::start_anchor(cx).or_else(|| host::visible_glass_rect(kind, cx)) else { return false };
+        let Some(island) = host::island_glass(kind, cx).or_else(|| panel(cx).and_then(|p| p.left_island.clone())) else {
+            return false;
+        };
+        let Some(handle) = open_hidden((search_view::WIDTH, search_view::MAX_HEIGHT), display, near, scale, SearchView::new, cx) else { return false };
+        let Ok(view) = handle.entity(cx) else { return false };
+        let hwnd = hwnd_of(&handle, cx);
+        if hwnd == 0 { return false; }
+        let p = host_global(cx);
+        p.search_view = Some(view.clone());
+        p.slots.push(Slot { id, kind: Kind::Left, side: Side::Left, hwnd, window: handle.window_id(), island, hooks: Rc::new(SearchHooks { handle, view }) });
+        return true;
+    }
     if id == WEATHER {
         let (kind, side) = super::dynamic_slot_anchor(id, Kind::Left, Side::Left, cx);
         let Some(near) = host::visible_glass_rect(kind, cx).or_else(|| host::visible_glass_rect(Kind::Right, cx)) else { return false };

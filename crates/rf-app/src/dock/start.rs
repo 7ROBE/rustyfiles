@@ -1546,7 +1546,8 @@ impl StartView {
                         | Target::Window { .. }
                         | Target::Process { .. }
                         | Target::SystemCmd { .. }
-                        | Target::Info { .. },
+                        | Target::Info { .. }
+                        | Target::SearchHistory { .. },
                         _,
                     ) => {}
                 }
@@ -2271,6 +2272,7 @@ impl StartView {
                         Target::Timer { .. } => Icon::new(L::Clock).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::SnippetAction { .. } => Icon::new(L::FileText).size(icon::XL).text_color(secondary).into_any_element(),
                         Target::Info { .. } => Icon::new(L::Info).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::SearchHistory { .. } => Icon::new(L::Clock).size(icon::XL).text_color(secondary).into_any_element(),
                     };
                     (title, item.detail.clone(), icon)
                 }

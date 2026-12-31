@@ -1187,8 +1187,10 @@ impl Render for LeftIsland {
                     if !is_left_click(ev) {
                         return;
                     }
-                    // (HyperSearch when the setting says so: issue 41)
-                    if own_start(cx) && !cx.global::<crate::settings::Settings>().dock_search_hypersearch {
+                    let s = cx.global::<crate::settings::Settings>();
+                    if s.dock_search_hypersearch {
+                        super::actions::open_quick_search();
+                    } else if s.dock_search_dedicated || own_start(cx) {
                         super::panel::toggle_search_on(mon, cx);
                     } else {
                         super::actions::open_quick_search();

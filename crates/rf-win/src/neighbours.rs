@@ -170,7 +170,7 @@ pub const ARG: &str = "--open-with-folder";
 /// packaged apps call the helper (`CoInitializeSecurity`) does not make the query readable. Open with › Photos does not ask.
 pub fn launch(path: &Path, property: &str, ascending: bool) -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
-    // Issue 5076: WinRT's `StorageFile`/`StorageFolder` cannot open paths with trailing-dot/space components.
+    let _ = crate::shellhost::mode::ensure_shell_app_runtime();
     let path = crate::wide::openable_path(path)?;
     let path = path.as_path();
     let exe = std::env::current_exe()?;

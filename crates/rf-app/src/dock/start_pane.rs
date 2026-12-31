@@ -131,7 +131,8 @@ pub(super) fn kind_of(entry: &Entry) -> Kind {
             | Target::SystemCmd { .. }
             | Target::Timer { .. }
             | Target::SnippetAction { .. }
-            | Target::Info { .. } => Kind::Answer,
+            | Target::Info { .. }
+            | Target::SearchHistory { .. } => Kind::Answer,
         },
     }
 }
@@ -454,7 +455,8 @@ impl StartView {
                 | Target::SystemCmd { .. }
                 | Target::Timer { .. }
                 | Target::SnippetAction { .. }
-                | Target::Info { .. } => (item.title.clone().into(), glyph(L::Terminal), (!item.detail.is_empty()).then(|| item.detail.clone())),
+                | Target::Info { .. }
+                | Target::SearchHistory { .. } => (item.title.clone().into(), glyph(L::Terminal), (!item.detail.is_empty()).then(|| item.detail.clone())),
             },
         }
     }

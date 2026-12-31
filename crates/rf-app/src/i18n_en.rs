@@ -5476,6 +5476,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Çalıştırma iznini kaldır", "Remove executable"),
     ("Çalıştırma izni değiştirilemedi", "Could not change executable permission"),
     ("Açınca dosyayı sahibi ve onu okuyabilen herkes çalıştırabilir. Kapatınca çalıştırma izinleri kaldırılır.", "Turning it on lets the owner, and everyone who can read the file, run it. Turning it off removes the execute bits."),
+    ("Özel arama penceresi", "Dedicated search menu"),
+    ("Dock'taki arama düğmesi Başlat yerine arama geçmişi, son öğeler ve hızlı eylemler içeren ayrı bir pencere açar.", "Opens a dedicated floating search menu above the Dock with search history, recent items, and quick actions instead of Start."),
 ];
 
 

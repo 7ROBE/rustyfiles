@@ -366,6 +366,7 @@ pub struct Keys {
     pub start_recommended: bool,
     pub search_history: bool,
     pub search_home: bool,
+    pub search_dedicated: bool,
     /// Restart and Shut down skip the confirmation question in the Start panel and Dock menu (issue 3196): read when an item is chosen.
     pub power_skip_confirmation: bool,
     pub start_app_overview: bool,
@@ -633,6 +634,7 @@ impl Keys {
             start_recommended: s.dock_start_recommended,
             search_history: s.dock_search_history,
             search_home: s.dock_search_home,
+            search_dedicated: s.dock_search_dedicated,
             power_skip_confirmation: s.dock_power_skip_confirmation,
             start_app_overview: s.dock_start_app_overview,
             start_grow: s.dock_start_grow,
@@ -1201,6 +1203,7 @@ mod tests {
             |s| s.dock_start_recommended = false,
             |s| s.dock_search_history = true,
             |s| s.dock_search_home = true,
+            |s| s.dock_search_dedicated = false,
             |s| s.dock_power_skip_confirmation = true,
             |s| s.dock_start_app_overview = true,
             |s| s.dock_start_grow = false,

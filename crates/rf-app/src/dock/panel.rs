@@ -52,7 +52,7 @@ use super::start::StartView;
 // this module so that it can use the machinery below.
 #[path = "panel_more.rs"]
 mod more;
-pub use more::{CALENDAR, NOTIFICATIONS, PRAYER, WEATHER, init_extra, toggle_calendar_on, toggle_notifications_on, toggle_prayer_on, toggle_weather_on};
+pub use more::{CALENDAR, NOTIFICATIONS, PRAYER, SEARCH, WEATHER, init_extra, toggle_calendar_on, toggle_notifications_on, toggle_prayer_on, toggle_weather_on};
 
 // The overflow panel of the tray strip (its slot and hooks are in `tray_panel.rs`, a child module for the same reason).
 #[path = "tray_panel.rs"]
@@ -115,9 +115,9 @@ struct Slot {
 
 struct PanelHost {
     slots: Vec<Slot>,
-    /// The left island (it shows what is typed in the Start panel).
     left: Option<Entity<LeftIsland>>,
     start: Option<Entity<StartView>>,
+    search_view: Option<Entity<super::search_view::SearchView>>,
     search_requested: bool,
     /// The panel that is open, if any (only one at a time).
     open: Option<PanelId>,
@@ -176,6 +176,7 @@ fn host_global(cx: &mut App) -> &mut PanelHost {
             slots: Vec::new(),
             left: None,
             start: None,
+            search_view: None,
             search_requested: false,
             open: None,
             serial: 0,
@@ -416,9 +417,12 @@ pub(super) fn leading_layout_changed(cx: &mut App) {
     }
 }
 
-/// The Start panel's view (the file answers from the main app are handed to it).
 pub fn view(cx: &App) -> Option<Entity<StartView>> {
     panel(cx).and_then(|p| p.start.clone())
+}
+
+pub fn search_view(cx: &App) -> Option<Entity<super::search_view::SearchView>> {
+    panel(cx).and_then(|p| p.search_view.clone())
 }
 
 /// The left island's view on the active monitor (the growth tells it to draw again when it starts and ends).
@@ -476,7 +480,16 @@ pub fn toggle_start_on(mon: MonId, cx: &mut App) {
     toggle_home(mon, false, cx);
 }
 
+pub(super) fn dedicated_search(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_none_or(|s| s.dock_search_dedicated && !s.dock_search_hypersearch)
+}
+
 pub fn toggle_search_on(mon: MonId, cx: &mut App) {
+    if dedicated_search(cx) {
+        let mon = if super::plan::start_main_only() { MonId::HOME } else { mon };
+        more::toggle_made(SEARCH, mon, cx);
+        return;
+    }
     toggle_home(mon, true, cx);
 }
 
@@ -517,6 +530,15 @@ pub fn toggle_start_reported(cx: &mut App) -> bool {
 }
 
 pub fn toggle_search_reported(cx: &mut App) -> bool {
+    if dedicated_search(cx) {
+        let seen = |cx: &App| panel(cx).map_or(grow_panels::Seen { open: None, waiting: None }, |p| grow_panels::Seen { open: p.open, waiting: p.after });
+        let before = seen(cx);
+        let pointer = host::monitor_at_pointer(cx);
+        let open_on = before.open.is_some_and(|id| id == SEARCH).then(|| host::active(cx));
+        let mon = if super::plan::start_main_only() { MonId::HOME } else { rf_win::dock::monitors::key_target(open_on, pointer) };
+        more::toggle_made(SEARCH, mon, cx);
+        return grow_panels::took_effect(before, seen(cx), SEARCH) || more::is_making(SEARCH);
+    }
     toggle_home_reported(true, cx)
 }
 
@@ -936,7 +958,7 @@ pub(super) fn dynamic_slot_anchor(id: PanelId, default_kind: Kind, default_side:
 
 // Start keeps its slot when the setting changes, but the row can live in either window (issue 1939).
 fn panel_anchor(id: PanelId, kind: Kind, cx: &App) -> (Kind, Option<Rect>) {
-    if id == PanelId::START || ((id == WEATHER || id == PRAYER) && kind == Kind::Middle) {
+    if id == PanelId::START || id == SEARCH || ((id == WEATHER || id == PRAYER) && kind == Kind::Middle) {
         let kind = host::leading_kind(cx);
         // the shared row's leading rect inside the middle glass when merged; the island's glass as it is drawn when not
         let rect = if kind == Kind::Middle { host::start_anchor(cx) } else { host::current_glass_rect(kind, cx) };
@@ -1361,6 +1383,8 @@ fn reclaim_matching(
                 p.last_hidden.remove(id);
                 if *id == PanelId::START {
                     p.start = None;
+                } else if *id == SEARCH {
+                    p.search_view = None;
                 }
                 removed_hooks.push((*id, slot.hooks));
             }

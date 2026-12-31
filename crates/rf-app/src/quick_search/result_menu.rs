@@ -65,7 +65,8 @@ fn commands(target: &Target, recent: bool) -> Vec<Command> {
         | Target::Process { exe: None, .. }
         | Target::SystemCmd { .. }
         | Target::Timer { .. }
-        | Target::SnippetAction { .. } => {}
+        | Target::SnippetAction { .. }
+        | Target::SearchHistory { .. } => {}
     }
     if recent {
         rows.push(Forget);
@@ -85,6 +86,7 @@ fn face(action: Command, target: &Target) -> (&'static str, L, &'static str) {
             Target::SnippetAction { .. } => (t!("Kaydet"), L::Check, "Enter"),
             Target::Window { .. } => (t!("Pencereye geç"), L::AppWindow, "Enter"),
             Target::Process { .. } => (t!("İşlemi sonlandır"), L::X, "Enter"),
+            Target::SearchHistory { .. } => ("Search again", L::Search, "Enter"),
             _ => (t!("Aç"), L::SquareArrowOutUpRight, "Enter"),
         },
         Location => match target {
@@ -135,7 +137,7 @@ impl QuickSearch {
         let screen = screen_point(pos, window);
         let generation = self.generation;
         let mut rows = Vec::new();
-        for action in commands(&item.target, item.section == Section::Recent) {
+        for action in commands(&item.target, matches!(item.section, Section::Recent | Section::History)) {
             if matches!(action, Command::Copy | Command::More | Command::Forget) {
                 rows.push(Row::Separator);
             }

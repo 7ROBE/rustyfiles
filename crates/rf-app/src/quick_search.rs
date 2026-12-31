@@ -566,14 +566,20 @@ struct Use {
     target: Target,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHistoryEntry {
+    pub query: String,
+    pub last: u64,
+    pub count: u32,
+}
+
 #[derive(Default)]
 struct Usage {
     map: HashMap<String, Use>,
-    /// What was chosen for what was typed.
     picks: Picks,
+    history: Vec<SearchHistoryEntry>,
     loaded: bool,
-    /// The dates of the two files when they were read: a file that another rustyfiles process has written since is read again.
-    stamps: [Option<SystemTime>; 2],
+    stamps: [Option<SystemTime>; 3],
 }
 
 static USAGE: std::sync::LazyLock<Mutex<Usage>> = std::sync::LazyLock::new(|| Mutex::new(Usage::default()));
@@ -582,8 +588,138 @@ fn usage_path() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join("quicksearch.json"))
 }
 
-fn now_secs() -> u64 {
+fn history_path() -> Option<PathBuf> {
+    crate::settings::app_dir().map(|d| d.join("quicksearch-history.json"))
+}
+
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+const MAX_SEARCH_HISTORY: usize = 20;
+
+fn parse_history(json: &[u8]) -> Vec<SearchHistoryEntry> {
+    serde_json::from_slice::<Vec<SearchHistoryEntry>>(json).unwrap_or_default()
+}
+
+fn save_history(list: &[SearchHistoryEntry]) {
+    let Some(path) = history_path() else { return };
+    let Ok(bytes) = serde_json::to_vec(list) else { return };
+    std::thread::spawn(move || {
+        static WRITE: Mutex<()> = Mutex::new(());
+        let _g = WRITE.lock().unwrap();
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    });
+}
+
+fn note_history_in(list: &mut Vec<SearchHistoryEntry>, query: &str, now: u64) -> bool {
+    let q = query.trim();
+    if q.is_empty() || q.chars().count() > 120 {
+        return false;
+    }
+    let folded = fold(q);
+    if folded.is_empty() {
+        return false;
+    }
+    let prev_count = list
+        .iter()
+        .find(|e| e.query.eq_ignore_ascii_case(q) || fold(&e.query) == folded)
+        .map_or(0, |e| e.count);
+    list.retain(|e| !e.query.eq_ignore_ascii_case(q) && fold(&e.query) != folded);
+    list.insert(0, SearchHistoryEntry { query: q.to_string(), last: now, count: prev_count.saturating_add(1) });
+    list.truncate(MAX_SEARCH_HISTORY);
+    true
+}
+
+pub(crate) fn search_history() -> Vec<SearchHistoryEntry> {
+    with_store(|u| u.history.clone())
+}
+
+pub(crate) fn remember_query(query: &str) {
+    let q = query.trim();
+    if q.is_empty() || direct_web_url(q).is_some() {
+        return;
+    }
+    let snapshot = with_store(|u| note_history_in(&mut u.history, q, now_secs()).then(|| u.history.clone()));
+    if let Some(list) = snapshot {
+        save_history(&list);
+    }
+}
+
+pub(crate) fn remove_history_query(query: &str) {
+    let q = query.trim();
+    let folded = fold(q);
+    let snapshot = with_store(|u| {
+        let before = u.history.len();
+        u.history.retain(|e| !e.query.eq_ignore_ascii_case(q) && fold(&e.query) != folded);
+        (u.history.len() != before).then(|| u.history.clone())
+    });
+    if let Some(list) = snapshot {
+        save_history(&list);
+    }
+}
+
+pub(crate) fn clear_search_history() {
+    let snapshot = with_store(|u| {
+        let had = !u.history.is_empty();
+        u.history.clear();
+        had.then(Vec::new)
+    });
+    if let Some(list) = snapshot {
+        save_history(&list);
+    }
+}
+
+pub(crate) fn format_relative_age(last: u64, now: u64) -> String {
+    if last == 0 {
+        return "Recent".to_string();
+    }
+    let diff = now.saturating_sub(last);
+    if diff < 60 {
+        "Just now".to_string()
+    } else if diff < 3600 {
+        let m = (diff / 60).max(1);
+        if m == 1 { "1 minute ago".to_string() } else { format!("{m} minutes ago") }
+    } else if diff < 86_400 {
+        let h = (diff / 3600).max(1);
+        if h == 1 { "1 hour ago".to_string() } else { format!("{h} hours ago") }
+    } else {
+        let d = (diff / 86_400).max(1);
+        if d == 1 { "1 day ago".to_string() } else { format!("{d} days ago") }
+    }
+}
+
+pub(crate) fn target_kind_label(target: &Target) -> String {
+    match target {
+        Target::App { .. } => "App".to_string(),
+        Target::Path { dir: true, .. } | Target::RecycleBin => "Folder".to_string(),
+        Target::Path { path, dir: false } => {
+            match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+                Some("doc" | "docx" | "rtf") => "Word".to_string(),
+                Some("xls" | "xlsx" | "csv") => "Excel".to_string(),
+                Some("ppt" | "pptx") => "PowerPoint".to_string(),
+                Some("pdf") => "PDF".to_string(),
+                Some("exe" | "msi" | "bat" | "cmd") => "App".to_string(),
+                Some(ext) if !ext.is_empty() => format!("{} File", ext.to_ascii_uppercase()),
+                _ => "File".to_string(),
+            }
+        }
+        Target::Setting { .. } => "Settings".to_string(),
+        Target::Url { .. } => "Bookmark".to_string(),
+        Target::Web { .. } => "Web".to_string(),
+        Target::SystemCmd { .. } | Target::Command { .. } | Target::ShellCmd { .. } => "Action".to_string(),
+        Target::SearchHistory { .. } => "Search".to_string(),
+        Target::Calc { .. } => "Calculator".to_string(),
+        Target::Window { .. } => "Window".to_string(),
+        Target::Process { .. } => "Process".to_string(),
+        Target::Timer { .. } => "Timer".to_string(),
+        Target::SnippetAction { .. } => "Snippet".to_string(),
+        Target::Extension { .. } => "Extension".to_string(),
+        Target::Info { .. } => "Info".to_string(),
+    }
 }
 
 /// Reads the use counts from the file again at the next search. The dock calls it when its panel opens: the main app writes the same
@@ -597,22 +733,19 @@ fn file_stamp(path: Option<PathBuf>) -> Option<SystemTime> {
     path.and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok())
 }
 
-/// The use counts and the picks, read from their files when they were not read yet or when a file's date is not the one they were
-/// read at: the dock and the main app are two processes that both write them (a choice made in the dock's Start must count in the
-/// main app's file search at the next keystroke, not at the next start). Two looks at a file's date for every search.
 fn with_store<R>(f: impl FnOnce(&mut Usage) -> R) -> R {
     let mut u = USAGE.lock().unwrap();
-    let stamps = [file_stamp(usage_path()), file_stamp(picks_path())];
+    let stamps = [file_stamp(usage_path()), file_stamp(picks_path()), file_stamp(history_path())];
     if !u.loaded || u.stamps != stamps {
         u.loaded = true;
         u.stamps = stamps;
         u.map.clear();
         if let Some(text) = usage_path().and_then(|p| std::fs::read(p).ok()) {
-            // entry by entry: one this version can't read does not cost the others
             let raw: HashMap<String, serde_json::Value> = serde_json::from_slice(&text).unwrap_or_default();
             u.map = raw.into_iter().filter_map(|(k, v)| serde_json::from_value(v).ok().map(|u| (k, u))).collect();
         }
         u.picks = picks_path().and_then(|p| std::fs::read(p).ok()).map(|text| parse_picks(&text)).unwrap_or_default();
+        u.history = history_path().and_then(|p| std::fs::read(p).ok()).map(|text| parse_history(&text)).unwrap_or_default();
     }
     f(&mut u)
 }
@@ -628,12 +761,12 @@ fn boost(u: &Use) -> i32 {
     ((u.count as f64).ln_1p() * 60.0 * recency).min(240.0) as i32
 }
 
-/// The item was opened after `query` was typed: its use is counted ([`remember`]) and the choice is kept for those letters
-/// ([`remember_pick`]).
 pub(crate) fn remember_for(query: &str, item: &Item) {
-    // A directly entered address can contain private query parameters. Bookmarks still count as before.
     if item.section == Section::Web && matches!(item.target, Target::Url { .. }) {
         return;
+    }
+    if !matches!(item.target, Target::SearchHistory { .. } | Target::Info { .. } | Target::Extension { .. }) {
+        remember_query(query);
     }
     remember(item);
     remember_pick(query, &item.target);
@@ -653,6 +786,7 @@ pub(crate) fn remember(item: &Item) {
             | Target::Timer { .. }
             | Target::SnippetAction { .. }
             | Target::Info { .. }
+            | Target::SearchHistory { .. }
     ) {
         return;
     }
@@ -829,6 +963,7 @@ pub(crate) fn remember_pick(query: &str, target: &Target) {
             | Target::Timer { .. }
             | Target::SnippetAction { .. }
             | Target::Info { .. }
+            | Target::SearchHistory { .. }
     ) {
         return;
     }
@@ -1181,6 +1316,7 @@ pub enum Target {
     SnippetAction { key: String, body: Option<String> },
     Info { message: String },
     Command { does: commands::Does },
+    SearchHistory { query: String, last: u64 },
 }
 
 impl Target {
@@ -1202,14 +1338,15 @@ impl Target {
             Target::SnippetAction { key, .. } => format!("snip-act:{key}"),
             Target::Info { message } => format!("info:{message}"),
             Target::Command { does } => format!("command:{does:?}"),
+            Target::SearchHistory { query, .. } => format!("history:{}", fold(query)),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
-    /// A command for the open folder (`commands.rs`): typed for exactly this.
     Command,
+    History,
     Recent,
     /// The answer to a typed calculation: above everything else, without a header.
     Calc,
@@ -1479,8 +1616,7 @@ fn search(query: &str, engine: WebSearch, with_bookmarks: bool, index_on: bool, 
         return Found { items, index_building: false, index_off: false };
     }
     if fold(query.trim()).is_empty() {
-        // nothing typed: what was opened most lately, unless the setting says to show nothing (`quick_search_recent`)
-        return Found { items: if show_recent { recent() } else { Vec::new() }, index_building: false, index_off: false };
+        return Found { items: if show_recent { recent_with_history() } else { Vec::new() }, index_building: false, index_off: false };
     }
     let commands = here.map(|here| commands::found(query, here)).unwrap_or_default();
     if commands.alone {
@@ -1541,12 +1677,37 @@ pub(crate) fn recent_app_ids() -> Vec<(u64, String)> {
     }).collect())
 }
 
-/// What was opened most lately, for an empty query.
+pub(crate) fn recent_with_timestamps(limit: usize) -> Vec<(u64, Item)> {
+    let used: HashMap<String, Use> = with_usage(|m| m.clone());
+    let mut v: Vec<&Use> = used.values().filter(|u| !matches!(u.target, Target::Web { .. })).collect();
+    v.sort_by_key(|u| std::cmp::Reverse((u.last, boost(u))));
+    let installed = apps();
+    v.into_iter()
+        .filter(|u| !matches!(&u.target, Target::Path { path, .. } if !path.exists()))
+        .filter(|u| match &u.target {
+            Target::App { id, .. } => still_installed(id, &installed),
+            _ => true,
+        })
+        .take(limit)
+        .map(|u| {
+            (
+                u.last,
+                Item {
+                    target: u.target.clone(),
+                    title: u.title.clone(),
+                    detail: u.detail.clone(),
+                    section: Section::Recent,
+                    score: 0,
+                },
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn recent() -> Vec<Item> {
     let used: HashMap<String, Use> = with_usage(|m| m.clone());
     let mut v: Vec<&Use> = used.values().filter(|u| !matches!(u.target, Target::Web { .. })).collect();
     v.sort_by_key(|u| std::cmp::Reverse(boost(u)));
-    // a file deleted since is left out, and so is an app that is no longer installed (the usage memory kept FL Studio 2025 after it was replaced by 2026)
     let installed = apps();
     v.into_iter()
         .filter(|u| !matches!(&u.target, Target::Path { path, .. } if !path.exists()))
@@ -1557,6 +1718,63 @@ pub(crate) fn recent() -> Vec<Item> {
         .take(8)
         .map(|u| Item { target: u.target.clone(), title: u.title.clone(), detail: u.detail.clone(), section: Section::Recent, score: 0 })
         .collect()
+}
+
+pub(crate) fn recent_with_history() -> Vec<Item> {
+    let now = now_secs();
+    let mut out: Vec<Item> = search_history()
+        .into_iter()
+        .take(6)
+        .map(|h| Item {
+            title: h.query.clone(),
+            detail: format!("{} · Search", format_relative_age(h.last, now)),
+            target: Target::SearchHistory { query: h.query, last: h.last },
+            section: Section::History,
+            score: 0,
+        })
+        .collect();
+    out.extend(recent());
+    out
+}
+
+pub(crate) fn quick_system_action_items() -> Vec<Item> {
+    #[cfg(windows)]
+    let is_dark = rf_win::cmdpal::is_dark_mode();
+    #[cfg(not(windows))]
+    let is_dark = true;
+    [
+        rf_core::cmdpal::SystemAction::Lock,
+        rf_core::cmdpal::SystemAction::ToggleDarkMode,
+        rf_core::cmdpal::SystemAction::WindowsSettings,
+        rf_core::cmdpal::SystemAction::TaskManager,
+    ]
+    .into_iter()
+    .map(|action| {
+        let (title, _) = cmdpal::system_action_text(action, is_dark);
+        Item {
+            target: Target::SystemCmd { action },
+            title: title.to_string(),
+            detail: "Action".to_string(),
+            section: Section::System,
+            score: 0,
+        }
+    })
+    .collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn run_system_action(action: rf_core::cmdpal::SystemAction, cx: &mut App) {
+    cmdpal::run_system_action(action, cx);
+}
+
+#[cfg(windows)]
+pub(crate) fn system_action_icon(action: rf_core::cmdpal::SystemAction) -> L {
+    cmdpal::system_action_icon(action)
+}
+
+#[cfg(windows)]
+pub(crate) fn inline_smart_items(query: &str, exclude_hwnd: isize) -> Vec<Item> {
+    cmdpal::inline_smart_suggestions(query, exclude_hwnd)
 }
 
 /// The list for the window's first frame, or `None` when it is not there within `limit`: a file on a sleeping or network drive, or the
@@ -2027,7 +2245,7 @@ pub fn toggle(cx: &mut App) {
     // The recent list is read before the window is made, and the window opens as tall as it: opened with the search box alone, it
     // showed an empty box of the full height for a frame or two while it grew. The bar opens with an animation of its own.
     let show_recent = cx.try_global::<Settings>().is_some_and(|s| s.quick_search_recent);
-    let ready = if bar || !show_recent { None } else { list_within(FIRST_LIST_WAIT, recent) };
+    let ready = if bar || !show_recent { None } else { list_within(FIRST_LIST_WAIT, recent_with_history) };
     let first = if bar {
         size(px(bar_look::WIDTH + 2. * bar_look::MARGIN), px(bar_look::FIELD_H + 2. * bar_look::MARGIN))
     } else {
@@ -2416,20 +2634,35 @@ impl QuickSearch {
         }));
     }
 
-    /// Enter (`how` = Open), Ctrl+Enter (ShowInFolder), Shift+Enter (Preview).
-    /// Takes a recent item (`Some(row)`) or all of them off the list and out of the memory ([`forget`]); the rows go at once.
     fn forget_recent(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
         match row {
             Some(ix) => {
-                let Some(item) = self.items.get(ix).filter(|i| i.section == Section::Recent) else { return };
-                forget(Some(&item.target.key()));
-                self.items.remove(ix);
+                let Some(item) = self.items.get(ix) else { return };
+                match &item.target {
+                    Target::SearchHistory { query, .. } => {
+                        let q = query.clone();
+                        remove_history_query(&q);
+                        self.items.remove(ix);
+                    }
+                    _ if item.section == Section::Recent => {
+                        forget(Some(&item.target.key()));
+                        self.items.remove(ix);
+                    }
+                    _ => return,
+                }
             }
             None => {
                 forget(None);
                 self.items.retain(|i| i.section != Section::Recent);
             }
         }
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        cx.notify();
+    }
+
+    fn clear_history_rows(&mut self, cx: &mut Context<Self>) {
+        clear_search_history();
+        self.items.retain(|i| i.section != Section::History);
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
         cx.notify();
     }
@@ -2648,6 +2881,11 @@ impl QuickSearch {
                 cx.background_executor()
                     .spawn(async move { cmdpal::apply_snippet_action(&k, b.as_deref()) })
                     .detach();
+            }
+            (Target::SearchHistory { query, .. }, _) => {
+                self.pending_prefix = Some(query.clone());
+                cx.notify();
+                return;
             }
         }
         // (an answer has nothing to preview: every way of choosing it copies and closes)
@@ -2896,6 +3134,7 @@ fn close_later<T>(cx: &mut Context<T>) {
 pub(crate) fn section_title(s: Section) -> &'static str {
     match s {
         Section::Command => t!("Komutlar"),
+        Section::History => "Search history",
         Section::Recent => t!("Son kullanılanlar"),
         Section::Best => t!("En iyi eşleşme"),
         Section::Extensions => t!("Eklentiler"),
@@ -2956,6 +3195,7 @@ impl QuickSearch {
             Target::SnippetAction { .. } => L::FileText,
             Target::Info { .. } => L::Info,
             Target::Command { does } => does.icon(),
+            Target::SearchHistory { .. } => L::Clock,
         };
         let bar = self.bar;
         div()
@@ -3051,7 +3291,27 @@ impl Render for QuickSearch {
         for (ix, item) in items.iter().enumerate() {
             if last != Some(item.section) {
                 last = Some(item.section);
-                if item.section == Section::Recent {
+                if item.section == Section::History {
+                    list = list.child(
+                        h_flex()
+                            .px_2()
+                            .pt_2()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(div().flex_1().child(section_title(item.section)))
+                            .child(
+                                rf_ui::a11y::button(div().id("qs-clear-history"), "Clear history")
+                                    .px_1()
+                                    .rounded(theme::RADIUS_SM)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                                    .child("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| this.clear_history_rows(cx))),
+                            ),
+                    );
+                    child += 1;
+                } else if item.section == Section::Recent {
                     // "Temizle": the recent list and what was typed are forgotten (issue 1230)
                     list = list.child(
                         h_flex()
@@ -3105,7 +3365,7 @@ impl Render for QuickSearch {
                 ""
             };
             let icon = self.icon(item, &p, cx);
-            let recent = item.section == Section::Recent;
+            let recent = matches!(item.section, Section::Recent | Section::History);
             list = list.child(
                 rf_ui::a11y::option(h_flex().id(("qs", ix)), title.clone(), sel)
                     .group("qs-row")
@@ -3347,7 +3607,7 @@ impl Render for QuickSearch {
                             close_later(cx);
                         }
                     }
-                    "delete" if m.shift && this.items.get(this.selected).is_some_and(|i| i.section == Section::Recent) => {
+                    "delete" if m.shift && this.items.get(this.selected).is_some_and(|i| matches!(i.section, Section::Recent | Section::History)) => {
                         cx.stop_propagation();
                         let ix = this.selected;
                         this.forget_recent(Some(ix), cx);
@@ -4176,6 +4436,25 @@ mod pick_tests {
         assert!(!moved_past_drag_threshold(origin, point(px(104.), px(204.))));
         assert!(moved_past_drag_threshold(origin, point(px(109.), px(200.))));
         assert!(moved_past_drag_threshold(origin, point(px(105.), px(204.))));
+    }
+
+    #[test]
+    fn search_history_deduplicates_caps_and_formats_ages() {
+        use super::{MAX_SEARCH_HISTORY, SearchHistoryEntry, format_relative_age, note_history_in};
+        let mut h: Vec<SearchHistoryEntry> = Vec::new();
+        assert!(!note_history_in(&mut h, "   ", 1000));
+        for i in 0..(MAX_SEARCH_HISTORY + 5) {
+            assert!(note_history_in(&mut h, &format!("query {i}"), 1000 + i as u64));
+        }
+        assert_eq!(h.len(), MAX_SEARCH_HISTORY);
+        assert!(note_history_in(&mut h, "  QUERY 10  ", 5000));
+        assert_eq!(h[0].query, "QUERY 10");
+        assert_eq!(h[0].count, 2);
+        assert_eq!(h.len(), MAX_SEARCH_HISTORY);
+        assert_eq!(format_relative_age(1000, 1020), "Just now");
+        assert_eq!(format_relative_age(1000, 2500), "25 minutes ago");
+        assert_eq!(format_relative_age(1000, 15_400), "4 hours ago");
+        assert_eq!(format_relative_age(1000, 87_400), "1 day ago");
     }
 
     #[test]
