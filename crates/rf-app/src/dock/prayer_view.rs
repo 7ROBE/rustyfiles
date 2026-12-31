@@ -82,7 +82,7 @@ impl PrayerView {
         self.anim = Some((Instant::now(), true));
         self.adhkar_cat = prayer_state::suggested_adhkar_category();
         self.city_focused = false;
-        prayer_state::recompute_now(cx);
+        cx.defer(prayer_state::recompute_now);
         self.start_ticker(cx);
         cx.notify();
     }
@@ -129,7 +129,7 @@ impl PrayerView {
                     if !me.shown {
                         return false;
                     }
-                    prayer_state::recompute_now(cx);
+                    cx.defer(prayer_state::recompute_now);
                     cx.notify();
                     true
                 });
@@ -189,8 +189,10 @@ impl PrayerView {
         self.city_input.clear();
         self.city_search_results.clear();
         self.city_focused = false;
-        crate::settings::update(cx, |s| s.dock_prayer_city = city);
-        prayer_state::start_or_reload(cx);
+        cx.defer(move |cx| {
+            crate::settings::update(cx, |s| s.dock_prayer_city = city);
+            prayer_state::start_or_reload(cx);
+        });
         cx.notify();
     }
 
@@ -702,8 +704,10 @@ impl PrayerView {
                     .text_color(if active { gold } else { text })
                     .child(lbl)
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        crate::settings::update(cx, |st| st.dock_prayer_place = pl);
-                        super::host::refresh_widget_places(cx);
+                        cx.defer(move |cx| {
+                            crate::settings::update(cx, |st| st.dock_prayer_place = pl);
+                            super::host::refresh_widget_places(cx);
+                        });
                         cx.notify();
                     })),
             );
@@ -797,7 +801,7 @@ impl PrayerView {
                     .child(lbl)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         crate::settings::update(cx, |st| st.dock_prayer_hijri_offset = off);
-                        prayer_state::recompute_now(cx);
+                        cx.defer(prayer_state::recompute_now);
                         cx.notify();
                     })),
             );
@@ -928,8 +932,10 @@ impl PrayerView {
                                 if s.dock_prayer_asr_hanafi { "العصر: حنفي" } else { "العصر: الجمهور" },
                                 s.dock_prayer_asr_hanafi,
                                 Box::new(|cx| {
-                                    crate::settings::update(cx, |st| st.dock_prayer_asr_hanafi = !st.dock_prayer_asr_hanafi);
-                                    prayer_state::recompute_now(cx);
+                                    cx.defer(|cx| {
+                                        crate::settings::update(cx, |st| st.dock_prayer_asr_hanafi = !st.dock_prayer_asr_hanafi);
+                                        prayer_state::recompute_now(cx);
+                                    });
                                 }),
                             ))
                             .child(toggle_chip(
@@ -937,9 +943,11 @@ impl PrayerView {
                                 if s.dock_prayer_12h { "النظام: 12 ساعة (ص/م)" } else { "النظام: 24 ساعة" },
                                 s.dock_prayer_12h,
                                 Box::new(|cx| {
-                                    crate::settings::update(cx, |st| st.dock_prayer_12h = !st.dock_prayer_12h);
-                                    prayer_state::recompute_now(cx);
-                                    super::host::refresh_widget_places(cx);
+                                    cx.defer(|cx| {
+                                        crate::settings::update(cx, |st| st.dock_prayer_12h = !st.dock_prayer_12h);
+                                        prayer_state::recompute_now(cx);
+                                        super::host::refresh_widget_places(cx);
+                                    });
                                 }),
                             ))
                             .child(toggle_chip(

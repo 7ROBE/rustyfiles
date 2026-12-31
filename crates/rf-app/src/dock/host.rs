@@ -814,9 +814,11 @@ pub fn refresh_widget_places(cx: &mut App) {
     for island in right_islands(cx) {
         island.update(cx, |v, cx| v.drives_changed(cx));
     }
-    super::panel::place_again(super::panel::WEATHER, cx);
-    super::panel::place_again(super::panel::PRAYER, cx);
-    cx.refresh_windows();
+    cx.defer(|cx| {
+        super::panel::place_again(super::panel::WEATHER, cx);
+        super::panel::place_again(super::panel::PRAYER, cx);
+        cx.refresh_windows();
+    });
 }
 
 /// True when Weather & Prayer Times placed on the left should live on their own standalone
@@ -1087,17 +1089,19 @@ pub(super) fn leading_width_on(mon: MonId, cx: &App) -> f32 {
     plan::leading_width(d.widths.left, d.widths.middle, width)
 }
 
-/// START is placed by its leading row, not the right edge of the app row or a missing left window (issue 1939).
-pub(super) fn start_anchor(cx: &App) -> Option<Rect> {
-    let mon = active(cx);
-    let kind = leading_kind(cx);
+pub(super) fn start_anchor_on(mon: MonId, cx: &App) -> Option<Rect> {
+    let kind = if leading_is_merged(mon, cx) { Kind::Middle } else { Kind::Left };
     let glass = visible_glass_rect_on(mon, kind, cx)?;
-    if kind == Kind::Left { return Some(glass); }
-    // A dock that stays low while Start is open is narrower than the layout's (`compact_wanted`): placed from the layout's glass, the
-    // panel stood far to the left of the island. One that grows is as wide as the layout says by the time the panel is open.
+    if kind == Kind::Left {
+        return Some(glass);
+    }
     let shift = if super::thin::keep_thin_on_hover(mon, cx) { cx.try_global::<Host>()?.dock(mon)?.lead_shift } else { 0 };
     let glass = plan::begun_later(glass, dock_edge(cx), shift);
     Some(plan::leading_rect(glass, dock_edge(cx), leading_width_on(mon, cx), dock_unit_on(mon, cx)?))
+}
+
+pub(super) fn start_anchor(cx: &App) -> Option<Rect> {
+    start_anchor_on(active(cx), cx)
 }
 
 /// The glass of this monitor's dock that is FULL height, as one rectangle: what a window docked to the band's edge is measured against

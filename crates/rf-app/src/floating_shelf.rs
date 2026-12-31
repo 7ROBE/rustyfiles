@@ -33,7 +33,9 @@ pub fn is_open(cx: &App) -> bool {
 pub fn close(cx: &mut App) {
     let Some(active) = cx.try_global::<ActiveFloatingShelf>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveFloatingShelf>();
-    let _ = active.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = active.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 pub fn toggle(cx: &mut App) {
@@ -101,6 +103,7 @@ struct FloatingShelfView {
     press: Option<PressState>,
     dragging: bool,
     copied: bool,
+    focus: FocusHandle,
     frame_dark: Option<bool>,
     acrylic_seen: bool,
     glass: crate::glass_watch::WindowGlass,
@@ -108,6 +111,8 @@ struct FloatingShelfView {
 
 impl FloatingShelfView {
     fn new(hwnd: isize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         window.on_window_should_close(cx, |_, cx| {
             if cx.has_global::<ActiveFloatingShelf>() {
                 cx.remove_global::<ActiveFloatingShelf>();
@@ -120,6 +125,7 @@ impl FloatingShelfView {
             press: None,
             dragging: false,
             copied: false,
+            focus,
             frame_dark: None,
             acrylic_seen: crate::theme::properties_acrylic(),
             glass: Default::default(),
@@ -199,6 +205,16 @@ impl Render for FloatingShelfView {
             .size_full()
             .bg(p.window_bg)
             .text_color(p.text)
+            .track_focus(&self.focus)
+            .on_key_down(|ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if cx.has_global::<ActiveFloatingShelf>() {
+                        cx.remove_global::<ActiveFloatingShelf>();
+                    }
+                    window.remove_window();
+                }
+            })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if this.dragging {
                     return;
@@ -269,7 +285,12 @@ impl Render for FloatingShelfView {
                             .hover(|s| s.bg(p.danger).text_color(gpui::white()))
                             .cursor_pointer()
                             .child(Icon::new(L::X).size(px(12.)))
-                            .on_click(|_, _, cx| close(cx)),
+                            .on_click(|_, window, cx| {
+                                if cx.has_global::<ActiveFloatingShelf>() {
+                                    cx.remove_global::<ActiveFloatingShelf>();
+                                }
+                                window.remove_window();
+                            }),
                     ),
             )
             // Body
@@ -332,8 +353,6 @@ impl Render for FloatingShelfView {
                                         Pick::Toggle
                                     } else if ev.modifiers.shift {
                                         Pick::Range
-                                    } else if this.shelf.is_selected(&p_down) {
-                                        Pick::Only
                                     } else {
                                         Pick::Only
                                     };

@@ -1806,7 +1806,14 @@ pub fn main() {
         let rest: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(convert_table::run(&rest));
     }
-    // `--shell-probe`: what the shell host finds, windowless and read-only, before anything else is done (see shell::probe)
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(rf_win::drive_tools::FORMAT_RUN_ARG) {
+        let code = std::env::args()
+            .nth(2)
+            .map(|p| rf_win::drive_tools::run_format_request(&p))
+            .unwrap_or(1);
+        std::process::exit(code);
+    }
     if std::env::args().nth(1).as_deref() == Some(shell::probe::ARG) {
         std::process::exit(shell::probe::run());
     }

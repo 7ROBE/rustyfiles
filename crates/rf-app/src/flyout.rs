@@ -42,11 +42,12 @@ pub fn is_open(cx: &App) -> bool {
     cx.try_global::<Host>().is_some_and(|h| h.window.is_some())
 }
 
-/// Closes the open flyout, if any.
 pub fn close(cx: &mut App) {
     if let Some((w, owner)) = host(cx).window.take() {
         crate::fluent_menu::end_active_look(owner, cx);
-        let _ = w.update(cx, |_, window, _| window.remove_window());
+        cx.defer(move |cx| {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+        });
     }
 }
 

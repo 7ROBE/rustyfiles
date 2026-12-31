@@ -51,7 +51,9 @@ impl Global for ActiveFormat {}
 pub fn close_format(cx: &mut App) {
     let Some(win) = cx.try_global::<ActiveFormat>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveFormat>();
-    let _ = win.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = win.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Opens the natively draggable HyperGlass Format Drive window for drive `letter` (e.g. `'E'`).
@@ -188,7 +190,12 @@ impl FormatDriveView {
                 .background_executor()
                 .spawn(async move {
                     let res = drive_tools::format_volume(&opts);
-                    let refreshed = if res.is_ok() { drive_tools::inspect_volume(letter) } else { None };
+                    let refreshed = if res.is_ok() {
+                        rf_win::shell::notify_updated(std::path::Path::new(&format!("{letter}:\\")));
+                        drive_tools::inspect_volume(letter)
+                    } else {
+                        None
+                    };
                     (res, refreshed)
                 })
                 .await;
@@ -510,7 +517,9 @@ impl Global for ActiveMapDrive {}
 pub fn close_map_drive(cx: &mut App) {
     let Some(win) = cx.try_global::<ActiveMapDrive>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveMapDrive>();
-    let _ = win.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = win.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Opens the natively draggable HyperGlass Map / Disconnect Network Drive window.

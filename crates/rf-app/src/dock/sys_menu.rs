@@ -236,11 +236,21 @@ pub fn open(mon: MonId, glass: Rc<RefCell<IslandGlass>>, cx: &mut App) {
     .detach();
 }
 
+fn anchor_glass(merged: bool, left: Option<Rect>, middle: Option<Rect>, leading: Option<Rect>) -> Option<Rect> {
+    if merged {
+        leading.or(middle).or(left)
+    } else {
+        left.or(middle)
+    }
+}
+
 fn basis_of(mon: MonId, cx: &App) -> Option<Basis> {
     let (scale, work) = host::monitor_work(cx)?;
-    // (with Start and the apps on one island there is no left glass: the logo is at the start of the middle one, and without this
-    // the right click and Win+X did nothing there)
-    let glass = host::visible_glass_rect_on(mon, Kind::Left, cx).or_else(|| host::visible_glass_rect_on(mon, Kind::Middle, cx))?;
+    let merged = host::leading_is_merged(mon, cx);
+    let left = host::visible_glass_rect_on(mon, Kind::Left, cx);
+    let middle = host::visible_glass_rect_on(mon, Kind::Middle, cx);
+    let leading = merged.then(|| host::start_anchor_on(mon, cx)).flatten();
+    let glass = anchor_glass(merged, left, middle, leading)?;
     Some(Basis { scale, work, glass, edge: host::dock_edge(cx) })
 }
 
@@ -1012,7 +1022,8 @@ impl Render for MenuView {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: the toolkit's glob brings a `test` macro that would shadow `#[test]`)
-    use super::{Act, PAD, SEPARATOR_H, height, letter_act, letter_power, rows, scroll_child_index, step_index};
+    use super::{Act, PAD, SEPARATOR_H, anchor_glass, height, letter_act, letter_power, rows, scroll_child_index, step_index};
+    use rf_win::dock::layout::Rect;
     use rf_win::dock::power::Action as PowerAction;
 
     #[test]
@@ -1069,5 +1080,16 @@ mod tests {
         assert_eq!(scroll_child_index(&rows, 9), 10);
         // Last row (Power, group 3) has 3 separators before it.
         assert_eq!(scroll_child_index(&rows, rows.len() - 1), rows.len() - 1 + 3);
+    }
+
+    #[test]
+    fn anchor_glass_ignores_detached_left_widgets_when_merged() {
+        let widget = Rect::new(12, 1340, 220, 1388);
+        let middle = Rect::new(900, 1330, 1700, 1388);
+        let leading = Rect::new(900, 1330, 1140, 1388);
+        assert_eq!(anchor_glass(true, Some(widget), Some(middle), Some(leading)), Some(leading));
+        assert_eq!(anchor_glass(true, Some(widget), Some(middle), None), Some(middle));
+        assert_eq!(anchor_glass(false, Some(widget), Some(middle), Some(leading)), Some(widget));
+        assert_eq!(anchor_glass(false, None, Some(middle), None), Some(middle));
     }
 }

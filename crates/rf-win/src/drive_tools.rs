@@ -138,24 +138,163 @@ pub fn build_format_args(opts: &FormatOptions, sys_drive: char) -> anyhow::Resul
     Ok(args)
 }
 
-/// Builds the `/d /c "..."` parameter string for launching `format.com` through elevated `cmd.exe`.
-///
-/// WHY `cmd.exe` instead of `ShellExecuteExW("runas", "format.com")`: Windows' `comfile` registry
-/// class has no `runas` verb, so calling `ShellExecuteExW("runas", format.com)` fails with
-/// `SE_ERR_NOASSOC` ("This file does not have an app associated with it"). `cmd.exe` is an `.exe`
-/// (`exefile`), which always supports `runas`. Pure.
-pub fn build_cmd_format_params(format_exe: &Path, args: &[String], log_path: &Path) -> String {
-    let quoted_args = args
-        .iter()
-        .map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() })
+pub fn format_raw_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if let Some(label) = a.strip_prefix("/V:") {
+                if label.contains(' ') {
+                    format!("/V:\"{label}\"")
+                } else {
+                    a.clone()
+                }
+            } else if a.contains(' ') {
+                format!("\"{a}\"")
+            } else {
+                a.clone()
+            }
+        })
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+}
+
+pub fn build_cmd_format_params(format_exe: &Path, args: &[String], log_path: &Path) -> String {
+    let quoted_args = format_raw_args(args);
     format!(
         "/d /c \"\"{}\" {} > \"{}\" 2>&1\"",
         format_exe.display(),
         quoted_args,
         log_path.display()
     )
+}
+
+pub const FORMAT_RUN_ARG: &str = "--format-run";
+
+fn encode_format_request(opts: &FormatOptions, log_path: &Path) -> String {
+    let alloc = opts.allocation_bytes.map_or(String::new(), |a| a.to_string());
+    let fs = match opts.fs {
+        FormatFs::Ntfs => "NTFS",
+        FormatFs::ExFat => "exFAT",
+        FormatFs::Fat32 => "FAT32",
+    };
+    let clean_label = sanitize_volume_label(&opts.label, opts.fs);
+    format!(
+        "letter={}\nfs={fs}\nlabel={clean_label}\nalloc={alloc}\nquick={}\nlog={}\n",
+        opts.letter.to_ascii_uppercase(),
+        if opts.quick { 1 } else { 0 },
+        log_path.display(),
+    )
+}
+
+fn parse_format_request(text: &str) -> anyhow::Result<(FormatOptions, PathBuf)> {
+    let mut letter = None;
+    let mut fs = None;
+    let mut label = String::new();
+    let mut allocation_bytes = None;
+    let mut quick = true;
+    let mut log_path = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k {
+            "letter" => letter = v.chars().next(),
+            "fs" => {
+                fs = match v {
+                    "NTFS" => Some(FormatFs::Ntfs),
+                    "exFAT" => Some(FormatFs::ExFat),
+                    "FAT32" => Some(FormatFs::Fat32),
+                    _ => None,
+                };
+            }
+            "label" => label = v.to_string(),
+            "alloc" if !v.is_empty() => allocation_bytes = v.parse::<u32>().ok(),
+            "quick" => quick = v == "1",
+            "log" if !v.is_empty() => log_path = Some(PathBuf::from(v)),
+            _ => {}
+        }
+    }
+    let letter = letter.ok_or_else(|| anyhow::anyhow!("Missing drive letter"))?;
+    let fs = fs.ok_or_else(|| anyhow::anyhow!("Missing filesystem"))?;
+    let log_path = log_path.ok_or_else(|| anyhow::anyhow!("Missing log path"))?;
+    Ok((FormatOptions { letter, fs, label, allocation_bytes, quick }, log_path))
+}
+
+fn run_format_direct(opts: &FormatOptions, log_path: &Path) -> i32 {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let args = match build_format_args(opts, system_drive_letter()) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = std::fs::write(log_path, format!("{e}\n"));
+            return 1;
+        }
+    };
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let format_exe = sys_root.join(r"System32\format.com");
+    let raw = format_raw_args(&args);
+    match Command::new(&format_exe)
+        .raw_arg(&raw)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        Ok(out) => {
+            let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len() + 1);
+            combined.extend_from_slice(&out.stdout);
+            if !out.stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                combined.extend_from_slice(&out.stderr);
+            }
+            let _ = std::fs::write(log_path, combined);
+            out.status.code().unwrap_or(1)
+        }
+        Err(e) => {
+            let _ = std::fs::write(log_path, format!("Failed to run format.com: {e}\n"));
+            1
+        }
+    }
+}
+
+pub fn run_format_request(req_path: &str) -> i32 {
+    let p = PathBuf::from(req_path);
+    let content = std::fs::read_to_string(&p);
+    let _ = std::fs::remove_file(&p);
+    let Ok(text) = content else {
+        return 1;
+    };
+    let Ok((opts, log_path)) = parse_format_request(&text) else {
+        return 1;
+    };
+    run_format_direct(&opts, &log_path)
+}
+
+fn current_process_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret,
+        );
+        let _ = CloseHandle(token);
+        ok.is_ok() && elev.TokenIsElevated != 0
+    }
 }
 
 fn summarize_format_log(raw: &str) -> Option<String> {
@@ -226,9 +365,6 @@ pub fn inspect_volume(letter: char) -> Option<VolumeInfo> {
     })
 }
 
-/// Formats `opts.letter` via elevated `cmd.exe /d /c format.com` (blocking — call off the UI thread).
-/// Refuses protected system drives. Waits for completion and returns an error (including `format.com`'s
-/// diagnostic line if available) if UAC is cancelled or formatting fails.
 pub fn format_volume(opts: &FormatOptions) -> anyhow::Result<()> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
@@ -236,49 +372,65 @@ pub fn format_volume(opts: &FormatOptions) -> anyhow::Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::{PCWSTR, w};
 
-    let args = build_format_args(opts, system_drive_letter())?;
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let cmd_exe = sys_root.join(r"System32\cmd.exe");
-    let format_exe = sys_root.join(r"System32\format.com");
+    let _ = build_format_args(opts, system_drive_letter())?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let log_path = std::env::temp_dir().join(format!("rf-fmt-{}-{stamp}.log", std::process::id()));
+    let pid = std::process::id();
+    let log_path = std::env::temp_dir().join(format!("rf-fmt-{pid}-{stamp}.log"));
     let _ = std::fs::remove_file(&log_path);
 
-    let param_str = build_cmd_format_params(&format_exe, &args, &log_path);
-    let exe_w = crate::wide::wide(&cmd_exe);
-    let params_w = crate::wide::wide(&param_str);
+    let exit_code = if current_process_elevated() {
+        run_format_direct(opts, &log_path) as u32
+    } else {
+        let req_path = std::env::temp_dir().join(format!("rf-fmt-{pid}-{stamp}.req"));
+        std::fs::write(&req_path, encode_format_request(opts, &log_path))?;
+        let self_exe = std::env::current_exe().map_err(|e| {
+            let _ = std::fs::remove_file(&req_path);
+            let _ = std::fs::remove_file(&log_path);
+            anyhow::anyhow!("Cannot locate rustyfiles.exe: {e}")
+        })?;
+        let param_str = format!("{FORMAT_RUN_ARG} \"{}\"", req_path.display());
+        let exe_w = crate::wide::wide(&self_exe);
+        let params_w = crate::wide::wide(&param_str);
 
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(exe_w.as_ptr()),
-        lpParameters: PCWSTR(params_w.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe_w.as_ptr()),
+            lpParameters: PCWSTR(params_w.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if let Err(e) = unsafe { ShellExecuteExW(&mut sei) } {
+            let _ = std::fs::remove_file(&req_path);
+            let _ = std::fs::remove_file(&log_path);
+            anyhow::bail!("Elevation cancelled or failed: {e}");
+        }
+        let proc = sei.hProcess;
+        if proc.is_invalid() {
+            let _ = std::fs::remove_file(&req_path);
+            let _ = std::fs::remove_file(&log_path);
+            anyhow::bail!("Format helper did not start");
+        }
+        unsafe { WaitForSingleObject(proc, INFINITE) };
+        let mut code = 1u32;
+        let _ = unsafe { GetExitCodeProcess(proc, &mut code) };
+        let _ = unsafe { CloseHandle(proc) };
+        let _ = std::fs::remove_file(&req_path);
+        code
     };
-    unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| anyhow::anyhow!("Elevation cancelled or failed: {e}"))?;
-    let proc = sei.hProcess;
-    if proc.is_invalid() {
-        let _ = std::fs::remove_file(&log_path);
-        anyhow::bail!("Format process did not start");
-    }
-    unsafe { WaitForSingleObject(proc, INFINITE) };
-    let mut exit_code = 1u32;
-    let _ = unsafe { GetExitCodeProcess(proc, &mut exit_code) };
-    let _ = unsafe { CloseHandle(proc) };
-    let log_text = std::fs::read_to_string(&log_path).ok();
+    let log_text = std::fs::read(&log_path)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
     let _ = std::fs::remove_file(&log_path);
     if exit_code != 0 {
         if let Some(detail) = log_text.as_deref().and_then(summarize_format_log) {
             anyhow::bail!("{detail}");
         }
-        anyhow::bail!("format.com exited with code {exit_code}");
+        anyhow::bail!("Format exited with code {exit_code}");
     }
     Ok(())
 }
@@ -452,7 +604,17 @@ mod tests {
             &args_64k,
             Path::new(r"C:\Users\D H O\AppData\Local\Temp\rf-fmt.log"),
         );
-        assert!(cmd.starts_with("/d /c \"\"C:\\Windows\\System32\\format.com\" F: /FS:exFAT \"/V:New Volume\" /A:64K /Q /X /Y > \"C:\\Users\\D H O\\AppData\\Local\\Temp\\rf-fmt.log\" 2>&1\""));
+        assert!(cmd.starts_with("/d /c \"\"C:\\Windows\\System32\\format.com\" F: /FS:exFAT /V:\"New Volume\" /A:64K /Q /X /Y > \"C:\\Users\\D H O\\AppData\\Local\\Temp\\rf-fmt.log\" 2>&1\""));
+        assert_eq!(format_raw_args(&args_64k), "F: /FS:exFAT /V:\"New Volume\" /A:64K /Q /X /Y");
+        let log = Path::new(r"C:\Users\D H O\AppData\Local\Temp\rf-fmt-test.log");
+        let enc = encode_format_request(&ok_64k, log);
+        let (parsed, parsed_log) = parse_format_request(&enc).unwrap();
+        assert_eq!(parsed.letter, 'F');
+        assert_eq!(parsed.fs, FormatFs::ExFat);
+        assert_eq!(parsed.label, "New Volume");
+        assert_eq!(parsed.allocation_bytes, Some(65536));
+        assert!(parsed.quick);
+        assert_eq!(parsed_log, log);
     }
 
     #[test]

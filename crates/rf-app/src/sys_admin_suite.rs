@@ -192,7 +192,9 @@ impl Global for ActiveAdminSuite {}
 pub fn close(cx: &mut App) {
     let Some(win) = cx.try_global::<ActiveAdminSuite>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveAdminSuite>();
-    let _ = win.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = win.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 pub fn open_tab(tab: AdminTab, cx: &mut App) {

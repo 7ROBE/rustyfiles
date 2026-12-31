@@ -85,9 +85,11 @@ pub fn is_snap_layouts_open(cx: &App) -> bool {
 pub fn close_snap_layouts(cx: &mut App) {
     let Some(active) = cx.try_global::<ActiveSnapLayouts>().map(|a| a.handle) else { return };
     cx.remove_global::<ActiveSnapLayouts>();
-    let _ = active.update(cx, |v, window, _| {
-        v.popup = None;
-        window.remove_window();
+    cx.defer(move |cx| {
+        let _ = active.update(cx, |v, window, _| {
+            v.popup = None;
+            window.remove_window();
+        });
     });
 }
 
@@ -542,10 +544,12 @@ impl Global for ActiveSnapAssist {}
 pub fn close_snap_assist(cx: &mut App) {
     let Some(active) = cx.try_global::<ActiveSnapAssist>().map(|a| a.handle) else { return };
     cx.remove_global::<ActiveSnapAssist>();
-    let _ = active.update(cx, |v, window, _| {
-        v.thumbs = None;
-        v.popup = None;
-        window.remove_window();
+    cx.defer(move |cx| {
+        let _ = active.update(cx, |v, window, _| {
+            v.thumbs = None;
+            v.popup = None;
+            window.remove_window();
+        });
     });
 }
 
@@ -1185,7 +1189,9 @@ impl Global for ActiveZoneEditor {}
 pub fn close_zone_editor(cx: &mut App) {
     let Some(active) = cx.try_global::<ActiveZoneEditor>().map(|a| a.handle) else { return };
     cx.remove_global::<ActiveZoneEditor>();
-    let _ = active.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = active.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Opens the interactive full-screen HyperGlass Visual Zone & Layout Editor on the primary monitor.

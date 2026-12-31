@@ -253,7 +253,9 @@ impl Global for ActiveHub {}
 pub fn close(cx: &mut App) {
     let Some(win) = cx.try_global::<ActiveHub>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveHub>();
-    let _ = win.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = win.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Opens (or focuses & navigates) the standalone draggable HyperGlass Windows Settings Hub.

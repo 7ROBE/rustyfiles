@@ -335,6 +335,11 @@ fn quietly(
         tracker.failures.lock().unwrap().clear();
         let r = run(&items, FOF_NOERRORUI.0 as u32, tracker.clone());
         let failures = std::mem::take(&mut *tracker.failures.lock().unwrap());
+        if let Err(e) = &r
+            && e.downcast_ref::<windows::core::Error>().is_some_and(|w| declined(w.code()))
+        {
+            return Ok(false);
+        }
         if failures.is_empty() || tracker.cancel.load(Ordering::Relaxed) {
             return r;
         }
@@ -475,7 +480,12 @@ fn recycle_what_fits(
 /// the big one was announced "not recycled", refused, and then TRIED AGAIN with the "recycled" word and deleted for good, and the
 /// small one before it, announced "recycled", did not reach the bin either. So an item larger than its drive's bin takes is set
 /// aside BEFORE the engine sees anything (`bin_accepts`, the same rule as the fast Recycle Bin's), and asked about with the rest.
-fn recycle_asking(paths: &[PathBuf], tracker: &Arc<Tracker>, run: impl Fn(&[PathBuf], bool) -> anyhow::Result<bool>) -> anyhow::Result<bool> {
+fn recycle_asking(
+    paths: &[PathBuf],
+    tracker: &Arc<Tracker>,
+    run: impl Fn(&[PathBuf], bool) -> anyhow::Result<bool>,
+    run_confirmed_permanent: impl Fn(&[PathBuf]) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
     let (too_large, fits): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| too_large_for_bin(p));
     if !too_large.is_empty() {
         log::info!("recycle: {} item(s) larger than the Recycle Bin takes are asked about before anything is deleted", too_large.len());
@@ -496,6 +506,12 @@ fn recycle_asking(paths: &[PathBuf], tracker: &Arc<Tracker>, run: impl Fn(&[Path
     tracker.spare_unrecyclable.store(false, Ordering::Relaxed);
     if spared.is_empty() || tracker.cancel.load(Ordering::Relaxed) || !matches!(result, Ok(true)) {
         return result;
+    }
+    if let Some(ask) = &tracker.confirm_permanent {
+        if !ask(&spared) {
+            return Ok(false);
+        }
+        return run_confirmed_permanent(&spared);
     }
     run(&spared, true)
 }
@@ -633,10 +649,18 @@ fn delete_regular(paths: &[PathBuf], permanent: bool, flags: u32, tracker: Arc<T
         if permanent {
             return run_once(paths, flags | extra, tracker);
         }
-        recycle_asking(paths, &tracker, |items, ask| {
-            let flags = if ask { flags & !(FOF_NOCONFIRMATION.0 as u32) } else { flags };
-            run_once(items, flags | extra, tracker.clone())
-        })
+        recycle_asking(
+            paths,
+            &tracker,
+            |items, ask| {
+                let flags = if ask { flags & !(FOF_NOCONFIRMATION.0 as u32) } else { flags };
+                run_once(items, flags | extra, tracker.clone())
+            },
+            |items| {
+                let perm_flags = FOF_NOCONFIRMATION.0 as u32 | FOF_SILENT.0 as u32 | extra;
+                run_once(items, perm_flags, tracker.clone())
+            },
+        )
     };
     // The pass with the engine's own windows, for what needs administrator rights, asks no second "Are you sure?": the first pass
     // asked it already (issue 1498: a permanent delete in C:\ asked it twice before Windows' admin window and UAC). The elevation
@@ -1005,11 +1029,8 @@ pub struct Tracker {
     /// Asked (on the worker thread, blocking) before a copy that does not fit: the destination, the bytes needed and the bytes free.
     /// Without it the copy starts anyway.
     pub no_room: Option<Box<dyn Fn(&Path, u64, u64) -> NoRoom + Send + Sync>>,
-    /// Gives the operation's card a new title (from any thread), when the work turns out to be other than it said: a recycle
-    /// that Windows does as a permanent delete (issue 1442).
     pub retitle: Option<Box<dyn Fn(String) + Send + Sync>>,
-    /// Set for a pass to the Recycle Bin that must stop at an item the bin will not take (`recycle_asking`), and the items it
-    /// stopped at.
+    pub confirm_permanent: Option<Box<dyn Fn(&[PathBuf]) -> bool + Send + Sync>>,
     pub spare_unrecyclable: AtomicBool,
     pub unrecyclable: std::sync::Mutex<Vec<PathBuf>>,
     /// The names items arrive under when that is not the name they have now, by where they are now (issue 5266: Undo of a move that
@@ -1086,6 +1107,7 @@ impl Tracker {
             in_use: None,
             no_room: None,
             retitle: None,
+            confirm_permanent: None,
             spare_unrecyclable: AtomicBool::new(false),
             unrecyclable: Default::default(),
             names: Default::default(),
@@ -1229,8 +1251,11 @@ fn perform_tracked(op: &IFileOperation, tracker: Arc<Tracker>, life: Arc<Life>) 
     let cookie = unsafe { op.Advise(&sink)? };
     let r = life.while_working(&tracker.cancel, || -> anyhow::Result<bool> {
         unsafe {
-            op.PerformOperations()?;
-            Ok(!op.GetAnyOperationsAborted()?.as_bool())
+            match op.PerformOperations() {
+                Ok(()) => Ok(!op.GetAnyOperationsAborted()?.as_bool()),
+                Err(e) if declined(e.code()) => Ok(false),
+                Err(e) => Err(e.into()),
+            }
         }
     });
     unsafe {

@@ -309,6 +309,32 @@ pub(crate) async fn settle_in_use(paths: Vec<PathBuf>, why: &'static str, skip: 
     }
 }
 
+pub(crate) async fn ask_permanent_delete(paths: Vec<PathBuf>, total_bytes: u64, handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
+    use crate::prompt::{Kind, Rich};
+    use rf_ui::IconName as L;
+    let first = paths.first();
+    let name = first.map(|p| rf_core::history::display_name(p)).unwrap_or_default();
+    let place = first.and_then(|p| p.parent()).map(|d| SharedString::from(d.display().to_string()));
+    let size_text = rf_core::format::size(total_bytes);
+    let (item_name, item_place) = if paths.len() == 1 {
+        (SharedString::from(name), place)
+    } else {
+        (SharedString::from(format!("{} items", paths.len())), place)
+    };
+    let msg = if paths.len() == 1 {
+        format!("The Recycle Bin cannot accept this item.\nSize: {size_text}\n\nDelete it permanently? This cannot be undone.")
+    } else {
+        format!("The Recycle Bin cannot accept these {} items.\nTotal size: {size_text}\n\nDelete them permanently? This cannot be undone.", paths.len())
+    };
+    let icon = if paths.len() == 1 && first.is_some_and(|p| p.is_dir()) { L::Folder } else { L::File };
+    let rich = Rich { symbol: L::Trash, item: (icon, item_name, item_place), list: None };
+    let labels = vec![("Delete permanently".into(), Kind::Danger), ("Cancel".into(), Kind::Normal)];
+    let Ok(rx) = handle.update(cx, |_, window, cx| crate::prompt::pick_rich("Delete permanently?", msg, Some(rich), labels, window, cx)) else {
+        return false;
+    };
+    matches!(rx.await, Ok(0))
+}
+
 /// The question before a copy into `folder` that does not fit on its disk.
 pub(crate) async fn ask_no_room(folder: PathBuf, need: u64, free: u64, handle: AnyWindowHandle, cx: &mut AsyncApp) -> fileops::NoRoom {
     use crate::prompt::{Kind, Rich};
@@ -1301,10 +1327,17 @@ impl FolderView {
 
     /// Whether [`delete_paths`] asks before deleting these files from a disk folder (DirectLook's Delete brings the list's window
     /// forward only then).
+    fn delete_lacks_bin(paths: &[PathBuf]) -> bool {
+        paths.iter().any(|p| {
+            rf_win::localized::is_network(p)
+                || (p.is_absolute() && !rf_win::ftp::is_remote(p) && !rf_win::organize::on_fixed_drive(p))
+        })
+    }
+
     pub(crate) fn delete_will_ask(&self, paths: &[PathBuf], permanent: bool, cx: &App) -> bool {
         let s = cx.global::<crate::settings::Settings>();
         let device = paths.iter().any(|p| rf_win::fileops::device_named(p));
-        let permanent = permanent || device || paths.first().is_some_and(|p| rf_win::localized::is_network(p)) || !s.delete_to_bin;
+        let permanent = permanent || device || Self::delete_lacks_bin(paths) || !s.delete_to_bin;
         delete_asks(self.tc_on && s.tc_confirm_ops, device, permanent, s.confirm_delete, rf_win::recycle_settings::windows_asks_before_recycling)
     }
 
@@ -1354,7 +1387,8 @@ impl FolderView {
         // An item named like a device (`nul`: `rf_win::fileops::device_named`) has no way into the Recycle Bin either, and was not
         // deleted at all. It is deleted for good, and always asked, saying why: the user pressed Delete, not Shift+Delete.
         let device = paths.iter().any(|p| rf_win::fileops::device_named(p));
-        let permanent = permanent || device || rf_win::localized::is_network(&paths[0]) || !cx.global::<crate::settings::Settings>().delete_to_bin;
+        let no_bin = Self::delete_lacks_bin(&paths);
+        let permanent = permanent || device || no_bin || !cx.global::<crate::settings::Settings>().delete_to_bin;
         let ask = delete_asks(false, device, permanent, cx.global::<crate::settings::Settings>().confirm_delete, rf_win::recycle_settings::windows_asks_before_recycling);
         // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
         if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
@@ -1367,7 +1401,20 @@ impl FolderView {
             return;
         }
         let what = if paths.len() == 1 {
-            format!("\"{}\"", rf_core::history::display_name(&paths[0]))
+            let name = rf_core::history::display_name(&paths[0]);
+            let known_size = self
+                .current_dir()
+                .filter(|dir| paths[0].parent() == Some(dir.as_path()))
+                .and_then(|_| {
+                    self.entries
+                        .iter()
+                        .find(|e| e.name.as_ref() == name.as_str() && !e.is_dir())
+                        .map(|e| e.size)
+                });
+            match known_size {
+                Some(sz) => format!("\"{name}\" ({})", rf_core::format::size(sz)),
+                None => format!("\"{name}\""),
+            }
         } else {
             crate::i18n::items(paths.len())
         };
@@ -1376,7 +1423,13 @@ impl FolderView {
         } else {
             (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
         };
-        let msg = if device { format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin.")) } else { msg };
+        let msg = if device {
+            format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin."))
+        } else if no_bin {
+            format!("{msg} This drive does not have a Recycle Bin.")
+        } else {
+            msg
+        };
         crate::prompt::show(
             title,
             Some(msg),

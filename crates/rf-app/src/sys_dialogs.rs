@@ -38,7 +38,9 @@ impl Global for ActiveAbout {}
 pub fn close_about(cx: &mut App) {
     let Some(win) = cx.try_global::<ActiveAbout>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveAbout>();
-    let _ = win.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = win.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Opens the natively draggable HyperGlass `fastfetch`-style About Windows (`winver`) dashboard.
@@ -648,7 +650,9 @@ impl Global for ActiveEnvVars {}
 pub fn close_env_vars(cx: &mut App) {
     let Some(win) = cx.try_global::<ActiveEnvVars>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveEnvVars>();
-    let _ = win.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = win.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Opens the natively draggable HyperGlass Environment Variables Editor (`--env-vars`).

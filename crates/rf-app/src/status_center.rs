@@ -221,9 +221,8 @@ enum Ev {
     Ask(Vec<rf_win::fastcopy::Conflict>, crate::conflict_dialog::Reply),
     /// The work thread found items another program holds and waits for the "in use" window's answer (try again or not).
     InUse(Vec<std::path::PathBuf>, rf_win::fileops::Held, std::sync::mpsc::Sender<bool>),
-    /// The copy thread found too little room in the folder (bytes needed, bytes free) and waits for the reply.
     NoRoom(std::path::PathBuf, u64, u64, std::sync::mpsc::Sender<rf_win::fileops::NoRoom>),
-    /// The work is other than the card says (see `Tracker::retitle`).
+    ConfirmPermanent(Vec<std::path::PathBuf>, std::sync::mpsc::Sender<bool>),
     Title(String),
     Done(Result<bool, String>),
 }
@@ -789,6 +788,7 @@ fn start_tracked(
     }));
     let htx = tx.clone();
     let held_cancel = tracker.cancel.clone();
+    let cp_asking = asking.clone();
     tracker.in_use = Some(Box::new(move |items, held| {
         let (rtx, rrx) = std::sync::mpsc::channel();
         if htx.unbounded_send(Ev::InUse(items.to_vec(), held, rtx)).is_err() {
@@ -826,6 +826,24 @@ fn start_tracked(
     tracker.retitle = Some(Box::new(move |title| {
         let _ = ttx.unbounded_send(Ev::Title(title));
     }));
+    let cptx = tx.clone();
+    let cp_cancel = tracker.cancel.clone();
+    tracker.confirm_permanent = Some(Box::new(move |items| {
+        let (atx, arx) = std::sync::mpsc::channel();
+        if cptx.unbounded_send(Ev::ConfirmPermanent(items.to_vec(), atx)).is_err() {
+            return false;
+        }
+        cp_asking.store(true, Ordering::Relaxed);
+        let yes = loop {
+            match arx.recv_timeout(Duration::from_millis(200)) {
+                Ok(answer) => break answer,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !cp_cancel.load(Ordering::Relaxed) => {}
+                Err(_) => break false,
+            }
+        };
+        cp_asking.store(false, Ordering::Relaxed);
+        yes
+    }));
     let tracker = Arc::new(tracker);
     std::thread::Builder::new()
         .name("rf-op".into())
@@ -849,6 +867,7 @@ fn start_tracked(
             let mut asks = Vec::new();
             let mut helds = Vec::new();
             let mut full = Vec::new();
+            let mut perm_asks = Vec::new();
             let _ = entity.update(cx, |ops, cx| {
                 if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
                     for e in evs {
@@ -868,6 +887,10 @@ fn start_tracked(
                             Ev::NoRoom(folder, need, free, reply) => {
                                 op.current = Some(t!("Yeterli yer yok").to_string());
                                 full.push((folder, need, free, reply));
+                            }
+                            Ev::ConfirmPermanent(items, reply) => {
+                                op.current = Some("Waiting for confirmation".to_string());
+                                perm_asks.push((items, reply));
                             }
                             Ev::Progress(t, d, cur) => {
                                 if t > 0 {
@@ -931,10 +954,28 @@ fn start_tracked(
                 .detach();
             }
             for (folder, need, free, reply) in full {
-                // (no window to ask in: the dropped reply cancels)
                 let Some(w) = cx.update(|cx| asking_window(cx).or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())) else { continue };
                 cx.spawn(async move |cx| {
                     let _ = reply.send(crate::ops::ask_no_room(folder, need, free, w, cx).await);
+                })
+                .detach();
+            }
+            for (items, reply) in perm_asks {
+                let Some(w) = cx.update(|cx| asking_window(cx).or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied())) else {
+                    let _ = reply.send(false);
+                    continue;
+                };
+                cx.spawn(async move |cx| {
+                    let total_bytes = cx
+                        .background_spawn({
+                            let items = items.clone();
+                            async move {
+                                items.iter().fold(0u64, |acc, p| acc.saturating_add(rf_win::fastrecycle::size_of_parallel(p).0))
+                            }
+                        })
+                        .await;
+                    let yes = crate::ops::ask_permanent_delete(items, total_bytes, w, cx).await;
+                    let _ = reply.send(yes);
                 })
                 .detach();
             }

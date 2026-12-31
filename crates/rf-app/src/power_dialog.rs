@@ -124,7 +124,9 @@ fn title_bar_width(viewport_w: Pixels, rem: Pixels) -> Pixels {
 pub fn close(cx: &mut App) {
     let Some(win) = cx.try_global::<ActivePowerDialog>().map(|a| a.window) else { return };
     cx.remove_global::<ActivePowerDialog>();
-    let _ = win.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = win.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Opens (or focuses) the centered, natively draggable HyperGlass Desktop `Alt+F4` Power Dialog.

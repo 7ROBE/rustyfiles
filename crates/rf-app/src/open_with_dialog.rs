@@ -32,7 +32,9 @@ impl Global for ActiveOpenWith {}
 pub fn close(cx: &mut App) {
     let Some(win) = cx.try_global::<ActiveOpenWith>().map(|a| a.window) else { return };
     cx.remove_global::<ActiveOpenWith>();
-    let _ = win.update(cx, |_, window, _| window.remove_window());
+    cx.defer(move |cx| {
+        let _ = win.update(cx, |_, window, _| window.remove_window());
+    });
 }
 
 /// Opens either RustyFiles' HyperGlass "Open With" picker or Windows' built-in `OpenWith.exe`,

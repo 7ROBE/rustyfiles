@@ -8739,6 +8739,8 @@ impl Workspace {
     fn recycle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
         let pinned = cx.global::<crate::settings::Settings>().sidebar_recycle_place == crate::settings::SidebarRecyclePlace::Pinned;
+        let bin_empty = self.places.read(cx).recycle_full == Some(false);
+        self.places.update(cx, |places, cx| places.refresh_recycle_icon(cx));
         let me = cx.entity().downgrade();
         let items = vec![
             Item::action(t!("Aç"), MenuIcon::Lucide(L::SquareArrowOutUpRight), {
@@ -8789,7 +8791,8 @@ impl Workspace {
                     }
                 })
                 .detach();
-            }),
+            })
+            .enabled(!bin_empty),
             Item::action(t!("Geri Dönüşüm Kutusunu boşalt"), MenuIcon::Lucide(L::Trash), |window, cx: &mut App| {
                 // (our own question, as the bin's button asks it; Windows' window froze, issue 870)
                 crate::recycle_view::confirm_empty(window, cx, |cx| {
@@ -8806,7 +8809,8 @@ impl Workspace {
                     })
                     .detach();
                 });
-            }),
+            })
+            .enabled(!bin_empty),
         ];
         crate::fluent_menu::show_context(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }

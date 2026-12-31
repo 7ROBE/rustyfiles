@@ -1149,8 +1149,10 @@ impl WeatherView {
                     .text_color(text)
                     .child(lbl)
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        crate::settings::update(cx, |st| st.dock_weather_place = pl);
-                        super::host::refresh_widget_places(cx);
+                        cx.defer(move |cx| {
+                            crate::settings::update(cx, |st| st.dock_weather_place = pl);
+                            super::host::refresh_widget_places(cx);
+                        });
                         cx.notify();
                     })),
             );
@@ -1202,8 +1204,10 @@ impl WeatherView {
                 t!("Dock'ta hava durumunu yazıyla göster"),
                 s.dock_weather_show_state,
                 Box::new(|cx| {
-                    crate::settings::update(cx, |st| st.dock_weather_show_state = !st.dock_weather_show_state);
-                    super::host::refresh_widget_places(cx);
+                    cx.defer(|cx| {
+                        crate::settings::update(cx, |st| st.dock_weather_show_state = !st.dock_weather_show_state);
+                        super::host::refresh_widget_places(cx);
+                    });
                 }),
             ))
             .child(toggle_row(
