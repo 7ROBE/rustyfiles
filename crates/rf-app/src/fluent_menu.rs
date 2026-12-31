@@ -285,7 +285,7 @@ const SIDE_BUTTON: f32 = 22.;
 /// `measure` returns the rendered pixel width of a label/hint in the menu's actual font and compact text size.
 fn compact_width_from_measure(items: &[Item], quick_count: usize, max_w: f32, scale: f32, mut measure: impl FnMut(&str) -> f32) -> f32 {
     let min_w = (176.0 * scale).round();
-    let quick_w = if quick_count > 0 { (quick_count as f32 * 36.0 + 16.0) * scale } else { 0.0 };
+    let quick_w = if quick_count > 0 { (quick_count as f32 * 52.0 + 16.0) * scale } else { 0.0 };
     let has_checked = items.iter().any(|it| matches!(it, Item::Action { checked: true, .. }));
     let tick_w = if has_checked { liquid::TICK_COL } else { 0.0 };
     let panel_pad = 8.0 * scale;
@@ -316,9 +316,8 @@ fn compact_width_from_measure(items: &[Item], quick_count: usize, max_w: f32, sc
     }
     best.ceil().clamp(min_w, max_w)
 }
-/// The quick bar's button row height: lower with compact menus.
 fn quick_row_h() -> f32 {
-    sized(if crate::settings::compact_menus() { 36. } else { 44. })
+    sized(if crate::settings::compact_menus() { 48. } else { 56. })
 }
 /// Space below the quick bar's divider, matching an ordinary `Item::Separator`'s bottom half (issue 2664).
 fn quick_sep_bottom(m: &Metrics) -> f32 {
@@ -378,9 +377,6 @@ pub struct MenuView {
     popup: Option<PopupState>,
     surface: Popup,
     dark: bool,
-    /// File-list context menus use Explorer-style icons when that theme is enabled.
-    explorer_context: bool,
-    /// Windows' own glyphs for the menu's pictures: in the Explorer look, or asked for on their own (issue 407).
     windows_icons: bool,
     /// Some popups borrow the Explorer surface while keeping the app's original icons.
     original_icons: bool,
@@ -551,8 +547,7 @@ fn show_ex(
         popup: None,
         surface,
         dark: palette.dark,
-        explorer_context,
-        windows_icons: explorer_context || cx.global::<crate::settings::Settings>().menu_windows_icons,
+        windows_icons: !original_icons,
         original_icons,
         min_w,
         measured_widths: RefCell::new(BTreeMap::new()),
@@ -1804,28 +1799,34 @@ impl MenuView {
 
     fn render_quick(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let m = liquid::metrics(self.surface.glass());
-        let explorer_toolbar = self.explorer_context && self.quick.len() >= 4;
-        let mut row = h_flex().h(px(quick_row_h())).px_1().items_center();
-        if explorer_toolbar {
-            row = row.w_full();
-        } else {
-            row = row.gap_1();
-        }
+        let compact = crate::settings::compact_menus();
+        let btn_h = sized(if compact { 44. } else { 50. });
+        let label_sz = px(sized(if compact { 10. } else { 11. }));
+        let mut row = h_flex().w_full().h(px(quick_row_h())).px_0p5().gap_0p5().items_center();
         for (i, q) in self.quick.iter().enumerate() {
             let run = q.run.clone();
             let tip = q.tip.clone();
+            let (label, _) = split_tip(&q.tip);
             let icon = q.icon;
             let tint = (!self.original_icons && self.windows_icons).then(|| explorer_icon_color(icon, p.dark)).flatten();
+            let ic = if self.original_icons {
+                Icon::new(q.icon).size(icon_size()).into_any_element()
+            } else if self.windows_icons {
+                lucide_menu_icon(icon, true, false, tint)
+            } else {
+                Icon::new(q.icon).size(icon_size()).into_any_element()
+            };
             row = row.child(
-                div()
+                v_flex()
                     .id(("mq", i))
-                    .when(explorer_toolbar, |d| d.flex_1())
-                    .when(!explorer_toolbar, |d| d.w(px(sized(36.))))
-                    .h(px(sized(if crate::settings::compact_menus() { 28. } else { 32. })))
-                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(btn_h))
+                    .px_0p5()
+                    .gap(px(sized(3.)))
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
+                    .rounded(px(5.))
                     .tooltip(move |_, cx| menu_tooltip(tip.clone(), cx))
                     .text_color(if q.enabled { p.text } else { p.text_tertiary })
                     .when(q.enabled, |d| {
@@ -1833,17 +1834,18 @@ impl MenuView {
                             .active(|s| s.bg(p.pressed))
                             .on_click(cx.listener(move |_, _, window, cx| run_in_main(run.clone(), window, cx)))
                     })
-                    .child(if self.original_icons {
-                        Icon::new(q.icon).size(icon_size()).into_any_element()
-                    } else if self.windows_icons {
-                        lucide_menu_icon(icon, true, false, tint)
-                    } else {
-                        Icon::new(q.icon).size(icon_size()).into_any_element()
-                    }),
+                    .child(ic)
+                    .child(
+                        div()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(label_sz)
+                            .text_color(if q.enabled { p.text_secondary } else { p.text_tertiary })
+                            .child(label),
+                    ),
             );
-            if explorer_toolbar && i + 1 < self.quick.len() {
-                row = row.child(div().w(px(1.)).h(px(sized(30.))).bg(p.divider));
-            }
         }
         v_flex()
             .child(row)
@@ -2036,13 +2038,14 @@ impl MenuView {
 fn explorer_icon_color(icon: L, dark: bool) -> Option<Hsla> {
     let color = match icon {
         L::Scissors | L::Copy | L::ClipboardCopy | L::ClipboardPaste | L::Share2 | L::Link | L::CirclePlus | L::SquareArrowOutUpRight
-        | L::TextCursorInput | L::PencilLine => {
+        | L::TextCursorInput | L::PencilLine | L::ArrowUpDown | L::ArrowDownUp | L::LayoutGrid | L::Undo2 | L::Redo2
+        | L::Monitor | L::Palette | L::Pin | L::Star => {
             if dark { 0x60CDFF } else { 0x0067C0 }
         }
-        L::Folder | L::FolderOpen | L::FolderDown | L::FolderInput | L::FolderOutput | L::FolderTree => {
+        L::Folder | L::FolderOpen | L::FolderDown | L::FolderInput | L::FolderOutput | L::FolderTree | L::Archive => {
             if dark { 0xF0C75E } else { 0xE2B53A }
         }
-        L::Trash | L::Wrench | L::Info | L::FileText => {
+        L::Trash | L::Wrench | L::Info | L::FileText | L::Ellipsis | L::RotateCw | L::Settings => {
             if dark { 0xC5C6C8 } else { 0x626262 }
         }
         _ => return None,
@@ -2213,7 +2216,11 @@ fn lucide_menu_icon(icon: L, explorer_context: bool, original_icons: bool, tint:
     #[cfg(target_os = "windows")]
     if explorer_context && !original_icons {
         if let Some(glyph) = crate::icons::windows_theme_icon_glyph(icon) {
-            return crate::icons::windows_theme_glyph(glyph, icon_size());
+            let el = crate::icons::windows_theme_glyph(glyph, icon_size());
+            return match tint {
+                Some(color) => div().text_color(color).child(el).into_any_element(),
+                None => el,
+            };
         }
     }
 
@@ -2666,10 +2673,8 @@ mod tests {
     #[test]
     fn the_classic_menu_keeps_its_measures() {
         let m = metrics(false);
-        // 4 px above and below, 32 px rows, 9 px separators: what the menu always was
         assert_eq!(level_height(&rows(5, 2), false, &m), 8.0 + 5.0 * 32.0 + 2.0 * 9.0);
-        // the quick row of icon buttons sits on top (44 px row + 1 px divider + 4 px bottom separator gap)
-        assert_eq!(level_height(&rows(1, 0), true, &m), 8.0 + 49.0 + 32.0);
+        assert_eq!(level_height(&rows(1, 0), true, &m), 8.0 + 61.0 + 32.0);
     }
 
     #[test]

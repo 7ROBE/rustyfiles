@@ -654,14 +654,12 @@ impl FolderView {
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
         let prefs = cx.global::<crate::settings::Settings>();
-        let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
+        let (mp, show_flatten) = (prefs.menu.clone(), prefs.show_flatten);
         let mut v: Vec<Item> = Vec::new();
 
-        // (Settings › "Plain icon beside Open" keeps the line icon in the Explorer look too, issue 6427; in the text's colour as the
-        // glyphs of the other rows, since this icon has no Windows glyph and would be drawn blue)
-        let open_icon = if explorer_theme && mp.open_plain_icon {
+        let open_icon = if mp.open_plain_icon {
             MenuIcon::Tinted(L::SquareArrowOutUpRight, text)
-        } else if explorer_theme {
+        } else {
             items
                 .first()
                 .and_then(|path| {
@@ -669,9 +667,6 @@ impl FolderView {
                     self.images.update(cx, |images, cx| images.shell_icon_ui(&parsing, 16, cx))
                 })
                 .map(MenuIcon::Image)
-                // while that one is on its way, the icon its row shows, which is most often at hand already (issues 3393, 3571: the
-                // menu is built once, so its first opening showed a plain outline); with Settings › "Windows' icons while pictures
-                // load", none rather than ours when the row has none either
                 .or_else(|| {
                     if let Some(img) = items.first().and_then(|p| self.row_icon_of(p, cx)) {
                         return Some(MenuIcon::Image(img));
@@ -687,8 +682,6 @@ impl FolderView {
                         MenuIcon::Lucide(crate::icons::icon_for(crate::icons::category_for_ext(&ext)))
                     }
                 })
-        } else {
-            icon(L::SquareArrowOutUpRight)
         };
         // (the row of Open, which a variant of it can sit beside: in a new tab for a folder, as administrator for a program)
         let mut open_row = None;
@@ -765,7 +758,7 @@ impl FolderView {
         {
             v.push(bridge_row(me, exe, file.clone()));
         }
-        if explorer_theme && (crate::ops::cloud_clipboard() || crate::archive_view::can_paste()) {
+        if crate::ops::cloud_clipboard() || crate::archive_view::can_paste() {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -1128,26 +1121,19 @@ impl FolderView {
             }));
         }
         v.push(Item::Separator);
-        v.push(Item::Sub { hint: (!full).then(|| "Shift".into()),
+        v.push(Item::Sub { hint: (!full).then(|| "Shift+F10".into()),
             mnemonic: None,
             label: t!("Diğer seçenekleri göster").into(),
             icon: icon(L::Ellipsis),
             items: Sub::Pending { key: "more", fallback: None },
             click: None,
         });
-        if explorer_theme && mp.properties {
+        if mp.properties {
             v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
         }
         let mut quick = self.quick_clipboard(me, true);
-        // The Properties switch in Settings (issue 5140): the Explorer look has a row for it, the default look the wrench of the
-        // quick bar, which stayed there with the switch off.
-        quick.retain(|q| match q.icon {
-            L::Wrench => !explorer_theme && mp.properties,
-            L::ClipboardPaste => !explorer_theme,
-            _ => true,
-        });
+        quick.retain(|q| !matches!(q.icon, L::Wrench | L::ClipboardPaste));
         if in_archive {
-            // (Windows' share sheet needs real files)
             quick.retain(|q| q.icon != L::Share2);
         }
         own_access_keys(&mut v);
@@ -1308,11 +1294,21 @@ impl FolderView {
         }
         v.push(Item::Separator);
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
+        if mp.properties {
+            v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.folder_properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
+        }
         own_access_keys(&mut v);
-        let mut quick = self.quick_clipboard(me, false);
-        // (the same Properties switch as in the menu of an item, issue 5140)
-        quick.retain(|q| q.icon != L::Wrench || mp.properties);
-        Menu { quick, items: v }
+        let paste_ok = crate::ops::cloud_clipboard() || crate::archive_view::can_paste();
+        if paste_ok {
+            if let Some(ix) = v.iter().position(|it| matches!(it, Item::Separator)) {
+                v.insert(
+                    ix + 1,
+                    Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste(w, cx)))
+                        .hint(crate::keymap_editor::menu_keys("Ctrl+V", cx)),
+                );
+            }
+        }
+        Menu { quick: Vec::new(), items: v }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.

@@ -296,7 +296,7 @@ impl DesktopView {
             .into_iter()
             .map(|row| match row {
                 Row::Sep => Item::Separator,
-                Row::More => Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
+                Row::More => Item::Sub { hint: Some("Shift+F10".into()), mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None },
                 Row::Cmd(cmd, enabled) => item_of(&me, cmd, &self.paths_of(&ids), cx).enabled(enabled),
             })
             .collect();
@@ -307,6 +307,12 @@ impl DesktopView {
             Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), q.cut, act(&me, |v, _, cx| v.copy_selection(Transfer::Move, cx))).keys("Ctrl+X"),
             Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), q.copy, act(&me, |v, _, cx| v.copy_selection(Transfer::Copy, cx))).keys("Ctrl+C"),
             Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), q.rename, act(&me, |v, w, cx| v.begin_rename(w, cx))).keys("F2"),
+            Quick::new(L::Share2, t!("Paylaş"), q.copy, act(&me, |v, w, cx| {
+                let paths = v.paths_of(&v.selection_ids());
+                if !paths.is_empty() {
+                    crate::share::open(crate::look::window::hwnd_of(w), paths, cx);
+                }
+            })),
             Quick::new(L::Trash, t!("Sil  (Del)"), q.delete, act(&me, |v, w, cx| v.delete_selection(false, w, cx))).keys("Del"),
         ] };
         let view = fluent_menu::show_on_desktop(Menu { quick, items }, window.mouse_position(), window, cx);
