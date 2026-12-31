@@ -82,6 +82,11 @@ jobs:
   release:
     needs: build
     runs-on: windows-latest
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - name: Program files (x64)
@@ -150,6 +155,23 @@ jobs:
             throw "Portable zip root rustyfiles.exe does not match rf-launcher"
           }
           Write-Host "Verified launcher stub and 32-bit WOW64 rustyfiles_dialog_x86.dll in package."
+      - name: Attest (x64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            Releases/rustyfiles-win-Setup.exe
+            Releases/rustyfiles-win-Portable.zip
+            Releases/rustyfiles-${{ steps.v.outputs.version }}-full.nupkg
+            Releases/rustyfiles-${{ steps.v.outputs.version }}-delta.nupkg
+      - name: Attest (ARM64)
+        if: steps.v.outputs.arm64 == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            Releases-arm64/rustyfiles-win-arm64-Setup.exe
+            Releases-arm64/rustyfiles-win-arm64-Portable.zip
+            Releases-arm64/rustyfiles-${{ steps.v.outputs.version }}-win-arm64-full.nupkg
+            Releases-arm64/rustyfiles-${{ steps.v.outputs.version }}-win-arm64-delta.nupkg
       - name: Publish (stable)
         if: steps.v.outputs.pre != 'true'
         run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} --publish --releaseName "rustyfiles ${{ steps.v.outputs.version }}" --tag ${{ steps.v.outputs.tag }}

@@ -64,7 +64,6 @@ pub fn state_of(band: Option<(u32, Rect)>) -> isize {
     ABS_ALWAYSONTOP | if band.is_none() { ABS_AUTOHIDE } else { 0 }
 }
 
-/// Subtracts an edge-docked bar `bar` (on `edge`) from `avail`, never collapsing `avail` to empty. Pure.
 pub fn subtract_band(avail: Rect, edge: u32, bar: Rect) -> Rect {
     let mut r = avail;
     match edge {
@@ -75,6 +74,14 @@ pub fn subtract_band(avail: Rect, edge: u32, bar: Rect) -> Rect {
         _ => {}
     }
     r
+}
+
+const NOTIFICATION_STATE: u32 = 0x04EF;
+const QUNS_BUSY: isize = 2;
+const QUNS_ACCEPTS_NOTIFICATIONS: isize = 5;
+
+pub fn answer_other(server: &dyn AppBarServer, msg: u32) -> Option<isize> {
+    (msg == NOTIFICATION_STATE).then(|| if server.full_screen() { QUNS_BUSY } else { QUNS_ACCEPTS_NOTIFICATIONS })
 }
 
 /// Fits a requested AppBar rectangle `wanted` on `edge` inside `avail`, preserving the requested
@@ -125,6 +132,9 @@ pub trait AppBarServer {
     }
     /// Notifies a registered AppBar window via `PostMessageW(hwnd, callback_msg, ABN_POSCHANGED, 0)`.
     fn notify_pos_changed(&self, _hwnd: isize, _callback_msg: u32) {}
+    fn full_screen(&self) -> bool {
+        false
+    }
 }
 
 /// Thread-safe registry of active third-party AppBars (used in shell mode when Explorer is absent).
@@ -352,9 +362,11 @@ mod tests {
         assert_eq!(band_of(m, w), Some((ABE_BOTTOM, Rect { left: -1920, top: 1040, right: 0, bottom: 1080 })));
     }
 
+    #[derive(Default)]
     struct Fake {
         band: Option<(u32, Rect)>,
         written: std::cell::Cell<Option<(u32, Rect)>>,
+        full_screen: bool,
         work_applied: Mutex<Vec<Rect>>,
         notified: Mutex<Vec<(isize, u32)>>,
         dead: Mutex<Vec<isize>>,
@@ -362,7 +374,7 @@ mod tests {
 
     impl Fake {
         fn new(band: Option<(u32, Rect)>) -> Self {
-            Self { band, written: Default::default(), work_applied: Default::default(), notified: Default::default(), dead: Default::default() }
+            Self { band, ..Default::default() }
         }
     }
 
@@ -391,6 +403,9 @@ mod tests {
         fn notify_pos_changed(&self, hwnd: isize, callback_msg: u32) {
             self.notified.lock().push((hwnd, callback_msg));
         }
+        fn full_screen(&self) -> bool {
+            self.full_screen
+        }
     }
 
     fn request(message: AbMessage) -> AppBarRequest {
@@ -406,9 +421,17 @@ mod tests {
         assert_eq!(answer(&s, &request(AbMessage::GetTaskbarPos)), Some(1));
         assert_eq!(s.written.get(), band, "the band is written into the shared block");
         assert_eq!(answer(&s, &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP));
-        let none = Fake::new(None);
+        assert_eq!(answer(&s, &request(AbMessage::New)), None, "a registration is not ours to answer");
+        let none = Fake::default();
         assert_eq!(answer(&none, &request(AbMessage::GetTaskbarPos)), None, "no band: nothing to tell");
         assert_eq!(answer(&none, &request(AbMessage::GetState)), Some(ABS_ALWAYSONTOP | ABS_AUTOHIDE));
+    }
+
+    #[test]
+    fn notifications_are_welcome_unless_a_full_screen_program_is_in_front() {
+        assert_eq!(answer_other(&Fake::default(), 0x04EF), Some(5));
+        assert_eq!(answer_other(&Fake { full_screen: true, ..Default::default() }, 0x04EF), Some(2));
+        assert_eq!(answer_other(&Fake::default(), 0x04F0), None, "no other message is answered");
     }
 
     #[test]

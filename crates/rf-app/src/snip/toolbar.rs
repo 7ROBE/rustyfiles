@@ -92,8 +92,7 @@ impl Render for ToolbarView {
             let on = mode == current;
             let rec_accent = mode == Mode::Record;
             bar = bar.child(
-                h_flex()
-                    .id(("snip-mode", i))
+                rf_ui::a11y::radio(h_flex().id(("snip-mode", i)), label, on)
                     .h(px(36.))
                     .px(px(10.))
                     .gap(px(6.))
@@ -108,7 +107,6 @@ impl Render for ToolbarView {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx))),
             );
         }
-        // Delay timer button (cycles 3s -> 5s -> 10s and immediately restarts snip after countdown)
         let next_delay = match self.delay_secs {
             0 => 3u64,
             3 => 5,
@@ -116,8 +114,7 @@ impl Render for ToolbarView {
             _ => 3,
         };
         bar = bar.child(div().w(px(1.)).h(px(22.)).mx(px(3.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
-            h_flex()
-                .id("snip-delay")
+            rf_ui::a11y::button(h_flex().id("snip-delay"), t!("Gecikmeli yakalama (3s / 5s / 10s)"))
                 .h(px(36.))
                 .px(px(9.))
                 .gap(px(5.))
@@ -135,9 +132,8 @@ impl Render for ToolbarView {
                     cx.defer(move |cx| super::start_delayed(next_delay, cx));
                 })),
         );
-        bar.child(div().w(px(1.)).h(px(22.)).mx(px(3.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
-            h_flex()
-                .id("snip-close")
+        bar.child(div().w(px(1.)).h(px(22.)).mx(px(4.)).flex_shrink_0().bg(look.pal.separator().hsla())).child(
+            rf_ui::a11y::button(h_flex().id("snip-close"), t!("Kapat"))
                 .size(px(36.))
                 .flex_shrink_0()
                 .items_center()

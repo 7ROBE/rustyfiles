@@ -82,6 +82,11 @@ fn breaks_anywhere(ch: char) -> bool {
     matches!(ch as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
 }
 
+/// A variation selector: it says which form of the sign before it is meant and draws nothing of its own.
+fn selects_form(ch: char) -> bool {
+    matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 /// A line of code with its tabs as the spaces up to the next column of four. Pure.
 fn expand_tabs(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -520,6 +525,7 @@ impl<'a> Gen<'a> {
             for ch in span.text.chars() {
                 match ch {
                     '\u{ad}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\r' => continue,
+                    c if selects_form(c) => continue,
                     '\n' => {
                         flush(self, &mut word, &mut toks);
                         toks.push(Tok::Break(size));
@@ -874,7 +880,7 @@ impl<'a> Gen<'a> {
             let slot = self.style_slot(false, false, true);
             let mut cur: Vec<Seg> = Vec::new();
             for ch in expand_tabs(&span.text).chars() {
-                if ch.is_control() || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{ad}') {
+                if ch.is_control() || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{ad}') || selects_form(ch) {
                     continue;
                 }
                 let (s, gid) = self.glyph(slot, ch);
@@ -1024,6 +1030,10 @@ impl<'a> Gen<'a> {
                 let fit = (room / lh).floor() as i64;
                 if fit < 1 && self.y > MT + 0.5 {
                     self.new_page();
+                    // new_page() stops moving y once MAX_PAGES is reached, so stop here instead of looping forever.
+                    if self.too_long {
+                        return;
+                    }
                     continue;
                 }
                 let take = (fit.max(1) as usize).min(total_lines - done);
@@ -1441,6 +1451,18 @@ mod tests {
         assert!(cut.outline_glyph(g, &mut Counter(0)).is_some());
     }
 
+    /// `⚠️` and `✔️` are a sign and a selector that asks for its coloured form: the selector draws nothing.
+    #[test]
+    fn a_variation_selector_is_not_an_empty_box() {
+        let Some(f) = fonts() else { return };
+        let mut notes = Vec::new();
+        let doc = crate::doc_read::markdown("\u{26a0}\u{fe0f} a \u{2714}\u{fe0f} b\n\n```\n\u{2764}\u{fe0f} \u{845b}\u{e0100}\n```\n", None);
+        document_pdf(&doc, &f, &mut notes).unwrap();
+        if !f.cjk.is_empty() {
+            assert_eq!(notes, Vec::<String>::new());
+        }
+    }
+
     #[test]
     fn a_link_inside_the_document_is_plain_text() {
         let Some(f) = fonts() else { return };
@@ -1498,5 +1520,24 @@ mod tests {
         let mut notes = Vec::new();
         document_pdf(&doc, &f, &mut notes).unwrap();
         assert!(notes.iter().any(|n| n.contains("right-to-left")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_table_past_the_page_limit_stops_instead_of_hanging() {
+        let Some(f) = fonts() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut g = Gen::new(&f, false).unwrap();
+            // Start on a full last page so the first table row hits MAX_PAGES immediately.
+            g.pages.resize_with(MAX_PAGES, PageBuf::default);
+            g.y = g.bottom();
+            let rows = vec![vec![vec![Span::plain("cell")]]];
+            let w = g.pw - 2.0 * ML;
+            g.table(&rows, false, ML, w, &[]);
+            let _ = tx.send((g.too_long, g.pages.len()));
+        });
+        let (too_long, pages) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("table layout stopped at MAX_PAGES");
+        assert!(too_long, "too_long should be set once a table crosses MAX_PAGES");
+        assert_eq!(pages, MAX_PAGES, "page count must stay capped at MAX_PAGES");
     }
 }

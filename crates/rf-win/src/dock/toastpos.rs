@@ -48,12 +48,15 @@ const MAX_LIFT: i32 = 160;
 /// A banner's window is at least this high (the lowest measured was 152 px); lower, it is still opening.
 const MIN_H: i32 = 48;
 
+fn banner_size(win: RECT) -> bool {
+    (1..=MAX_W).contains(&(win.right - win.left)) && (MIN_H..=MAX_H).contains(&(win.bottom - win.top))
+}
+
 /// How far a banner window at `win` is moved for a work area that ends at `work_bottom` on a screen that ends at `screen_bottom`:
 /// down (more than 0) when it stands a little above the work area's bottom, up (less than 0) when it hangs below it; 0: it is left
 /// alone (not a banner, still opening, already in place, or no reserved band to stand on).
 pub fn lift_for(win: RECT, work_bottom: i32, screen_bottom: i32) -> i32 {
-    let (w, h) = (win.right - win.left, win.bottom - win.top);
-    if work_bottom >= screen_bottom || w <= 0 || h < MIN_H || w > MAX_W || h > MAX_H {
+    if work_bottom >= screen_bottom || !banner_size(win) {
         return 0;
     }
     let gap = work_bottom - win.bottom;
@@ -68,17 +71,15 @@ pub fn reaches_the_top(win: RECT, screen_top: i32) -> bool {
     win.top <= screen_top
 }
 
-const CORE_WINDOW_W: &[u16] = &[
-    b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16, b'.' as u16,
-    b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16, b'o' as u16, b'r' as u16, b'e' as u16, b'.' as u16,
-    b'C' as u16, b'o' as u16, b'r' as u16, b'e' as u16, b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16,
-    b'o' as u16, b'w' as u16,
-];
+fn is_core_window_utf16(units: &[u16]) -> bool {
+    const CORE: &[u8] = b"Windows.UI.Core.CoreWindow";
+    units.len() == CORE.len() && units.iter().zip(CORE).all(|(&a, &b)| a == u16::from(b))
+}
 
 fn is_core_window(hwnd: HWND) -> bool {
-    let mut buf = [0u16; 64];
+    let mut buf = [0u16; 32];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    n == CORE_WINDOW_W.len() && buf[..n] == *CORE_WINDOW_W
+    is_core_window_utf16(&buf[..n])
 }
 
 /// Whether the window belongs to ShellExperienceHost (the banners' host; the class alone is shared by every Store app).
@@ -111,7 +112,6 @@ pub fn is_toast_styles(style: u32, ex_style: u32) -> bool {
 
 /// The banner and notification centre are both shell overlays. Neither needs a Dock button, but only the banner may be moved.
 pub(crate) fn is_shell_overlay(hwnd: HWND, ex_style: u32) -> bool {
-    // Reject non-topmost windows in 1 cycle before any GetWindowLongW(GWL_STYLE) or GetClassNameW syscall.
     if (ex_style & WS_EX_TOPMOST.0) == 0 {
         return false;
     }
@@ -141,6 +141,10 @@ fn place(hwnd: HWND) {
     }
     if reaches_the_top(win, info.rcMonitor.top) {
         return;
+    }
+    // Windows can show a banner without reporting a change to the notification folder, even when the banner needs no move.
+    if banner_size(win) {
+        crate::toasts::hint::banner_shown();
     }
     let dy = lift_for(win, info.rcWork.bottom, info.rcMonitor.bottom);
     if dy != 0 {
@@ -253,5 +257,11 @@ mod tests {
         // The same banner measured live on Windows 11 (build 26300, issue 4468): WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, without
         // WS_EX_NOACTIVATE.
         assert!(is_toast_styles(0x9400_0000, 0x0020_0008));
+
+        let core: Vec<u16> = "Windows.UI.Core.CoreWindow".encode_utf16().collect();
+        let other: Vec<u16> = "Windows.UI.Core.CoreWindowX".encode_utf16().collect();
+        assert!(is_core_window_utf16(&core));
+        assert!(!is_core_window_utf16(&other));
+        assert!(!is_core_window_utf16(&core[..10]));
     }
 }

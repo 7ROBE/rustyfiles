@@ -470,12 +470,8 @@ fn owned_by_user_or_system(owner: Option<&str>, user: &str) -> bool {
     matches!(owner, Some(o) if o.eq_ignore_ascii_case(user) || o == "S-1-5-18" || o == "S-1-5-32-544")
 }
 
-/// Sends what it can of `paths` to the Recycle Bin by renaming (NTFS, ReFS, FAT32, exFAT; supports
-/// multi-drive selections, auto-creating missing `$Recycle.Bin` folders, Explorer-style oldest-item
-/// eviction when `AUTO_EVICT` is on, and batched `rf-elevate` moves for protected folders) and
-/// returns the rest (network/removable drives, cloud-only placeholders, items larger than max bin
-/// size, or bin full with `AUTO_EVICT` off). Each recycled item is added to `tracker.results` as
-/// `(original, $R path)`.
+const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     if paths.is_empty() {
         return Vec::new();
@@ -540,17 +536,19 @@ fn recycle_on_drive(
     if paths.iter().any(|p| in_bin(p) || p.parent().is_none()) {
         return all();
     }
-
     let settings = crate::organize::bin_settings(Path::new(root));
     if settings.disabled {
         return all();
     }
 
+    let started = std::time::Instant::now();
     let sizes: Vec<(u64, bool)> = paths.iter().map(|p| size_of_parallel(p)).collect();
+    let sized = started.elapsed();
     let mut already = match bin_held(&bin).or_else(|| bin_size(root)) {
         Some(b) => b,
         None => return all(),
     };
+    let measured = started.elapsed();
 
     // Only sum items that individually fit within the drive's Recycle Bin cap.
     let eligible_bytes: u64 = sizes
@@ -607,7 +605,6 @@ fn recycle_on_drive(
             RecycleOne::Failed => rest.push(p.clone()),
         }
     }
-
     if !denied_batch.is_empty() {
         let pairs: Vec<(PathBuf, PathBuf)> = denied_batch.iter().map(|(src, r, _, _, _)| (src.clone(), r.clone())).collect();
         match crate::elevate_ops::run(crate::elevate_ops::ElevOp::Move(pairs)) {
@@ -634,6 +631,19 @@ fn recycle_on_drive(
                 }
             }
         }
+    }
+
+    let moved = started.elapsed();
+    if moved >= SLOW {
+        log::warn!(
+            "recycle: {} item(s) took {} ms: {} ms for their sizes, {} ms for what the bin holds, {} ms to move them; {} left to Windows",
+            paths.len(),
+            moved.as_millis(),
+            sized.as_millis(),
+            (measured - sized).as_millis(),
+            (moved - measured).as_millis(),
+            rest.len()
+        );
     }
 
     if recycled > 0 {

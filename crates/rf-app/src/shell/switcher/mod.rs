@@ -153,6 +153,9 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     if is_open(cx) {
         return true;
     }
+    // Hand off any active internal desktop file drag to Windows OLE drag while the desktop window
+    // still holds foreground and mouse capture, so switching windows via Alt+Tab keeps the drag alive.
+    super::cover::handoff_drag(cx);
     let started = Instant::now();
     let previous = rf_win::dock::foreground_root();
     let (loc_pref, scope_pref, vdesktop_on) = cx
@@ -242,6 +245,8 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         if mission_control {
             rf_win::window::set_no_system_frame(hwnd);
         }
+        rf_win::glass::set_opening(hwnd, true);
+        rf_win::window::set_cloaked(hwnd, true);
         geo::show_at(hwnd, win_rect);
         // Again: on a monitor whose scale is not the one the window was made at, the first move changes the window's DPI, and the
         // size Windows suggests for the new DPI (which GPUI takes) is the old one scaled, so the cards were cut off (issue 282:

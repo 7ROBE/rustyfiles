@@ -22,7 +22,7 @@ pub const CLOCK_FAMILY: &str = "Microsoft.WindowsAlarms_8wekyb3d8bbwe";
 pub const SECURITY_FAMILY: &str = "Microsoft.SecHealthUI_cw5n1h2txyewy";
 
 /// When the package is resumed after a launch: soon, and again in case the app was only being started at the first time.
-const NUDGES: [Duration; 3] = [Duration::from_millis(400), Duration::from_millis(1200), Duration::from_millis(3000)];
+const NUDGES: [Duration; 4] = [Duration::from_millis(100), Duration::from_millis(400), Duration::from_millis(1200), Duration::from_millis(3000)];
 
 /// The package family of an AppUserModelID (`Family!App`), `None` for an id of an app that is not packaged.
 pub fn family_of_aumid(aumid: &str) -> Option<&str> {

@@ -125,6 +125,30 @@ pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, flags: u32) -> anyhow::R
     shell_copy_by(sources, dest_dir, move || new_op(flags))
 }
 
+/// Copies `sources` into `dest_dir` with the shell's engine and its own windows: a protected folder brings Windows' question for
+/// administrator rights. `false`: the user said no there, which needs no message of ours.
+pub fn copy_asking(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
+    needs_shell(Op::Copy)?;
+    let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
+    engine(Op::Copy, move |life| {
+        let op = new_op(FOFX_SHOWELEVATIONPROMPT.0)?;
+        let dest = item(&dest_dir)?;
+        for s in &sources {
+            unsafe { op.CopyItem(&item(s)?, &dest, PCWSTR::null(), None)? };
+            life.beat();
+        }
+        match perform_tracked(&op, quiet_tracker(), life) {
+            Err(e) if said_no(&e) => Ok(false),
+            r => r,
+        }
+    })
+}
+
+/// Whether the shell's engine ended because the user answered "Cancel" or "No" (ERROR_CANCELLED, COPYENGINE_E_USER_CANCELLED).
+fn said_no(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<windows::core::Error>().is_some_and(|e| matches!(e.code().0 as u32, 0x8007_04C7 | 0x8027_0000))
+}
+
 fn shell_copy_by(sources: &[PathBuf], dest_dir: &Path, make: impl FnOnce() -> anyhow::Result<IFileOperation> + Send + 'static) -> anyhow::Result<()> {
     needs_shell(Op::Copy)?;
     let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
@@ -836,11 +860,18 @@ fn set_created(p: &Path, made: std::time::SystemTime) -> std::io::Result<()> {
     f.set_times(std::fs::FileTimes::new().set_created(made))
 }
 
+/// Whether Windows refused to make an item for want of administrator rights. In the root of the system drive it says so with a code of
+/// its own for a file, "a required privilege is not held by the client" (1314), and that was shown as an error where Explorer asks
+/// for the rights (issue 8494).
+fn wants_rights(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD.0 as i32)
+}
+
 /// `name`, `name (2)`, … (the caller passes the name in the UI language) — returns the created path.
 pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let p = unique_name(dir, name.trim_end_matches(['.', ' ']), "");
     match std::fs::create_dir(exact(&p)) {
-        Err(e) if crate::elevate_ops::is_permission_denied(&e) => {
+        Err(e) if wants_rights(&e) => {
             if !new_item_elevated(&p, true)? {
                 new_item_by_shell(&p, true)?;
             }
@@ -852,9 +883,17 @@ pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 }
 
 pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-    let p = unique_name(dir, name, ".txt");
+    make_file(dir, unique_name(dir, name, ".txt"))
+}
+
+/// An empty file called exactly `name`; an error when there is one.
+pub fn new_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    make_file(dir, dir.join(name))
+}
+
+fn make_file(dir: &Path, p: PathBuf) -> anyhow::Result<PathBuf> {
     match std::fs::OpenOptions::new().write(true).create_new(true).open(exact(&p)) {
-        Err(e) if crate::elevate_ops::is_permission_denied(&e) => {
+        Err(e) if wants_rights(&e) => {
             if !new_item_elevated(&p, false)? {
                 new_item_by_shell(&p, false)?;
             }
@@ -1344,6 +1383,10 @@ pub fn refuse_into_own_folder(sources: &[PathBuf], dest_dir: &Path) -> anyhow::R
 /// `transfer` with in-app progress (no shell progress window).
 /// Supports direct Explorer-free WPD (`wpd://`) destinations & sources via `crate::mtp`.
 pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    transfer_with_answer(kind, sources, dest_dir, tracker, false)
+}
+
+pub(crate) fn transfer_with_answer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>, replace: bool) -> anyhow::Result<bool> {
     let dest_str = dest_dir.to_string_lossy();
     if crate::mtp::is_wpd_uri(&dest_str) {
         let total = sources.len().max(1) as u32;
@@ -1396,11 +1439,18 @@ pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tr
     if kind == Transfer::Move && same_dir {
         return Ok(true);
     }
+    transfer_through_engine(kind, sources, dest_dir, tracked_flags(same_dir, replace), tracker)
+}
+
+fn tracked_flags(same_dir: bool, replace: bool) -> u32 {
     let mut flags = FOF_ALLOWUNDO.0 as u32 | FOF_NOCONFIRMMKDIR.0 as u32 | FOFX_ADDUNDORECORD.0 | FOF_SILENT.0 as u32;
     if same_dir {
         flags |= FOF_RENAMEONCOLLISION.0 as u32;
+    } else if replace {
+        // The answer only covers these files. A web page's companion folder may have conflicts of its own.
+        flags |= FOF_NOCONFIRMATION.0 as u32 | windows::Win32::UI::Shell::FOF_NO_CONNECTED_ELEMENTS.0 as u32;
     }
-    transfer_through_engine(kind, sources, dest_dir, flags, tracker)
+    flags
 }
 
 /// `delete` with in-app progress. The app asks its own question before a permanent delete (Settings › "Confirm before deleting"),
@@ -1514,6 +1564,14 @@ pub(crate) mod probe {
 mod tests {
     use super::*;
     use windows_core::HRESULT;
+
+    /// Issue 8494: a new file in the root of the system drive.
+    #[test]
+    fn both_refusals_for_want_of_rights_ask_for_them() {
+        let e = std::io::Error::from_raw_os_error;
+        assert!(wants_rights(&e(5)) && wants_rights(&e(1314)));
+        assert!(!wants_rights(&e(80)) && !wants_rights(&e(112)), "a name that is taken and a full disk are not about rights");
+    }
 
     #[test]
     fn a_look_that_comes_true_late_is_waited_for_and_a_false_one_ends() {
@@ -1758,6 +1816,17 @@ mod tests {
         assert!(declined(COPYENGINE_E_USER_CANCELLED));
         assert!(!declined(HRESULT(0x80070020_u32 as i32))); // a sharing violation: another program has the item
         assert!(!declined(HRESULT(0x80070005_u32 as i32))); // access denied: the elevation prompt is for it
+    }
+
+    #[test]
+    fn only_confirmed_replacements_skip_the_windows_question() {
+        let confirm = FOF_NOCONFIRMATION.0 as u32;
+        let flags = tracked_flags(false, true);
+        assert_ne!(flags & confirm, 0);
+        assert_eq!(flags & FOF_NOERRORUI.0 as u32, 0, "Windows can still report an error");
+        assert_eq!(tracked_flags(false, false) & confirm, 0);
+        assert_eq!(tracked_flags(true, true) & confirm, 0);
+        assert_ne!(tracked_flags(true, true) & FOF_RENAMEONCOLLISION.0 as u32, 0);
     }
 
     #[test]

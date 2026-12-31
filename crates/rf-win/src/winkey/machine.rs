@@ -35,7 +35,7 @@ pub enum Combo {
     Run,
     /// Win+Shift+S: the screen snip.
     Snip,
-    /// Win+. and Win+V: the Windows input panel's emoji and clipboard views (issue 1097).
+    /// Win+. and Win+V and Win+H: the Windows input panel's emoji and clipboard and dictation views (issues 1097 and 8314).
     InputPanel(View),
     /// Win+1 .. Win+9: the dock's first .. ninth app (0 .. 8), as on Windows' taskbar (issue 91).
     App(u8),
@@ -196,6 +196,7 @@ const fn combo_of(vk: u32, input_panels: bool) -> Option<Combo> {
         VK_X => Some(Combo::SystemMenu),
         VK_OEM_PERIOD if input_panels => Some(Combo::InputPanel(View::Emoji)),
         VK_V if input_panels => Some(Combo::InputPanel(View::Clipboard)),
+        VK_H if input_panels => Some(Combo::InputPanel(View::Dictation)),
         VK_SPACE if input_panels => Some(Combo::NextLayout),
         VK_TAB if input_panels => Some(Combo::TaskView),
         VK_LEFT if input_panels => Some(Combo::SnapLeft),
@@ -971,6 +972,21 @@ mod tests {
         let mut e = WinMachine::new();
         e.feed_ex(VK_LWIN, true, false, false, false, false);
         assert_eq!(e.feed_ex(VK_SPACE, true, false, false, false, false), WinOutcome::Nothing);
+    }
+
+    #[test]
+    fn win_h_is_a_chord_only_while_the_shell_keys_are_ours() {
+        // (issue 8314: with no Explorer nothing answered Win+H and voice typing never opened)
+        let mut m = WinMachine::new();
+        assert_eq!(m.feed_ex(VK_LWIN, true, false, false, false, true), WinOutcome::Nothing);
+        assert_eq!(m.feed_ex(VK_H, true, false, false, false, true), WinOutcome::Combo(Combo::InputPanel(View::Dictation)));
+        assert_eq!(m.feed_ex(VK_H, true, false, false, false, true), WinOutcome::Nothing, "an auto-repeat");
+        assert_eq!(m.feed_ex(VK_H, false, false, false, false, true), WinOutcome::Nothing);
+        assert_eq!(m.feed_ex(VK_H, true, false, false, false, true), WinOutcome::Combo(Combo::InputPanel(View::Dictation)));
+        // with Explorer as the shell it answers the chord itself
+        let mut e = WinMachine::new();
+        e.feed_ex(VK_LWIN, true, false, false, false, false);
+        assert_eq!(e.feed_ex(VK_H, true, false, false, false, false), WinOutcome::Nothing);
     }
 
     #[test]

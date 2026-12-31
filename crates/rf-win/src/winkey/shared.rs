@@ -118,20 +118,14 @@ pub struct Shared {
     /// Win+A (bit 0) and Win+N (bit 1) are ours: they open the dock's control centre and notifications instead of Windows' Quick
     /// Settings and notification panel, which Explorer answers beside the dock.
     panels_on: AtomicU8,
-    /// Win+Alt+D is ours: toggles the dock's calendar flyout when `dock_own_calendar` is enabled.
     calendar_on: AtomicBool,
-    /// Win+Ctrl+D/Left/Right/F4 are ours: drives rustyfiles' Explorer-free Virtual Desktops engine.
     vdesktop_on: AtomicBool,
-    /// Win+Z and Win+Alt+* tiling chords are ours: drives rustyfiles' Hybrid Tiling Manager.
     tiling_on: AtomicBool,
-    /// Optional Win+Alt+H/J/K/L and Win+Alt+Shift+H/J/K/L Vim-style tiling keys.
     tiling_vim_on: AtomicBool,
-    /// Win+~ / Win+Shift+~ Hyprland-style global Scratchpad shortcuts.
     scratchpad_on: AtomicBool,
-    /// Win+Ctrl+T (Always-On-Top), Win+Ctrl+Up/Down (opacity), Win+Ctrl+P (Live Region PiP).
     pin_pip_on: AtomicBool,
-    /// Win+Ctrl+S global Floating File Shelf shortcut.
     shelf_on: AtomicBool,
+    system_menu_on: AtomicBool,
     /// The low 48 bits hold the panel deadline in ms (zero when closed). The high 16 bits
     /// distinguish an emoji session from the clipboard list, whose lease the heartbeat renews.
     clip_until: AtomicU64,
@@ -191,6 +185,7 @@ impl Shared {
             delivery_failed: AtomicBool::new(false),
             digits_on: AtomicBool::new(false),
             search_on: AtomicBool::new(false),
+            system_menu_on: AtomicBool::new(false),
             panels_on: AtomicU8::new(0),
             calendar_on: AtomicBool::new(false),
             vdesktop_on: AtomicBool::new(false),
@@ -368,7 +363,14 @@ impl Shared {
         self.search_on.store(on, Ordering::Relaxed);
     }
 
-    /// Whether the chord `c` of the dock's panels (Win+A, Win+Ctrl+V, Win+N, Win+Alt+D) is to be taken.
+    pub fn system_menu_on(&self) -> bool {
+        self.system_menu_on.load(Ordering::Relaxed)
+    }
+
+    pub fn set_system_menu(&self, on: bool) {
+        self.system_menu_on.store(on, Ordering::Relaxed);
+    }
+
     pub fn panel_on(&self, c: super::machine::Combo) -> bool {
         match c {
             super::machine::Combo::ControlCentre | super::machine::Combo::VolumeMixer => self.panels_on.load(Ordering::Relaxed) & 1 != 0,
