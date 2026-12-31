@@ -683,10 +683,7 @@ impl FolderView {
                     }
                 })
         };
-        // (the row of Open, which a variant of it can sit beside: in a new tab for a folder, as administrator for a program)
-        let mut open_row = None;
         if mp.open {
-            open_row = Some(v.len());
             v.push(Item::action(t!("Aç"), open_icon, act(me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
         }
         // a shortcut's "Open file location" right under Open, as in Explorer (issue 317): its target's folder, with the target selected
@@ -714,13 +711,7 @@ impl FolderView {
             let (a, bg, b) = (opened.clone(), opened.clone(), opened);
             if mp.open_in_new_tab {
                 let run = act(me, move |_, _, cx| cx.emit(FolderEvent::OpenInNewTab(Location::Path(a.clone()))));
-                // With "Open in new tab in background" also shown, both are rows, so the background one sits right below its sibling.
-                match open_row {
-                    Some(ix) if !mp.open_in_background_tab => {
-                        v[ix] = v[ix].clone().side(L::SquarePlus, t!("Yeni sekmede aç"), false, run)
-                    }
-                    _ => v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), run).hint(crate::keymap_editor::menu_keys("Shift+Enter", cx))),
-                }
+                v.push(Item::action(t!("Yeni sekmede aç"), icon(L::SquarePlus), run).hint(crate::keymap_editor::menu_keys("Shift+Enter", cx)));
             }
             if mp.open_in_background_tab {
                 let run = act(me, move |_, _, cx| cx.emit(FolderEvent::OpenInBackgroundTab(Location::Path(bg.clone()))));
@@ -779,21 +770,12 @@ impl FolderView {
         }
         v.push(Item::Separator);
         if mp.copy_path {
-            // the same in quotation marks, as File Explorer's "Copy as path" gives it, beside the row (discussion 1033: pasting into a
-            // terminal a path with a space in it; Ctrl+Alt+C did it already, but nothing in the menu said so)
             v.push(
                 Item::action(t!("Öğe yolunu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx)))
-                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+C", cx))
-                    .side(L::Quote, t!("Tırnak içinde kopyala"), false, act(me, |v, _, cx| v.copy_path_with(true, cx)))
-                    // (its keys apart from its name: as a row of its own they go to the shortcut column, issue 1400)
-                    .side_keys("Ctrl+Alt+C"),
+                    .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+C", cx)),
             );
             if mp.copy_name {
-                let mut row = Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx)));
-                if has_files {
-                    row = row.side(L::TextCursorInput, t!("Adı uzantısız kopyala"), false, act(me, |v, _, cx| v.copy_names(true, cx)));
-                }
-                v.push(row);
+                v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_names(false, cx))));
             }
         }
         if !in_archive && !items.is_empty() && !rf_win::ftp::is_ftp(dir) {
@@ -945,10 +927,7 @@ impl FolderView {
                         }
                     });
                 };
-                match open_row {
-                    Some(ix) => v[ix] = v[ix].clone().side(L::ShieldCheck, t!("Yönetici olarak çalıştır"), true, run),
-                    None => v.push(Item::action(t!("Yönetici olarak çalıştır"), icon(L::ShieldCheck), run)),
-                }
+                v.push(Item::action(t!("Yönetici olarak çalıştır"), icon(L::ShieldCheck), run));
             }
         }
         if !items.is_empty() && items.iter().all(|p| rf_win::fileactions::is_font(p)) {
@@ -1082,9 +1061,9 @@ impl FolderView {
             let (c, m) = (items.to_vec(), items.to_vec());
             v.push(
                 Item::action(t!("Diğer panele kopyala"), icon(L::CopyPlus), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Copy, c.clone()))))
-                    .hint(crate::keymap_editor::menu_keys("Shift+F5", cx))
-                    .side(L::MoveRight, t!("Diğer panele taşı"), false, act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))),
+                    .hint(crate::keymap_editor::menu_keys("Shift+F5", cx)),
             );
+            v.push(Item::action(t!("Diğer panele taşı"), icon(L::MoveRight), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))));
         }
         if single_dir && mp.terminal && can_open_terminal(&target_dir) {
             v.push(Item::Separator);
@@ -1333,14 +1312,8 @@ impl FolderView {
     }
 }
 
-/// The "Open in Terminal" row with "as administrator" as its side button, not a row of its own. Linux has no administrator
-/// terminal to open (`rf_linux::shell::open_terminal_admin` fails), so there the row stands alone.
-fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
-    if cfg!(target_os = "linux") {
-        return row;
-    }
-    let d = dir.to_path_buf();
-    row.side(L::ShieldCheck, terminal_labels().1, true, move |_, _| open_terminal_admin(d.clone()))
+fn with_admin_terminal(row: Item, _dir: &std::path::Path) -> Item {
+    row
 }
 
 /// The terminal rows of a menu for `dir`: "Open in terminal" (named for the terminal chosen) with "as administrator" as its side
@@ -1353,18 +1326,12 @@ pub(crate) fn terminal_rows(dir: &std::path::Path) -> Vec<Item> {
     rows
 }
 
-/// The "Open in inalterm" row beside the terminal's own, with its administrator button: only while inalterm is installed and is NOT
-/// the terminal chosen. When it is, the terminal row itself is inalterm's (`terminal_labels`) and a second one showed the same row
-/// twice (the user, 2026-12-23); and the row had no way to start inalterm as administrator.
 fn inalterm_row(dir: &std::path::Path) -> Option<Item> {
     if !inalterm_row_wanted(crate::addons::installed(INALTERM).is_some(), rf_win::shell::is_inalterm_selected()) {
         return None;
     }
-    let (d, a) = (dir.to_path_buf(), dir.to_path_buf());
-    Some(
-        Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone()))
-            .side(L::ShieldCheck, t!("inalterm'de yönetici olarak aç"), true, move |_, _| open_in_inalterm_admin(a.clone())),
-    )
+    let d = dir.to_path_buf();
+    Some(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())))
 }
 
 /// Whether the menus get a row of inalterm's own next to the terminal row (see `inalterm_row`).

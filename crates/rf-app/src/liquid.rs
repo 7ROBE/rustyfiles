@@ -373,8 +373,6 @@ pub struct Metrics {
 }
 
 pub fn metrics(liquid: bool) -> Metrics {
-    // Settings › "Compact menus", at the size of Windows' own: its classic menu's rows are 22 px apart at 100 % with 12 px text; ours
-    // keep 2 px more for their rounded highlight
     let m = if crate::settings::compact_menus() {
         if liquid {
             Metrics { row_h: 26.0, hl_h: 22.0, pad_x: 6.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 8.0 }
@@ -382,9 +380,9 @@ pub fn metrics(liquid: bool) -> Metrics {
             Metrics { row_h: 24.0, hl_h: 0.0, pad_x: 4.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 0.0 }
         }
     } else if liquid {
-        Metrics { row_h: 34.0, hl_h: 29.0, pad_x: 8.0, pad_y: 6.0, sep_h: 9.0, sep_inset: 10.0 }
+        Metrics { row_h: 28.0, hl_h: 24.0, pad_x: 6.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 8.0 }
     } else {
-        Metrics { row_h: 32.0, hl_h: 0.0, pad_x: 4.0, pad_y: 4.0, sep_h: 9.0, sep_inset: 0.0 }
+        Metrics { row_h: 26.0, hl_h: 0.0, pad_x: 4.0, pad_y: 4.0, sep_h: 7.0, sep_inset: 0.0 }
     };
     scaled(m, crate::settings::text_scale())
 }
@@ -520,9 +518,9 @@ mod tests {
     fn rows_follow_the_text_size_in_whole_pixels() {
         let m = metrics(true);
         let big = scaled(m, 1.12);
-        assert_eq!((big.row_h, big.hl_h, big.pad_x, big.pad_y, big.sep_h, big.sep_inset), (38.0, 32.0, 9.0, 7.0, 10.0, 11.0));
+        assert_eq!((big.row_h, big.hl_h, big.pad_x, big.pad_y, big.sep_h, big.sep_inset), (31.0, 27.0, 7.0, 4.0, 8.0, 9.0));
         let small = scaled(metrics(false), 0.87);
-        assert_eq!((small.row_h, small.hl_h, small.pad_x, small.pad_y, small.sep_h, small.sep_inset), (28.0, 0.0, 3.0, 3.0, 8.0, 0.0));
+        assert_eq!((small.row_h, small.hl_h, small.pad_x, small.pad_y, small.sep_h, small.sep_inset), (23.0, 0.0, 3.0, 3.0, 6.0, 0.0));
         assert_eq!(scaled(m, 1.0), m);
     }
 
@@ -701,12 +699,10 @@ mod tests {
     #[test]
     fn rows_are_34_high_with_a_29_capsule_inset_8_in_the_liquid_look_only() {
         let (l, c) = (metrics(true), metrics(false));
-        assert_eq!((l.row_h, l.hl_h, l.pad_x, l.pad_y), (34.0, 29.0, 8.0, 6.0));
-        assert_eq!(l.sep_inset + l.pad_x, 18.0, "hairlines are 18 px in from the panel's edge");
-        // the classic menu is what it always was
-        assert_eq!((c.row_h, c.pad_x, c.pad_y, c.sep_h, c.sep_inset), (32.0, 4.0, 4.0, 9.0, 0.0));
-        // the capsule is centred in its row
-        assert_eq!(highlight_top(68.0, &l), 68.0 + 2.5);
+        assert_eq!((l.row_h, l.hl_h, l.pad_x, l.pad_y), (28.0, 24.0, 6.0, 4.0));
+        assert_eq!(l.sep_inset + l.pad_x, 14.0);
+        assert_eq!((c.row_h, c.pad_x, c.pad_y, c.sep_h, c.sep_inset), (26.0, 4.0, 4.0, 7.0, 0.0));
+        assert_eq!(highlight_top(56.0, &l), 56.0 + 2.0);
         assert!(near(highlight_top(0.0, &l) + l.hl_h / 2.0, l.row_h / 2.0));
     }
 

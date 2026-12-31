@@ -275,9 +275,8 @@ fn pending_expired(since: Option<Instant>, now: Instant) -> bool {
     since.is_some_and(|t| now.saturating_duration_since(t) > PENDING_WAIT)
 }
 
-/// The menu's width: narrower with compact menus, whose text is smaller. Like the rows it follows Settings › Appearance › "Text size".
 fn menu_w() -> f32 {
-    sized(if crate::settings::compact_menus() { 280. } else { 300. })
+    sized(if crate::settings::compact_menus() { 248. } else { 264. })
 }
 /// How large a row's [`Side`] button is, at every text size.
 const SIDE_BUTTON: f32 = 22.;
@@ -317,7 +316,7 @@ fn compact_width_from_measure(items: &[Item], quick_count: usize, max_w: f32, sc
     best.ceil().clamp(min_w, max_w)
 }
 fn quick_row_h() -> f32 {
-    sized(if crate::settings::compact_menus() { 48. } else { 56. })
+    sized(if crate::settings::compact_menus() { 42. } else { 46. })
 }
 /// Space below the quick bar's divider, matching an ordinary `Item::Separator`'s bottom half (issue 2664).
 fn quick_sep_bottom(m: &Metrics) -> f32 {
@@ -547,7 +546,7 @@ fn show_ex(
         popup: None,
         surface,
         dark: palette.dark,
-        windows_icons: !original_icons,
+        windows_icons: explorer_context || cx.global::<crate::settings::Settings>().menu_windows_icons,
         original_icons,
         min_w,
         measured_widths: RefCell::new(BTreeMap::new()),
@@ -1800,8 +1799,8 @@ impl MenuView {
     fn render_quick(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let m = liquid::metrics(self.surface.glass());
         let compact = crate::settings::compact_menus();
-        let btn_h = sized(if compact { 44. } else { 50. });
-        let label_sz = px(sized(if compact { 10. } else { 11. }));
+        let btn_h = sized(if compact { 38. } else { 42. });
+        let label_sz = px(sized(if compact { 10. } else { 10.5 }));
         let mut row = h_flex().w_full().h(px(quick_row_h())).px_0p5().gap_0p5().items_center();
         for (i, q) in self.quick.iter().enumerate() {
             let run = q.run.clone();
@@ -1823,7 +1822,7 @@ impl MenuView {
                     .min_w_0()
                     .h(px(btn_h))
                     .px_0p5()
-                    .gap(px(sized(3.)))
+                    .gap(px(sized(2.)))
                     .items_center()
                     .justify_center()
                     .rounded(px(5.))
@@ -2186,7 +2185,7 @@ fn row_content(
     let lead = lead_side.is_some() || tick != liquid::TickSlot::None;
     h_flex()
         .h_full()
-        .map(|d| if compact { d.px_2().gap_2().text_size(compact_text()) } else { d.px_3().gap_3().text_sm() })
+        .map(|d| if compact { d.px_2().gap_2().text_size(compact_text()) } else { d.px_2p5().gap_2p5().text_size(px(13. * crate::settings::text_scale())) })
         .items_center()
         .text_color(if enabled { p.text } else { p.text_tertiary })
         // one leading column for both the side buttons and the ticks, at the leading edge (a column for each took
@@ -2673,8 +2672,8 @@ mod tests {
     #[test]
     fn the_classic_menu_keeps_its_measures() {
         let m = metrics(false);
-        assert_eq!(level_height(&rows(5, 2), false, &m), 8.0 + 5.0 * 32.0 + 2.0 * 9.0);
-        assert_eq!(level_height(&rows(1, 0), true, &m), 8.0 + 61.0 + 32.0);
+        assert_eq!(level_height(&rows(5, 2), false, &m), 8.0 + 5.0 * 26.0 + 2.0 * 7.0);
+        assert_eq!(level_height(&rows(1, 0), true, &m), 8.0 + 50.0 + 26.0);
     }
 
     #[test]
@@ -2707,9 +2706,9 @@ mod tests {
     #[test]
     fn the_liquid_menu_has_34_px_rows_and_6_px_above_and_below() {
         let m = metrics(true);
-        assert_eq!(level_height(&rows(5, 2), false, &m), 12.0 + 5.0 * 34.0 + 2.0 * 9.0);
-        assert_eq!(Item::Separator.height(&m), 9.0);
-        assert_eq!(rows(1, 0)[0].height(&m), 34.0);
+        assert_eq!(level_height(&rows(5, 2), false, &m), 8.0 + 5.0 * 28.0 + 2.0 * 7.0);
+        assert_eq!(Item::Separator.height(&m), 7.0);
+        assert_eq!(rows(1, 0)[0].height(&m), 28.0);
     }
 
     #[test]
